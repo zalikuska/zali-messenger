@@ -328,6 +328,49 @@ impl Processing {
     }
 }
 
+/// Тонкая настройка обработки микрофона (зеркало core `VoiceTuning`, но без зависимости от
+/// фичи `apm`: разбор страницы тестируется везде). Страница шлёт её в `options.tuning`
+/// (`start` и `set_processing`): `nsStrength`, `gateEnabled`, `gateSensitivity`, `gateHoldMs`,
+/// `gateDepthDb`, `agcTargetDbfs`; отсутствующее поле остаётся прежним. Диапазоны — как в core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tuning {
+    pub ns_strength: u8,
+    pub gate_enabled: bool,
+    pub gate_sensitivity: u8,
+    pub gate_hold_ms: u16,
+    pub gate_depth_db: u8,
+    pub agc_target_dbfs: i8,
+}
+
+impl Tuning {
+    pub const DEFAULT: Self = Self { ns_strength: 100, gate_enabled: true, gate_sensitivity: 50, gate_hold_ms: 300, gate_depth_db: 40, agc_target_dbfs: -24 };
+
+    pub fn from_options(options: &serde_json::Value, fallback: Self) -> Self {
+        let Some(obj) = options.get("tuning").filter(|v| v.is_object()) else { return fallback };
+        let num = |key: &str| obj.get(key).and_then(serde_json::Value::as_f64).filter(|v| v.is_finite()).map(f64::round);
+        let mut t = fallback;
+        if let Some(v) = num("nsStrength") {
+            t.ns_strength = v.clamp(0.0, 100.0) as u8;
+        }
+        if let Some(v) = obj.get("gateEnabled").and_then(serde_json::Value::as_bool) {
+            t.gate_enabled = v;
+        }
+        if let Some(v) = num("gateSensitivity") {
+            t.gate_sensitivity = v.clamp(0.0, 100.0) as u8;
+        }
+        if let Some(v) = num("gateHoldMs") {
+            t.gate_hold_ms = v.clamp(0.0, 2000.0) as u16;
+        }
+        if let Some(v) = num("gateDepthDb") {
+            t.gate_depth_db = v.clamp(0.0, 60.0) as u8;
+        }
+        if let Some(v) = num("agcTargetDbfs") {
+            t.agc_target_dbfs = v.clamp(-36.0, -12.0) as i8;
+        }
+        t
+    }
+}
+
 /// Уменьшение BGRA для превью окна выбора: усреднение блока (без внешних крейтов).
 /// Возвращает BGRA `dst_w × dst_h`, плотно; `dst_w ≤ max_w`, пропорции сохранены.
 pub fn downscale_bgra(src: &[u8], stride: usize, width: usize, height: usize, max_w: usize) -> (Vec<u8>, usize, usize) {
@@ -627,6 +670,12 @@ mod tests {
     fn processing_options_accept_bool_and_object() {
         let all = Processing::ALL;
         let off = Processing { aec: false, ns: false, agc: false };
+        {
+            let d = Tuning::DEFAULT;
+            assert_eq!(Tuning::from_options(&serde_json::json!({}), d), d);
+            let t = Tuning::from_options(&serde_json::json!({"tuning": {"nsStrength": 40.4, "gateEnabled": false, "gateHoldMs": 99999, "agcTargetDbfs": -5, "gateDepthDb": "x"}}), d);
+            assert_eq!((t.ns_strength, t.gate_enabled, t.gate_hold_ms, t.agc_target_dbfs, t.gate_depth_db), (40, false, 2000, -12, d.gate_depth_db));
+        }
         assert_eq!(Processing::from_start_options(&serde_json::json!({"processing": false}), all), off);
         assert_eq!(Processing::from_start_options(&serde_json::json!({"processing": true}), off), all);
         assert_eq!(

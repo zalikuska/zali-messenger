@@ -1,5 +1,6 @@
 // Source-level guards for the key-sync failure shapes. Each rule marks a pattern
 // that has already produced unreadable messages in this project.
+import { readFileSync } from 'node:fs';
 import { readInterfaceSource } from '../voice_doctor/lib/load_interface.mjs';
 
 // Вся группа `interface` из web/src/manifest.json — класс разложен по частям,
@@ -115,6 +116,47 @@ record('the key store is written under the write lock',
     record('the claim request sends a key id, never the key',
         /keyId/.test(claim) && !/body: JSON\.stringify\(\{[^}]*key:/.test(claim),
         'claimConversationKey body must contain keyId only');
+}
+
+// Every native shell must derive the DM scope the way the web layer files its keys:
+// lowercased, sorted on the lowercased names. A shell that skips lowercasing never
+// finds the key of any conversation whose peer has a capital in the name, and every
+// message there sits on «Получение ключа…» forever (Android, report 4f020be3).
+{
+    const shells = [
+        ['android', 'apps/android/app/src/main/java/org/zalikus/messenger/ZaliCoreBridge.kt', /fun dmConversationScope\([\s\S]*?\n    \}/, /\.lowercase\(\)[\s\S]*\.lowercase\(\)/],
+        ['ios', 'apps/ios/ZaliMessenger/ZaliCore.swift', /static func dmConversationScope\([\s\S]*?\n    \}/, /\.lowercased\(\)[\s\S]*\.lowercased\(\)/],
+        ['macos', 'apps/macos/Sources/ZaliMessenger/Services/ZaliCore.swift', /static func dmConversationScope\([\s\S]*?\n    \}/, /\.lowercased\(\)[\s\S]*\.lowercased\(\)/],
+        ['windows', 'apps/windows/src/native/cache.rs', /fn dm_conversation_scope\([\s\S]*?\n\}/, /to_lowercase\(\)[\s\S]*to_lowercase\(\)/],
+    ];
+    for (const [name, path, fn, lower] of shells) {
+        let body = '';
+        try { body = (readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8').match(fn) || [''])[0]; } catch (e) {}
+        record(`${name} derives the DM scope from lowercased names`, !!body && lower.test(body), path);
+    }
+}
+
+// The capped tail of the candidate list is walked in sorted order and `alt:` entries
+// sort first, so a conversation's own older keys must be pushed explicitly, ahead of it.
+// Without that, a device with a long key history never tried the key a message was
+// written under. Windows' history refreshers must also receive the key map at all —
+// they were called with an empty one, so history opened with a single key.
+{
+    const own = [
+        ['android', 'apps/android/app/src/main/java/org/zalikus/messenger/ZaliCoreBridge.kt', /fun candidateMessageKeys\([\s\S]*?\n    \}/, /"alt:\$scope:"/],
+        ['ios', 'apps/ios/ZaliMessenger/ZaliCore.swift', /static func candidateMessageKeys\([\s\S]*?\n    \}/, /"alt:\\\(scope\):"/],
+        ['macos', 'apps/macos/Sources/ZaliMessenger/Services/ZaliCore.swift', /static func candidateMessageKeys\([\s\S]*?\n    \}/, /"alt:\\\(scope\):"/],
+        ['windows', 'apps/windows/src/native/cache.rs', /pub\(crate\) fn candidate_message_keys\([\s\S]*?\n\}/, /"alt:\{\}:"/],
+    ];
+    for (const [name, path, fn, alt] of own) {
+        let body = '';
+        try { body = (readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8').match(fn) || [''])[0]; } catch (e) {}
+        record(`${name} tries the conversation's own alt keys before the tail`, !!body && alt.test(body), path);
+    }
+    let messages = '';
+    try { messages = readFileSync(new URL('../../apps/windows/src/native/messages.rs', import.meta.url), 'utf8'); } catch (e) {}
+    record('windows history refreshers are not called with an empty key map',
+        messages.length > 0 && !/candidate_message_keys\([^)]*HashMap::new\(\)/.test(messages));
 }
 
 console.log(`\n${failures === 0 ? 'OK' : 'FAILURES: ' + failures}\n`);

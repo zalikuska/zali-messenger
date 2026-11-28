@@ -42,7 +42,7 @@
     <link rel="manifest" href="manifest.json">
     <link rel="icon" href="icon.svg" type="image/svg+xml">
     <link rel="apple-touch-icon" href="apple-touch-icon.png">
-    <link rel="stylesheet" href="style.css?v=20261128-submitreview3">
+    <link rel="stylesheet" href="style.css?v=20261128-sfucodec1">
     <title>ZaliMessenger</title>
 </head>
 <body data-design-mode="focus">
@@ -706,10 +706,53 @@
                                         <input id="inputVoiceProcessing" type="checkbox">
                                         <span>
                                             <strong>Эхо- и шумоподавление микрофона</strong>
-                                            <small>На Mac включённое подавление занимает микрофон на уровне системы: другие приложения слышат с него тишину. Выключено по умолчанию; в наушниках оно не нужно, на колонках собеседники могут слышать эхо</small>
+                                            <small>Включает или выключает всё сразу; по отдельности — в карточке «Обработка голоса» ниже. В наушниках подавление эха не нужно, на колонках собеседники могут слышать эхо. В браузере на Mac включённое подавление занимает микрофон на уровне системы — другие приложения слышат с него тишину</small>
                                         </span>
                                     </label>
                                     <p class="settings-help">Применяется сразу, в том числе во время звонка. Громкость отдельного собеседника можно настроить через кнопку «⋯» у контакта в списке чатов.</p>
+                                </div>
+                            </section>
+
+                            <section class="settings-card" data-settings-section="voice-fx">
+                                <div class="settings-card-head">
+                                    <div>
+                                        <span class="settings-kicker">Voice</span>
+                                        <h3 class="settings-card-title">Обработка голоса</h3>
+                                    </div>
+                                    <span class="settings-card-note">mic</span>
+                                </div>
+                                <div class="settings-stack">
+                                    <label class="server-toggle settings-toggle">
+                                        <input id="inputVoiceFxAec" type="checkbox">
+                                        <span>
+                                            <strong>Эхоподавление</strong>
+                                            <small>Убирает из микрофона звук собеседников, который идёт из колонок. В наушниках не нужно</small>
+                                        </span>
+                                    </label>
+                                    <label class="server-toggle settings-toggle">
+                                        <input id="inputVoiceFxNs" type="checkbox">
+                                        <span>
+                                            <strong>Шумоподавление</strong>
+                                            <small>Убирает фоновый шум, клавиатуру и мышь; голос остаётся</small>
+                                        </span>
+                                    </label>
+                                    <label class="server-toggle settings-toggle">
+                                        <input id="inputVoiceFxGate" type="checkbox">
+                                        <span>
+                                            <strong>Отсечение пауз</strong>
+                                            <small>Глушит микрофон между фразами, чтобы остатки шума не были слышны. Работает вместе с шумоподавлением</small>
+                                        </span>
+                                    </label>
+                                    <label class="server-toggle settings-toggle">
+                                        <input id="inputVoiceFxAgc" type="checkbox">
+                                        <span>
+                                            <strong>Автоусиление</strong>
+                                            <small>Выравнивает громкость голоса: тихий микрофон подтягивается, громкий — нет</small>
+                                        </span>
+                                    </label>
+                                    <div class="settings-stack" id="voiceFxSliders" hidden></div>
+                                    <button class="btn-flat" id="voiceFxResetBtn" type="button">Сбросить настройки обработки</button>
+                                    <p class="settings-help" id="voiceFxHelp"></p>
                                 </div>
                             </section>
 
@@ -2029,6 +2072,6 @@
         <button class="a2hs-banner-close" id="a2hsBannerClose" type="button" aria-label="Закрыть">&times;</button>
     </div>
 
-    <script src="app.js?v=20261128-submitreview3"></script>
+    <script src="app.js?v=20261128-sfucodec1"></script>
 </body>
 </html>

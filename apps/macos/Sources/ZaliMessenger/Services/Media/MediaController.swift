@@ -34,6 +34,7 @@ final class MediaController {
     private var entries: [UInt32: Entry] = [:]
     private var hubs: [String: CameraHub] = [:]
     private var processing = (aec: true, ns: true, agc: true)
+    private var tuning = VoiceTuning()
     private var statsTimer: DispatchSourceTimer?
     private var devicesListener: AudioPropertyListener?
     private var defaultInputListener: AudioPropertyListener?
@@ -163,6 +164,11 @@ final class MediaController {
                 let agc = options["agc"] as? Bool ?? processing.agc
                 processing = (aec, ns, agc)
                 for case let .mic(mic) in entries.values { mic.setProcessing(aec: aec, ns: ns, agc: agc) }
+                let newTuning = tuning.applying(options["tuning"])
+                if newTuning != tuning {
+                    tuning = newTuning
+                    for case let .mic(mic) in entries.values { mic.setTuning(newTuning) }
+                }
                 if let requestId { reply(requestId, ["event": "processing", "aec": aec, "ns": ns, "agc": agc]) }
             case "rc_grant":
                 // Согласие — нативным диалогом, только для живого потока ВСЕГО экрана.
@@ -300,7 +306,8 @@ final class MediaController {
         } else if let obj = options["processing"] as? [String: Any] {
             p = (obj["aec"] as? Bool ?? p.aec, obj["ns"] as? Bool ?? p.ns, obj["agc"] as? Bool ?? p.agc)
         }
-        let mic = MicCapture(stream: stream, deviceUID: deviceId, processing: p, bridge: bridge)
+        tuning = tuning.applying(options["tuning"])
+        let mic = MicCapture(stream: stream, deviceUID: deviceId, processing: p, tuning: tuning, bridge: bridge)
         mic.onEnded = { [weak self] reason in
             self?.queue.async { self?.stop(stream: stream, reason: reason, notify: true) }
         }
@@ -471,7 +478,8 @@ final class MediaController {
                 case "keyframe":
                     capture.requestKeyframe(layer: (ev["layer"] as? NSNumber)?.intValue)
                 case "bitrates":
-                    capture.setLayerBitrates((ev["bitrates"] as? [NSNumber])?.map { $0.intValue } ?? [])
+                    capture.setLayerBitrates((ev["bitrates"] as? [NSNumber])?.map { $0.intValue } ?? [],
+                                             fps: (ev["fps"] as? [NSNumber])?.map { $0.intValue } ?? [])
                     self.send(["event": "sfu", "stream": stream, "sfu": ev])
                 case "stats":
                     mediaLog("screen sfu stream=\(stream) \(ev)")

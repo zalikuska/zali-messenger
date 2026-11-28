@@ -1341,6 +1341,16 @@ ZaliMixin(ZaliInterface, class {
                 void this.setVoiceProcessing(inputVoiceProcessing.checked);
             });
         }
+        for (const [id, key] of [['inputVoiceFxAec', 'aec'], ['inputVoiceFxNs', 'ns'], ['inputVoiceFxAgc', 'agc']]) {
+            document.getElementById(id)?.addEventListener('change', event => {
+                void this.setVoiceFlag(key, event.target.checked);
+            });
+        }
+        document.getElementById('inputVoiceFxGate')?.addEventListener('change', event => {
+            this.setVoiceFxValue('gateEnabled', event.target.checked);
+            this.renderVoiceFxSettings();
+        });
+        document.getElementById('voiceFxResetBtn')?.addEventListener('click', () => this.resetVoiceFx());
         if (inputAudioSpeaker) {
             inputAudioSpeaker.addEventListener('change', () => {
                 this.setAudioOutputDevice(inputAudioSpeaker.value);

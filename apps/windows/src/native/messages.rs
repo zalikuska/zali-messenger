@@ -986,6 +986,8 @@ pub(crate) async fn refresh_direct_history(
     auth_token: Option<String>,
     peer: String,
     key: String,
+    conversation_keys: HashMap<String, String>,
+    current_username: String,
     device_id: String,
     proxy: EventLoopProxy<AppEvent>,
 ) {
@@ -1049,7 +1051,18 @@ pub(crate) async fn refresh_direct_history(
     };
     let rendered = stream::iter(records.into_iter().map(|record| {
         let session = session.clone();
-        let keys = candidate_message_keys(&key, &HashMap::new(), "", &record, None, None);
+        // The whole key map, not just the one key the page asked with: history is
+        // exactly where messages written under an older (`alt:`) key live, and an empty
+        // map here made every one of them «нет E2E-ключа» while the live-delivery path
+        // (transport.rs) opened the same message with the same device's keys.
+        let keys = candidate_message_keys(
+            &key,
+            &conversation_keys,
+            &current_username,
+            &record,
+            None,
+            None,
+        );
         let inline_archive = decode_inline_archive(&record);
         async move {
             process_history_record(
@@ -1100,6 +1113,7 @@ pub(crate) async fn refresh_server_history(
     server_id: String,
     channel_id: String,
     key: String,
+    conversation_keys: HashMap<String, String>,
     proxy: EventLoopProxy<AppEvent>,
 ) {
     if key.trim().is_empty() {
@@ -1170,7 +1184,7 @@ pub(crate) async fn refresh_server_history(
         let channel_id = channel_id.clone();
         let keys = candidate_message_keys(
             &key,
-            &HashMap::new(),
+            &conversation_keys,
             "",
             &record,
             Some(&server_id),

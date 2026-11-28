@@ -3,14 +3,14 @@
 //! устройства вывода по умолчанию в соседнем потоке (`loopback::run_render_reference`).
 
 use super::com::{now_us, ComGuard};
-use super::format::{audio_frame, FrameHeader, Processing};
+use super::format::{audio_frame, FrameHeader, Processing, Tuning};
 use super::hub::StartContext;
 use super::loopback::{run_render_reference, sleep_unless_stopped, WasapiCapture};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use zali_messenger_core::audio_processing::{VoiceProcessingConfig, VoiceProcessor};
+use zali_messenger_core::audio_processing::{VoiceProcessingConfig, VoiceProcessor, VoiceTuning};
 
 /// 20 мс при 48 кГц: вдвое меньше общих буферов WebView2, чем по 10 мс, а задержка
 /// та же, что у Opus-кадра WebRTC.
@@ -19,6 +19,19 @@ const STATS_EVERY: Duration = Duration::from_secs(10);
 
 static PROCESSING: Mutex<Processing> = Mutex::new(Processing::ALL);
 static PROCESSING_GEN: AtomicU64 = AtomicU64::new(0);
+static TUNING: Mutex<Tuning> = Mutex::new(Tuning::DEFAULT);
+
+pub fn current_tuning() -> Tuning {
+    TUNING.lock().map(|t| *t).unwrap_or(Tuning::DEFAULT)
+}
+
+/// Тонкая настройка страницы (`options.tuning`) — тоже на лету: поколение общее с `set_processing`.
+pub fn set_tuning(value: Tuning) {
+    if let Ok(mut guard) = TUNING.lock() {
+        *guard = value;
+    }
+    PROCESSING_GEN.fetch_add(1, Ordering::AcqRel);
+}
 
 pub fn current_processing() -> Processing {
     PROCESSING.lock().map(|p| *p).unwrap_or(Processing::ALL)
@@ -32,6 +45,17 @@ pub fn set_processing(value: Processing) {
     PROCESSING_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
+fn to_tuning(t: Tuning) -> VoiceTuning {
+    VoiceTuning {
+        ns_strength: t.ns_strength,
+        gate_enabled: t.gate_enabled,
+        gate_sensitivity: t.gate_sensitivity,
+        gate_hold_ms: t.gate_hold_ms,
+        gate_depth_db: t.gate_depth_db,
+        agc_target_dbfs: t.agc_target_dbfs,
+    }
+}
+
 fn to_config(p: Processing) -> VoiceProcessingConfig {
     VoiceProcessingConfig { echo_cancellation: p.aec, noise_suppression: p.ns, auto_gain: p.agc }
 }
@@ -39,10 +63,15 @@ fn to_config(p: Processing) -> VoiceProcessingConfig {
 pub fn run(ctx: StartContext) {
     let _com = ComGuard::new();
     set_processing(Processing::from_start_options(&ctx.options, current_processing()));
+    set_tuning(Tuning::from_options(&ctx.options, current_tuning()));
     let mut processing = current_processing();
     let mut seen_gen = PROCESSING_GEN.load(Ordering::Acquire);
 
-    let processor = Arc::new(Mutex::new(VoiceProcessor::new(to_config(processing))));
+    let processor = Arc::new(Mutex::new({
+        let mut p = VoiceProcessor::new(to_config(processing));
+        p.set_tuning(to_tuning(current_tuning()));
+        p
+    }));
     let reference_ok = Arc::new(AtomicBool::new(false));
     let reference_stop = Arc::new(AtomicBool::new(false));
     {
@@ -131,6 +160,7 @@ pub fn run(ctx: StartContext) {
                 processing = current_processing();
                 if let Ok(mut p) = processor.lock() {
                     p.set_config(to_config(processing));
+                    p.set_tuning(to_tuning(current_tuning()));
                 }
             }
             if !raw.is_empty() {

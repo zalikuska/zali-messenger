@@ -2,6 +2,31 @@ import Foundation
 import AVFAudio
 import CoreBridge
 
+/// Тонкая настройка обработки (core `VoiceTuning`); значения по умолчанию — стендовые.
+/// Страница шлёт её в `options.tuning` (`start` и `set_processing`): `nsStrength`, `gateEnabled`,
+/// `gateSensitivity`, `gateHoldMs`, `gateDepthDb`, `agcTargetDbfs` — отсутствующее поле остаётся прежним.
+struct VoiceTuning: Equatable {
+    var nsStrength: UInt32 = 100
+    var gateEnabled = true
+    var gateSensitivity: UInt32 = 50
+    var gateHoldMs: UInt32 = 300
+    var gateDepthDb: UInt32 = 40
+    var agcTargetDbfs: Int32 = -24
+
+    func applying(_ options: Any?) -> VoiceTuning {
+        guard let obj = options as? [String: Any] else { return self }
+        func number(_ key: String) -> Double? { (obj[key] as? NSNumber).flatMap { $0 is Bool ? nil : $0.doubleValue } }
+        var t = self
+        if let v = number("nsStrength") { t.nsStrength = UInt32(max(0, min(100, v.rounded()))) }
+        if let v = obj["gateEnabled"] as? Bool { t.gateEnabled = v }
+        if let v = number("gateSensitivity") { t.gateSensitivity = UInt32(max(0, min(100, v.rounded()))) }
+        if let v = number("gateHoldMs") { t.gateHoldMs = UInt32(max(0, min(2000, v.rounded()))) }
+        if let v = number("gateDepthDb") { t.gateDepthDb = UInt32(max(0, min(60, v.rounded()))) }
+        if let v = number("agcTargetDbfs") { t.agcTargetDbfs = Int32(max(-36, min(-12, v.rounded()))) }
+        return t
+    }
+}
+
 /// Владелец обработчика `zali_apm_*` (core/src/audio_processing.rs): AEC3 → DeepFilterNet3 →
 /// AGC2, 48 кГц моно f32. Внутри мьютекс — опорный сигнал (поток process tap) и
 /// микрофон (поток обработки) вызывают из разных потоков.
@@ -11,11 +36,16 @@ final class ApmHandle {
     private(set) var ns: Bool
     private(set) var agc: Bool
 
-    init(aec: Bool, ns: Bool, agc: Bool) {
+    init(aec: Bool, ns: Bool, agc: Bool, tuning: VoiceTuning = VoiceTuning()) {
         self.aec = aec
         self.ns = ns
         self.agc = agc
         ptr = zali_apm_new(aec, ns, agc)
+        setTuning(tuning)
+    }
+
+    func setTuning(_ t: VoiceTuning) {
+        if let ptr { zali_apm_set_tuning(ptr, t.nsStrength, t.gateEnabled, t.gateSensitivity, t.gateHoldMs, t.gateDepthDb, t.agcTargetDbfs) }
     }
 
     deinit {

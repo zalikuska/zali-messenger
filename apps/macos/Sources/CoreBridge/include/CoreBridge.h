@@ -18,6 +18,9 @@ typedef struct ZaliApm ZaliApm;
 ZaliApm* zali_apm_new(bool aec, bool ns, bool agc);
 void zali_apm_free(ZaliApm* apm);
 void zali_apm_set_config(ZaliApm* apm, bool aec, bool ns, bool agc);
+// Тонкая настройка на лету (VoiceTuning): сила шумодава 0…100, затвор (вкл, чувствительность 0…100,
+// удержание мс, глубина дБ 0…60), целевой уровень речи после AGC (дБFS, −36…−12). Значения обрезаются.
+void zali_apm_set_tuning(ZaliApm* apm, uint32_t ns_strength, bool gate_enabled, uint32_t gate_sensitivity, uint32_t gate_hold_ms, uint32_t gate_depth_db, int32_t agc_target_dbfs);
 void zali_apm_push_render(ZaliApm* apm, const float* samples, size_t frames, uint32_t channels);
 size_t zali_apm_process_capture(ZaliApm* apm, const float* input, size_t frames, float* out, size_t out_cap);
 // С метками времени первого отсчёта (host time, нс): опорный сигнал склеивается с микрофоном по времени.

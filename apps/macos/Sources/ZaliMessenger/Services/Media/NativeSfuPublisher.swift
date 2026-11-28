@@ -12,6 +12,11 @@ final class NativeSfuPublisher {
         let height: Int
         let fps: Int
         let maxBitrate: Int
+        /// Минимум, с которого слой стоит слать (`minBps` страницы).
+        var minBitrate: Int = 0
+        /// Расчётный битрейт на H.264 (пиксели × к/с × bpp); ядро строит потолок слоя от него
+        /// и от кодека, а не берёт общий потолок страницы.
+        var targetBitrate: Int = 0
     }
 
     /// Событие ядра (JSON-объект), с потока издателя.
@@ -29,7 +34,12 @@ final class NativeSfuPublisher {
     init?(layers: [Layer], startBitrate: Int, codec: VideoCodecKind = .h264, onEvent: @escaping ([String: Any]) -> Void) {
         let config: [String: Any] = [
             "codec": codec.rawValue,
-            "layers": layers.map { ["rid": $0.rid, "width": $0.width, "height": $0.height, "fps": $0.fps, "max_bitrate": $0.maxBitrate] },
+            "layers": layers.map { l -> [String: Any] in
+                var d: [String: Any] = ["rid": l.rid, "width": l.width, "height": l.height, "fps": l.fps, "max_bitrate": l.maxBitrate]
+                if l.minBitrate > 0 { d["min_bitrate"] = l.minBitrate }
+                if l.targetBitrate > 0 { d["target_bitrate"] = l.targetBitrate }
+                return d
+            },
             "start_bitrate": startBitrate,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: config),

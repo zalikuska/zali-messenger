@@ -595,6 +595,41 @@ pub fn audio_session_pids() -> Vec<u32> {
     out
 }
 
+/// Звуковые сессии на всех активных устройствах вывода: `(pid, играет ли сейчас)`. Для журнала
+/// демонстрации: кто из процессов сейчас звучит и где он стоит относительно вырезаемого дерева.
+pub fn audio_session_census() -> Vec<(u32, bool)> {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::{eRender, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2, DEVICE_STATE_ACTIVE};
+    use windows::Win32::System::Com::CLSCTX_ALL;
+    let mut out: Vec<(u32, bool)> = Vec::new();
+    let Ok(enumerator) = super::devices::enumerator() else { return out };
+    unsafe {
+        let Ok(devices) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return out };
+        for i in 0..devices.GetCount().unwrap_or(0) {
+            let Ok(device) = devices.Item(i) else { continue };
+            let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+            let Ok(sessions) = manager.GetSessionEnumerator() else { continue };
+            for j in 0..sessions.GetCount().unwrap_or(0) {
+                let Ok(control) = sessions.GetSession(j) else { continue };
+                let active = control.GetState().map(|state| state == AudioSessionStateActive).unwrap_or(false);
+                let Ok(control2) = control.cast::<IAudioSessionControl2>() else { continue };
+                if control2.IsSystemSoundsSession().0 == 0 {
+                    continue;
+                }
+                if let Ok(pid) = control2.GetProcessId() {
+                    if pid != 0 {
+                        match out.iter_mut().find(|(p, _)| *p == pid) {
+                            Some(entry) => entry.1 |= active,
+                            None => out.push((pid, active)),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Снимок процессов: pid, родитель, id (.exe без расширения, нижний регистр).
 pub fn process_table() -> Vec<privacy::ProcInfo> {
     use windows_sys::Win32::Foundation::{CloseHandle as CloseRaw, INVALID_HANDLE_VALUE};

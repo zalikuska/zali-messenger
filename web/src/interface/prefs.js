@@ -256,7 +256,7 @@ ZaliMixin(ZaliInterface, class {
     }
 
     loadAudioPrefs() {
-        const fallback = { micDeviceId: '', speakerDeviceId: '', masterVolumePercent: 100, notificationVolumePercent: 100, peerVolumePercents: {}, screenVolumePercents: {}, voiceProcessing: null, messageSound: '', ringtone: '', voiceSounds: true };
+        const fallback = { micDeviceId: '', speakerDeviceId: '', masterVolumePercent: 100, notificationVolumePercent: 100, peerVolumePercents: {}, screenVolumePercents: {}, voiceProcessing: null, voiceFx: this.sanitizeVoiceFx(null), messageSound: '', ringtone: '', voiceSounds: true };
         try {
             const raw = localStorage.getItem(this.audioPrefsStorageKey());
             if (!raw) return fallback;
@@ -274,6 +274,8 @@ ZaliMixin(ZaliInterface, class {
                 // Громкость звука ЧУЖОЙ ДЕМОНСТРАЦИИ — отдельно от голоса того же человека.
                 // null — «как принято на платформе» (см. voiceProcessingEnabled).
                 voiceProcessing: typeof parsed?.voiceProcessing === 'boolean' ? parsed.voiceProcessing : null,
+                // Тонкая настройка обработки: отдельные эхо/шум/AGC и параметры шумодава, затвора, AGC.
+                voiceFx: this.sanitizeVoiceFx(parsed?.voiceFx),
                 screenVolumePercents: (parsed?.screenVolumePercents && typeof parsed.screenVolumePercents === 'object') ? parsed.screenVolumePercents : {},
                 // Выбранные звук сообщения и рингтон (interface/sounds.js); '' — по умолчанию.
                 messageSound: typeof parsed?.messageSound === 'string' ? parsed.messageSound : '',
@@ -541,8 +543,12 @@ ZaliMixin(ZaliInterface, class {
         const volumeLabel = document.getElementById('masterVolumeValue');
         if (volumeLabel) volumeLabel.textContent = `${this.audioPrefs.masterVolumePercent}%`;
         const processing = document.getElementById('inputVoiceProcessing');
-        if (processing) processing.checked = this.voiceProcessingEnabled();
+        if (processing) {
+            const flags = this.voiceFlags();
+            processing.checked = flags.aec || flags.ns || flags.agc;
+        }
         this.refreshAudioDeviceOptions();
+        this.renderVoiceFxSettings();
     }
 
     renderNotificationVolumeSettings() {
@@ -699,11 +705,63 @@ ZaliMixin(ZaliInterface, class {
     // не занимать микрофон системно, на остальных — включено.
     // Микрофон из оболочки (native_media.js) обрабатывает наш APM в core, без
     // системного VoiceProcessingIO, — там обработка безвредна и включена по умолчанию.
+    // Это значение «по умолчанию» для эха/шума/AGC; каждый из трёх можно задать отдельно
+    // (`voiceFlags`).
     voiceProcessingEnabled() {
         const pref = this.audioPrefs?.voiceProcessing;
         if (typeof pref === 'boolean') return pref;
         if (this.nativeCaptureAvailable?.('mic')) return true;
         return !this.isWebKitOnMac();
+    }
+
+    // Тонкая настройка обработки микрофона (настройки → «Обработка голоса»).
+    // Диапазоны и значения по умолчанию — те же, что в core (`VoiceTuning`, audio_processing.rs):
+    // по умолчанию звучит ровно то, что выбрано стендом.
+    voiceFxControls() {
+        return [
+            { key: 'nsStrength', label: 'Сила шумоподавления', min: 0, max: 100, step: 5, def: 100, unit: '%', needs: 'ns', hint: 'Чем ниже, тем меньше шума срезается: фон остаётся, голос звучит естественнее' },
+            { key: 'gateSensitivity', label: 'Чувствительность отсечения', min: 0, max: 100, step: 5, def: 50, unit: '%', needs: 'gate', hint: 'Выше — тихая речь и концы слов не отсекаются, но пропускается больше шума' },
+            { key: 'gateHoldMs', label: 'Удержание после речи', min: 0, max: 1000, step: 50, def: 300, unit: ' мс', needs: 'gate', hint: 'Сколько отсечение остаётся открытым после слова — паузы между словами не рвутся' },
+            { key: 'gateDepthDb', label: 'Глубина отсечения', min: 0, max: 60, step: 5, def: 40, unit: ' дБ', needs: 'gate', hint: 'Насколько тише становятся паузы. Под сильным шумом глубина уменьшается сама' },
+            { key: 'agcTargetDb', label: 'Уровень голоса', min: -36, max: -12, step: 1, def: -24, unit: ' дБ', needs: 'agc', hint: 'К какой громкости выравнивается ваш голос; выше — собеседники слышат громче' },
+        ];
+    }
+
+    sanitizeVoiceFx(raw) {
+        const src = raw && typeof raw === 'object' ? raw : {};
+        const out = {
+            aec: typeof src.aec === 'boolean' ? src.aec : null,
+            ns: typeof src.ns === 'boolean' ? src.ns : null,
+            agc: typeof src.agc === 'boolean' ? src.agc : null,
+            gateEnabled: src.gateEnabled !== false,
+        };
+        for (const c of this.voiceFxControls()) {
+            const v = Number(src[c.key]);
+            out[c.key] = Number.isFinite(v) ? Math.max(c.min, Math.min(c.max, Math.round(v))) : c.def;
+        }
+        return out;
+    }
+
+    // Эффективные эхо/шум/AGC: явный выбор по каждому, иначе общий (`voiceProcessingEnabled`).
+    voiceFlags() {
+        const fx = this.audioPrefs?.voiceFx || {};
+        const base = this.voiceProcessingEnabled();
+        const pick = key => (typeof fx[key] === 'boolean' ? fx[key] : base);
+        return { aec: pick('aec'), ns: pick('ns'), agc: pick('agc') };
+    }
+
+    // Параметры для оболочки (`options.tuning`; имена полей разбирают MediaController.swift и
+    // media/format.rs). Браузерный getUserMedia их не знает — там только эхо/шум/AGC.
+    voiceTuning() {
+        const fx = this.sanitizeVoiceFx(this.audioPrefs?.voiceFx);
+        return {
+            nsStrength: fx.nsStrength,
+            gateEnabled: fx.gateEnabled,
+            gateSensitivity: fx.gateSensitivity,
+            gateHoldMs: fx.gateHoldMs,
+            gateDepthDb: fx.gateDepthDb,
+            agcTargetDbfs: fx.agcTargetDb,
+        };
     }
 
     // Ограничения захвата микрофона: устройство (если выбрано) + обработка.
@@ -713,26 +771,125 @@ ZaliMixin(ZaliInterface, class {
     // `exact` либо отключает его, либо отказывает (OverconstrainedError) — и тогда
     // вызывающий откатывается на обычные.
     micAudioConstraints({ strict = false } = {}) {
-        const on = this.voiceProcessingEnabled();
+        const flags = this.voiceFlags();
         const flag = value => (strict ? { exact: value } : value);
         const base = {
-            echoCancellation: flag(on),
-            noiseSuppression: flag(on),
-            autoGainControl: flag(on),
+            echoCancellation: flag(flags.aec),
+            noiseSuppression: flag(flags.ns),
+            autoGainControl: flag(flags.agc),
         };
         return this.audioPrefs?.micDeviceId ? { ...base, deviceId: { exact: this.audioPrefs.micDeviceId } } : base;
     }
 
+    // Общий выключатель: ставит все три сразу и снимает отдельный выбор по каждому.
     async setVoiceProcessing(enabled) {
         this.audioPrefs.voiceProcessing = !!enabled;
+        this.audioPrefs.voiceFx = { ...this.sanitizeVoiceFx(this.audioPrefs.voiceFx), aec: null, ns: null, agc: null };
+        await this.applyVoiceProcessing();
+        this.renderVoiceFxSettings();
+    }
+
+    // Один из трёх (aec | ns | agc) отдельно.
+    async setVoiceFlag(key, on) {
+        if (!['aec', 'ns', 'agc'].includes(key)) return;
+        this.audioPrefs.voiceFx = { ...this.sanitizeVoiceFx(this.audioPrefs.voiceFx), [key]: !!on };
+        await this.applyVoiceProcessing();
+        this.renderVoiceFxSettings();
+    }
+
+    // Параметр шумодава/затвора/AGC. Применяется к идущему микрофону на лету (без перезахвата),
+    // частые события ползунка склеиваются в одну отправку.
+    setVoiceFxValue(key, value) {
+        const fx = this.sanitizeVoiceFx({ ...this.audioPrefs.voiceFx, [key]: value });
+        this.audioPrefs.voiceFx = fx;
         this.saveAudioPrefs();
-        // Нативный микрофон: обработка переключается в оболочке на лету, без перезахвата.
-        if (this.isNativeMediaStream?.(this.voice.localStream) || this.nativeCaptureAvailable?.('mic')) {
-            this.setNativeVoiceProcessing(!!enabled);
-            if (this.isNativeMediaStream?.(this.voice.localStream)) return;
-        }
+        clearTimeout(this._voiceFxPushTimer);
+        this._voiceFxPushTimer = setTimeout(() => this.pushNativeVoiceProcessing(), 60);
+    }
+
+    resetVoiceFx() {
+        this.audioPrefs.voiceFx = this.sanitizeVoiceFx(null);
+        this.audioPrefs.voiceProcessing = null;
+        void this.applyVoiceProcessing();
+        this.renderVoiceFxSettings();
+    }
+
+    // Нативный микрофон: эхо/шум/AGC и параметры переключаются в оболочке на лету.
+    pushNativeVoiceProcessing() {
+        if (!(this.isNativeMediaStream?.(this.voice?.localStream) || this.nativeCaptureAvailable?.('mic'))) return false;
+        this.setNativeVoiceProcessing(this.voiceFlags(), this.voiceTuning());
+        return true;
+    }
+
+    // Применить набор эхо/шум/AGC: оболочка — на лету, браузерный микрофон — перезахватом.
+    async applyVoiceProcessing() {
+        this.saveAudioPrefs();
+        if (this.pushNativeVoiceProcessing() && this.isNativeMediaStream?.(this.voice?.localStream)) return;
         // Идёт звонок — перехватываем микрофон с новыми ограничениями на лету.
         await this.setAudioInputDevice(this.audioPrefs.micDeviceId);
+    }
+
+    renderVoiceFxSettings() {
+        const card = document.querySelector('[data-settings-section="voice-fx"]');
+        if (!card) return;
+        const flags = this.voiceFlags();
+        const fx = this.sanitizeVoiceFx(this.audioPrefs?.voiceFx);
+        const native = !!this.nativeCaptureAvailable?.('mic');
+        const set = (id, checked, disabled = false) => {
+            const el = document.getElementById(id);
+            if (!el) return;
+            el.checked = !!checked;
+            el.disabled = !!disabled;
+        };
+        set('inputVoiceFxAec', flags.aec);
+        set('inputVoiceFxNs', flags.ns);
+        set('inputVoiceFxAgc', flags.agc);
+        // Затвор — часть шумодава: без него его не существует.
+        set('inputVoiceFxGate', fx.gateEnabled && flags.ns, !native || !flags.ns);
+        const box = document.getElementById('voiceFxSliders');
+        if (box) {
+            box.hidden = !native;
+            if (!box.dataset.built) {
+                box.dataset.built = '1';
+                box.innerHTML = this.voiceFxControls().map(c => `
+                    <label class="settings-field" data-fx-key="${c.key}">
+                        <span>${this.esc(c.label)}: <span data-fx-value></span></span>
+                        <input type="range" class="settings-range" min="${c.min}" max="${c.max}" step="${c.step}">
+                        <small class="settings-help">${this.esc(c.hint)}</small>
+                    </label>`).join('');
+                box.addEventListener('input', event => {
+                    const input = event.target.closest?.('input[type="range"]');
+                    const key = input?.closest('[data-fx-key]')?.dataset.fxKey;
+                    if (!key) return;
+                    this.setVoiceFxValue(key, Number(input.value));
+                    this.renderVoiceFxValues();
+                });
+            }
+            for (const c of this.voiceFxControls()) {
+                const row = box.querySelector(`[data-fx-key="${c.key}"]`);
+                const input = row?.querySelector('input');
+                if (!input) continue;
+                if (document.activeElement !== input) input.value = String(fx[c.key]);
+                const active = c.needs === 'gate' ? flags.ns && fx.gateEnabled : flags[c.needs] && (c.needs !== 'agc' || flags.ns);
+                input.disabled = !active;
+                row.classList.toggle('is-disabled', !active);
+            }
+            this.renderVoiceFxValues();
+        }
+        const help = document.getElementById('voiceFxHelp');
+        if (help) {
+            help.textContent = native
+                ? 'Применяется сразу, в том числе во время звонка. Отсечение и «Уровень голоса» работают вместе с шумоподавлением. Значения по умолчанию подобраны по тестам — менять их стоит, только если что-то звучит не так.'
+                : 'Здесь доступны только эхо-, шумо- и усиление: подавление выполняет браузер или система. Отсечение, сила шумодава и уровень голоса работают в приложении для Mac и Windows.';
+        }
+    }
+
+    renderVoiceFxValues() {
+        const fx = this.sanitizeVoiceFx(this.audioPrefs?.voiceFx);
+        for (const c of this.voiceFxControls()) {
+            const out = document.querySelector(`#voiceFxSliders [data-fx-key="${c.key}"] [data-fx-value]`);
+            if (out) out.textContent = `${fx[c.key]}${c.unit}`;
+        }
     }
 
     async setAudioInputDevice(deviceId) {

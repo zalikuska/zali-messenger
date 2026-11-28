@@ -151,6 +151,7 @@ fn main() {
             fps: fps.parse().unwrap(),
             max_bitrate: parts[2].parse().unwrap(),
             min_bitrate: parts.get(3).map(|m| m.parse().unwrap()),
+            target_bitrate: None,
         });
         let raw = std::fs::read(parts[0]).unwrap();
         let aus = match codec {

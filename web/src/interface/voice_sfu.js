@@ -1244,6 +1244,7 @@ ZaliMixin(ZaliInterface, class {
                         kbps: kbps(`o:${r.id}`, r.bytesSent || 0),
                         limit: r.qualityLimitationReason || '',
                         enc: r.encoderImplementation || '',
+                        codec: codecName(stats, r),
                     });
                 });
             }
@@ -1272,6 +1273,7 @@ ZaliMixin(ZaliInterface, class {
                         lost: r.packetsLost || 0,
                         freezes: r.freezeCount || 0,
                         dec: r.decoderImplementation || '',
+                        codec: codecName(stats, r),
                     });
                 });
             }
@@ -1282,8 +1284,8 @@ ZaliMixin(ZaliInterface, class {
         this.checkVoiceSfuCodecHealth(encodeChecks, decodeChecks);
         if (!out.length && !inbound.length) return;
         this.voiceDiag('sfu-health', {
-            out: out.map(o => `${o.rid}:${o.res}@${o.fps}:${o.kbps}k${o.limit && o.limit !== 'none' ? `:${o.limit}` : ''}${o.enc ? `:${o.enc}` : ''}`).join(' '),
-            in: inbound.map(i => `${i.from}/${i.src}:${i.res}@${i.fps}:${i.kbps}k:lost${i.lost}:frz${i.freezes}${i.dec ? `:${i.dec}` : ''}`).join(' '),
+            out: out.map(o => `${o.rid}:${o.res}@${o.fps}:${o.kbps}k${o.limit && o.limit !== 'none' ? `:${o.limit}` : ''}${o.codec ? `:${o.codec}` : ''}${o.enc ? `:${o.enc}` : ''}`).join(' '),
+            in: inbound.map(i => `${i.from}/${i.src}:${i.res}@${i.fps}:${i.kbps}k:lost${i.lost}:frz${i.freezes}${i.codec ? `:${i.codec}` : ''}${i.dec ? `:${i.dec}` : ''}`).join(' '),
             via: `${transport.pub || '-'}/${transport.sub || '-'}`,
         });
     }

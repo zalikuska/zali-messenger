@@ -4298,6 +4298,15 @@ html[data-appearance="light"] .theme-violet { --swatch: #803af0; }
     cursor: pointer;
 }
 
+/* Тонкая настройка обработки голоса: параметр, недоступный при выключенной обработке. */
+.settings-field.is-disabled {
+    opacity: .45;
+}
+
+.settings-field.is-disabled .settings-range {
+    cursor: default;
+}
+
 .settings-log-body {
     position: relative;
     z-index: 1;
@@ -13315,6 +13324,7 @@ body[data-design-mode="focus"] [data-settings-section="design"] { order: 22; }
 body[data-design-mode="focus"] [data-settings-section="navigation"] { order: 23; }
 body[data-design-mode="focus"] [data-settings-group="sound"] { order: 30; }
 body[data-design-mode="focus"] [data-settings-section="audio"] { order: 31; }
+body[data-design-mode="focus"] [data-settings-section="voice-fx"] { order: 31; }
 body[data-design-mode="focus"] [data-settings-section="notify-sound"] { order: 32; }
 body[data-design-mode="focus"] [data-settings-group="account"] { order: 40; }
 body[data-design-mode="focus"] [data-settings-section="session"] { order: 41; }

@@ -635,6 +635,10 @@ ZaliMixin(ZaliInterface, class {
             });
             if (imported > 0) {
                 this.trace(`syncIncomingKeyEnvelopes reason=${reason} imported=${imported}`);
+                // New key material: restart the republish backoff (see
+                // requestKeyRepublishForDecryptFailure) rather than keep the long
+                // delays earned while nothing was arriving.
+                this._republishAskCount?.clear();
                 if (triggerRefresh) this.refreshAfterKey();
             }
             return imported;

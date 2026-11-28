@@ -90,14 +90,29 @@ class ZaliCore {
     ) -> [String] {
         var keys: [String] = []
 
+        // This conversation's own key and its older (`alt:`) keys, BEFORE the generic tail
+        // the callers append. That tail walks the whole map in sorted order under a cap, and
+        // `alt:` entries sort ahead of `dm:`/`server:` ones — so on a device with a long key
+        // history the first slots went to the `alt:` keys of conversations whose names come
+        // earlier in the alphabet, and the key a message was written under was never tried.
+        // Mirror of native/cache.rs::candidate_message_keys and ZaliCoreBridge.kt.
+        func pushOwnScope(_ scope: String) {
+            pushCandidateKey(&keys, conversationKeys[scope])
+            let prefix = "alt:\(scope):"
+            for name in conversationKeys.keys.filter({ $0.hasPrefix(prefix) }).sorted() {
+                pushCandidateKey(&keys, conversationKeys[name])
+            }
+        }
+
+
         // A message scoped to a server is never a DM, even if channelId is missing —
         // falling through to a DM-scope lookup here would key it under the wrong scope.
         if let serverId, !serverId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if let channelId, let scope = serverConversationScope(serverId, channelId) {
-                pushCandidateKey(&keys, conversationKeys[scope])
+                pushOwnScope(scope)
             }
         } else if let participantA, let participantB, let scope = dmConversationScope(participantA, participantB) {
-            pushCandidateKey(&keys, conversationKeys[scope])
+            pushOwnScope(scope)
         }
 
         // Always keep currentKey as a candidate (deduped, appended after any scope key):

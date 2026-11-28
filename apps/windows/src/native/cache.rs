@@ -234,28 +234,47 @@ pub(crate) fn candidate_message_keys(
     channel_id: Option<&str>,
 ) -> Vec<String> {
     let mut keys = Vec::new();
-    if let (Some(server_id), Some(channel_id)) = (server_id, channel_id) {
-        if let Some(scope) = server_conversation_scope(server_id, channel_id) {
-            if let Some(key) = conversation_keys.get(&scope) {
-                push_candidate_key(&mut keys, key.clone());
-            }
-        }
+    // The scope this message belongs to; its key — and the `alt:` keys this device
+    // holds for the SAME scope — are the only candidates that can realistically work.
+    let own_scope: Option<String> = if let (Some(server_id), Some(channel_id)) = (server_id, channel_id) {
+        server_conversation_scope(server_id, channel_id)
     } else {
         let sender = record.get("sender").and_then(Value::as_str).unwrap_or("");
         let receiver = record.get("receiver").and_then(Value::as_str).unwrap_or("");
-        let peer = if sender.trim() == current_username.trim() {
+        // Case-insensitive: usernames differ from the login the user typed only in
+        // casing, and a case-sensitive test turned the OTHER side into «me» and
+        // produced the scope `dm:me:me`.
+        let peer = if sender.trim().to_lowercase() == current_username.trim().to_lowercase() {
             receiver
         } else {
             sender
         };
-        if let Some(scope) = dm_conversation_scope(current_username, peer) {
-            if let Some(key) = conversation_keys.get(&scope) {
-                push_candidate_key(&mut keys, key.clone());
-            }
+        dm_conversation_scope(current_username, peer)
+    };
+    if let Some(scope) = &own_scope {
+        if let Some(key) = conversation_keys.get(scope) {
+            push_candidate_key(&mut keys, key.clone());
         }
     }
     if keys.is_empty() {
         push_candidate_key(&mut keys, current_key);
+    }
+    // This conversation's own older keys, BEFORE the generic tail. The tail walks the
+    // whole map in sorted order under a cap of MAX_DECRYPT_CANDIDATES, and `alt:`
+    // entries sort ahead of `dm:`/`server:` ones — so on a device with a long key
+    // history the first slots were taken by the `alt:` keys of conversations whose
+    // names come earlier in the alphabet, and the key a message was actually written
+    // under never got tried («зашифровано другим ключом» with the key on the device).
+    if let Some(scope) = &own_scope {
+        let prefix = format!("alt:{}:", scope);
+        let mut own_alts: Vec<&String> = conversation_keys
+            .keys()
+            .filter(|name| name.starts_with(&prefix))
+            .collect();
+        own_alts.sort();
+        for name in own_alts {
+            push_candidate_key(&mut keys, conversation_keys[name].clone());
+        }
     }
     // Last-resort fallback: try every other known conversation key too. Mirrors the macOS
     // client (WebView.swift renderHistoryRecord) — a message whose scope→key mapping is
@@ -372,6 +391,60 @@ mod tests {
             None,
         );
         assert_eq!(keys[0], "scoped-key");
+    }
+
+    /// A device with a long key history: `alt:` entries of earlier-sorted conversations
+    /// must not push this conversation's own older key out of the capped candidate list.
+    #[test]
+    fn candidate_message_keys_tries_own_scope_alts_before_other_conversations() {
+        let mut conversation_keys = HashMap::new();
+        conversation_keys.insert("dm:pivovarca:zalikus".to_string(), "active".to_string());
+        conversation_keys.insert(
+            "alt:dm:pivovarca:zalikus:old-own".to_string(),
+            "old-own".to_string(),
+        );
+        for peer in ["amidaland", "griboed", "igorek", "kleywo", "6742", "abc"] {
+            for i in 0..3 {
+                conversation_keys.insert(
+                    format!("alt:dm:{}:zalikus:old{}", peer, i),
+                    format!("other-{}-{}", peer, i),
+                );
+            }
+        }
+        let record = serde_json::json!({ "sender": "Pivovarca", "receiver": "zalikus" });
+        let keys = candidate_message_keys("current", &conversation_keys, "zalikus", &record, None, None);
+        assert_eq!(keys[0], "active");
+        assert_eq!(keys[1], "old-own");
+        assert!(keys.len() <= MAX_DECRYPT_CANDIDATES);
+    }
+
+    #[test]
+    fn candidate_message_keys_finds_server_channel_alts() {
+        let mut conversation_keys = HashMap::new();
+        conversation_keys.insert("server:s1:s1-general".to_string(), "derived".to_string());
+        conversation_keys.insert(
+            "alt:server:s1:s1-general:random".to_string(),
+            "random".to_string(),
+        );
+        for i in 0..20 {
+            conversation_keys.insert(format!("alt:dm:a{}:b:k", i), format!("noise-{}", i));
+        }
+        let record = serde_json::json!({ "sender": "x", "receiver": "s1-general" });
+        let keys = candidate_message_keys(
+            "current", &conversation_keys, "zalikus", &record, Some("s1"), Some("s1-general"),
+        );
+        assert_eq!(&keys[..2], &["derived".to_string(), "random".to_string()]);
+    }
+
+    /// The login casing may differ from the server's; the peer must still be the
+    /// other participant, not «me» again.
+    #[test]
+    fn candidate_message_keys_peer_detection_ignores_username_case() {
+        let mut conversation_keys = HashMap::new();
+        conversation_keys.insert("dm:bob:zalikus".to_string(), "scoped".to_string());
+        let record = serde_json::json!({ "sender": "zalikus", "receiver": "Bob" });
+        let keys = candidate_message_keys("cur", &conversation_keys, "Zalikus", &record, None, None);
+        assert_eq!(keys[0], "scoped");
     }
 
     #[test]

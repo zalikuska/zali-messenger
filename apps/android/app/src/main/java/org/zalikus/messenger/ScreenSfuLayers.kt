@@ -49,6 +49,8 @@ class ScreenSfuLayers private constructor(
         var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
         var lastNs = 0L
         @Volatile var paused = false
+        /** Частота по бюджету канала (ядро: `budget_fps`), ≤ [fps]; рисуем не чаще неё. */
+        @Volatile var effFps = fps
     }
 
     private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
@@ -84,7 +86,7 @@ class ScreenSfuLayers private constructor(
     }
 
     /** Бюджет слоёв от издателя: 0 — слой не рисуется и не кодируется (кроме превью). */
-    fun setBitrates(list: List<Int>) {
+    fun setBitrates(list: List<Int>, fps: List<Int> = emptyList()) {
         if (fallback) return
         list.forEachIndexed { i, bps ->
             val layer = layers.getOrNull(i) ?: return@forEachIndexed
@@ -96,6 +98,8 @@ class ScreenSfuLayers private constructor(
                 }
             } else {
                 layer.encoder.setBitrate(bps)
+                // Сначала падает частота (до 30 к/с), потом битрейт, слой выключается последним.
+                fps.getOrNull(i)?.takeIf { it > 0 }?.let { layer.effFps = it.coerceIn(1, layer.fps) }
                 if (layer.paused) {
                     layer.paused = false
                     if (i != previewIndex) layer.encoder.setSuspended(false) else layer.encoder.requestKeyframe()
@@ -179,7 +183,7 @@ class ScreenSfuLayers private constructor(
             for ((i, layer) in layers.withIndex()) {
                 if (layer.paused && i != previewIndex) continue
                 // Своя частота слоя: кадр не раньше, чем через ~0,9 интервала.
-                val interval = 1_000_000_000L / layer.fps
+                val interval = 1_000_000_000L / layer.effFps
                 if (layer.lastNs != 0L && ns - layer.lastNs < interval * 9 / 10) continue
                 layer.lastNs = ns
                 if (!EGL14.eglMakeCurrent(display, layer.eglSurface, layer.eglSurface, context)) continue
@@ -382,6 +386,10 @@ class ScreenSfuLayers private constructor(
                         put(JSONObject().apply {
                             put("rid", s.rid); put("width", dims[i].first); put("height", dims[i].second)
                             put("fps", s.fps); put("max_bitrate", s.maxBps)
+                            // Потолок слоя и порог частоты ядро считает от расчёта и кодека, а не от
+                            // общего потолка страницы (40 Мбит/с у f): иначе кодировщики и BWE брали
+                            // почти весь канал. Windows/macOS шлют то же.
+                            put("min_bitrate", s.minBps); put("target_bitrate", dims[i].third)
                         })
                     }
                 })

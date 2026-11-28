@@ -372,6 +372,13 @@ struct LayerStat {
     /// Кадров и разрывов RTP (кадр без предшественника) с прошлого отчёта.
     frames: u64,
     gaps: u64,
+    /// Частота кадров, к/с (сглаженная, окно как у битрейта) и кадры текущего окна.
+    fps: f64,
+    fps_frames: u64,
+    /// С какого момента слой идёт непрерывно: частоту судим не раньше `STARVE_WARMUP`.
+    fps_since: Option<Instant>,
+    /// Слой не успевает за нижними (кодировщик отправителя): зрителю его не предлагаем.
+    starved: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -746,6 +753,28 @@ const UPGRADE_MARGIN: f64 = 1.03;
 
 /// Сколько после первого кадра нового слоя PLI зрителя считаются досинхронизацией.
 const PLI_SETTLE: Duration = Duration::from_secs(3);
+
+/// Слой «голодает», если шлёт меньше этой частоты И меньше половины частоты нижнего слоя.
+/// Бюджет оболочек держит верхний слой не ниже 30 к/с (`budget_fps`), так что штатно сюда
+/// не попасть: 16–25 к/с на верхнем слое при 60 на среднем — это кодировщик отправителя, не
+/// канал (griboed → zalikus, 2026-11-28: f 16–25 к/с, h 60, оценка зрителя 19–85 Мбит/с).
+const STARVED_FPS: f64 = 24.0;
+/// Слой судим не раньше, чем через столько после начала потока (сглаживание ещё не набрано).
+const STARVE_WARMUP: Duration = Duration::from_secs(3);
+
+/// Голодает ли слой: `fps` — его частота, `ref_fps` — лучшая частота слоя ниже. Ниже 30 к/с у
+/// нижнего слоя сравнивать не с чем (статичный экран шлёт кадр в секунду на всех слоях).
+/// Вернуться — с запасом (гистерезис), чтобы зритель не прыгал между слоями.
+fn judge_starved(was: bool, fps: f64, ref_fps: f64) -> bool {
+    if ref_fps < 30.0 {
+        return false;
+    }
+    if was {
+        !(fps >= 30.0 || fps >= ref_fps * 0.75)
+    } else {
+        fps < STARVED_FPS && fps < ref_fps * 0.5
+    }
+}
 
 /// Ранжирование слоёв: q < h < f (так их называет клиент); прочее — по битрейту.
 fn layer_rank(rid: Option<Rid>) -> u8 {
@@ -2102,8 +2131,16 @@ impl Engine {
                 return;
             }
             let stat = s.layers.entry((data.mid, data.rid)).or_default();
+            // Слой возобновился (был пауза/обрыв): частота набирается заново.
+            if stat.last_seen.is_none_or(|t| now.duration_since(t) > Duration::from_millis(1500)) {
+                stat.fps = 0.0;
+                stat.fps_frames = 0;
+                stat.fps_since = Some(now);
+                stat.starved = false;
+            }
             stat.bytes += data.data.len() as u64;
             stat.frames += 1;
+            stat.fps_frames += 1;
             if !data.contiguous {
                 stat.gaps += 1;
             }
@@ -2231,6 +2268,9 @@ impl Engine {
                         // «откатывалась назад» (живой Windows → Mac 2026-11-22). Пик держится
                         // и спадает с полураспадом ~4 с.
                         stat.peak = rate.max(stat.peak * 0.5f64.powf(secs / 4.0));
+                        let fps_now = stat.fps_frames as f64 / secs;
+                        stat.fps = if stat.fps == 0.0 { fps_now } else { stat.fps * 0.8 + fps_now * 0.2 };
+                        stat.fps_frames = 0;
                         stat.bytes = 0;
                         stat.window_start = Some(now);
                     }
@@ -2238,6 +2278,40 @@ impl Engine {
                 if stat.last_seen.is_some_and(|t| now.duration_since(t) > Duration::from_millis(1500)) {
                     stat.bitrate = 0.0;
                     stat.peak = 0.0;
+                    stat.fps = 0.0;
+                    stat.starved = false;
+                }
+            }
+            // Слой, который кодировщик отправителя тянет вдвое хуже нижнего, зрителю не нужен:
+            // выбор шёл по битрейту и оценке канала, и зритель с запасом в десятки Мбит/с сидел на
+            // верхнем слое при 16–25 к/с, пока средний давал 60.
+            let mut mids: HashMap<Mid, Vec<(u8, Option<Rid>, f64)>> = HashMap::new();
+            for ((mid, rid), stat) in &s.layers {
+                let live = stat.last_seen.is_some_and(|t| now.duration_since(t) < Duration::from_millis(1500));
+                let warm = stat.fps_since.is_some_and(|t| now.duration_since(t) >= STARVE_WARMUP);
+                if live && warm {
+                    mids.entry(*mid).or_default().push((layer_rank(*rid), *rid, stat.fps));
+                }
+            }
+            for (mid, mut list) in mids {
+                list.sort_by_key(|(rank, _, _)| *rank);
+                for i in 0..list.len() {
+                    let ref_fps = list[..i].iter().map(|(_, _, f)| *f).fold(0.0, f64::max);
+                    let (_, rid, fps) = list[i];
+                    if let Some(stat) = s.layers.get_mut(&(mid, rid)) {
+                        let starved = judge_starved(stat.starved, fps, ref_fps);
+                        if starved != stat.starved {
+                            info!(
+                                "[SFU] layer {} publisher={} {:?}: {:.0} к/с при {:.0} у нижнего",
+                                if starved { "starved" } else { "recovered" },
+                                s.user,
+                                rid,
+                                fps,
+                                ref_fps
+                            );
+                            stat.starved = starved;
+                        }
+                    }
                 }
             }
         }
@@ -2267,7 +2341,7 @@ impl Engine {
                     s.id,
                     s.layers
                         .iter()
-                        .filter(|(_, st)| st.last_seen.is_some_and(|t| now.duration_since(t) < Duration::from_millis(1500)))
+                        .filter(|(_, st)| st.last_seen.is_some_and(|t| now.duration_since(t) < Duration::from_millis(1500)) && !st.starved)
                         .map(|((m, r), st)| (*m, *r, (st.bitrate.max(1.0), st.peak.max(st.bitrate).max(1.0)), s.layer_pixels.get(&(*m, *r)).copied().unwrap_or(0)))
                         .collect(),
                 )
@@ -2580,6 +2654,37 @@ impl Engine {
             self.stalled_out_dropped = 0;
             self.stalled_out_held = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod starve_tests {
+    use super::judge_starved;
+
+    #[test]
+    fn top_layer_far_below_the_lower_one_is_starved() {
+        // griboed → zalikus: f 16–25 к/с при h 60.
+        assert!(judge_starved(false, 16.0, 60.0));
+        assert!(judge_starved(false, 24.0 - 0.1, 60.0));
+    }
+
+    #[test]
+    fn budget_limited_layer_is_not_starved() {
+        // Оболочка держит пол 30 к/с: слой на бюджете 30–45 к/с — штатный, не голодный.
+        assert!(!judge_starved(false, 30.0, 60.0));
+        assert!(!judge_starved(false, 40.0, 60.0));
+        // Нижний слой сам медленный или экран статичен — сравнивать не с чем.
+        assert!(!judge_starved(false, 1.0, 1.0));
+        assert!(!judge_starved(false, 5.0, 25.0));
+    }
+
+    #[test]
+    fn recovers_only_with_margin() {
+        assert!(judge_starved(true, 26.0, 60.0), "всё ещё ниже 0,75 от нижнего и ниже 30");
+        assert!(!judge_starved(true, 46.0, 60.0));
+        assert!(!judge_starved(true, 30.0, 60.0));
+        // Просто выше порога входа, но ниже порога выхода — держится голодным (гистерезис).
+        assert!(judge_starved(true, 25.0, 60.0));
     }
 }
 

@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
-use zali_messenger_core::sfu_publisher::{LayerConfig, PublisherConfig, SfuPublisher, VideoCodec};
+use zali_messenger_core::sfu_publisher::{budget_fps, LayerConfig, PublisherConfig, SfuPublisher, VideoCodec};
 use windows::core::{factory, Interface, Result, BOOL, PWSTR};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
@@ -64,9 +64,6 @@ const THUMB_BUDGET: Duration = Duration::from_secs(6);
 /// (у каждого собеседника свой кодировщик WebRTC) не получил бы ни одного кадра, пока
 /// там ничего не сдвинется, — повторяем последний кадр не реже раза в секунду.
 const IDLE_REPEAT: Duration = Duration::from_secs(1);
-/// Во сколько раз потолок слоя SFU выше его расчётного битрейта (пиксели × к/с × bpp
-/// страницы): запас активной сцене, но не весь канал. 1080p60 → ~15 Мбит/с, 540p60 → ~3,7.
-const LAYER_TARGET_HEADROOM: f64 = 1.5;
 
 // --- источники -----------------------------------------------------------------------
 
@@ -913,6 +910,37 @@ fn new_audio_process(procs: &[privacy::ProcInfo], root: u32, known: &mut std::co
     fresh
 }
 
+/// Кто сейчас звучит и где он относительно вырезаемого дерева: строка вида
+/// `pid:exe:in|out` (in — внутри дерева `root`, его звук не попадёт в демонстрацию; out — попадёт)
+/// плюс пометка `main` у браузерного процесса нашего WebView2. Уходит в журнал страницы (отчёт
+/// «Отправить диагностику»): жалобы «в демонстрации слышно собеседника» (2026-11-24, 26, 27, 28)
+/// ни разу не удалось разобрать — этой строки в отчётах не было.
+fn screen_audio_census_line(root: u32) -> String {
+    let procs = privacy_win::process_table();
+    let tree = tree_pids(&procs, root);
+    let webview = loopback::main_webview_pid();
+    let mut parts: Vec<String> = privacy_win::audio_session_census()
+        .into_iter()
+        .filter(|(_, active)| *active)
+        .map(|(pid, _)| {
+            let name = procs.iter().find(|p| p.pid == pid).map(|p| p.id.as_str()).unwrap_or("?");
+            let place = if tree.contains(&pid) { "in" } else { "out" };
+            let main = if pid == webview { ":main" } else { "" };
+            format!("{pid}:{name}:{place}{main}")
+        })
+        .collect();
+    parts.sort();
+    let webviews = procs.iter().filter(|p| p.id == "msedgewebview2").count();
+    let webviews_out = procs.iter().filter(|p| p.id == "msedgewebview2" && !tree.contains(&p.pid)).count();
+    format!("active=[{}] webview2={webviews} outside={webviews_out}", parts.join(","))
+}
+
+fn emit_screen_audio_census(ctx: &StartContext, root: u32, why: &str, phase: &str) {
+    let line = screen_audio_census_line(root);
+    tracing::info!("[ZALI][WIN] media screen audio census ({phase}) root={root} ({why}) {line}");
+    ctx.events.emit(json!({ "event": "info", "code": "screen_audio_census", "stream": ctx.stream, "phase": phase, "root": root, "why": why, "census": line }));
+}
+
 fn screen_audio_exclude_self(ctx: &StartContext, stop: &AtomicBool, out: &mut ScreenAudioOut) -> AudioLoop {
     let (inside, outside) = webview2_tree_census();
     // outside — процессы WebView2 любых приложений, не только наши: тревожно, только если
@@ -929,6 +957,8 @@ fn screen_audio_exclude_self(ctx: &StartContext, stop: &AtomicBool, out: &mut Sc
             return AudioLoop::Done;
         }
     };
+    emit_screen_audio_census(ctx, root, why, "open");
+    let mut census_at = Instant::now();
     let mut generation = privacy::generation();
     // Кто уже был в вырезаемом дереве при открытии захвата. Процесс, появившийся в нём
     // позже, мог не попасть в исключение (см. `new_audio_process`) — захват открываем заново.
@@ -942,6 +972,11 @@ fn screen_audio_exclude_self(ctx: &StartContext, stop: &AtomicBool, out: &mut Sc
                 return AudioLoop::Switch;
             }
             generation = now_generation;
+        }
+        // Раз в 20 с — кто звучит (голос звонка заиграл уже после открытия захвата).
+        if census_at.elapsed() >= Duration::from_secs(20) {
+            census_at = Instant::now();
+            emit_screen_audio_census(ctx, root, why, "tick");
         }
         if opened.elapsed() >= REOPEN_MIN_AGE && watched.elapsed() >= Duration::from_millis(500) {
             watched = Instant::now();
@@ -1183,6 +1218,8 @@ fn fit_box(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
 #[derive(Default)]
 struct SfuControl {
     bitrates: Option<Vec<u64>>,
+    /// Частота слоёв по тому же бюджету (считает ядро: `budget_fps`); нет — считаем сами.
+    fps: Option<Vec<u32>>,
     keyframes: Vec<usize>,
 }
 
@@ -1190,7 +1227,7 @@ struct SfuLayer {
     width: u32,
     height: u32,
     fps: u32,
-    /// Частота по бюджету (`budget_fps`), ≤ `fps`.
+    /// Частота по бюджету (`budget_fps` ядра), ≤ `fps`.
     eff_fps: u32,
     interval: Duration,
     next_due: Instant,
@@ -1256,15 +1293,19 @@ impl SfuSession {
                 .layers
                 .iter()
                 .zip(dims)
-                // Потолок слоя — его расчётный битрейт (пиксели × к/с × bpp) с запасом на
-                // активные сцены, а не общий потолок страницы (40 Мбит/с у f, 12 у h). С общим
-                // при высокой оценке Wi-Fi кодировщики получали почти весь канал: h 540p шёл
-                // на 5,7 Мбит/с, ключевые 1080p раздувались, а BWE зондировал паддингом до суммы
-                // потолков (52 Мбит/с). Канал Windows забивался своим же трафиком — 5–6 % потерь
-                // на всём, голос тоже (живой Windows → Mac 2026-11-22; без демонстрации 0,2 %).
-                .map(|(l, d)| {
-                    let max = ((d.3 as f64 * LAYER_TARGET_HEADROOM) as u64).clamp(l.min_bps, l.max_bps);
-                    LayerConfig { rid: l.rid.clone(), width: d.0, height: d.1, fps: d.2, max_bitrate: max, min_bitrate: Some(l.min_bps) }
+                // Потолок слоя считает ядро: расчётный битрейт (пиксели × к/с × bpp страницы) ×
+                // запас × выигрыш кодека (`LayerConfig::cap`), а не общий потолок страницы
+                // (40 Мбит/с у f, 12 у h). С общим при высокой оценке Wi-Fi кодировщики получали
+                // почти весь канал, а BWE зондировал паддингом до суммы потолков (52 Мбит/с):
+                // 5–6 % потерь на всём, голос тоже (живой Windows → Mac 2026-11-22).
+                .map(|(l, d)| LayerConfig {
+                    rid: l.rid.clone(),
+                    width: d.0,
+                    height: d.1,
+                    fps: d.2,
+                    max_bitrate: l.max_bps,
+                    min_bitrate: Some(l.min_bps),
+                    target_bitrate: Some(d.3),
                 })
                 .collect(),
             start_bitrate: Some(spec.start_bitrate),
@@ -1287,7 +1328,10 @@ impl SfuSession {
                     }
                     "bitrates" => {
                         let list = ev.get("bitrates").and_then(Value::as_array).map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0)).collect());
-                        ctl.lock().unwrap_or_else(|p| p.into_inner()).bitrates = list;
+                        let fps = ev.get("fps").and_then(Value::as_array).map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as u32).collect());
+                        let mut c = ctl.lock().unwrap_or_else(|p| p.into_inner());
+                        c.bitrates = list;
+                        c.fps = fps;
                     }
                     "stats" | "closed" | "connected" => tracing::info!("[ZALI][WIN] media screen sfu stream={stream} {text}"),
                     _ => {}
@@ -1334,17 +1378,23 @@ impl SfuSession {
 
     /// Бюджет слоёв и запросы ключевых кадров от издателя → кодировщикам.
     fn apply_control(&mut self) {
-        let (bitrates, keyframes) = {
+        let (bitrates, fps_list, keyframes) = {
             let mut c = self.control.lock().unwrap_or_else(|p| p.into_inner());
-            (c.bitrates.take(), std::mem::take(&mut c.keyframes))
+            (c.bitrates.take(), c.fps.take(), std::mem::take(&mut c.keyframes))
         };
+        let codec = self.codec;
         if let Some(list) = bitrates {
-            for (layer, bps) in self.layers.iter_mut().zip(list) {
+            for (i, (layer, bps)) in self.layers.iter_mut().zip(list).enumerate() {
                 if bps == 0 {
                     layer.paused = true;
                 } else {
                     layer.encoder.set_bitrate(bps.min(u32::MAX as u64) as u32);
-                    let eff = budget_fps(bps, layer.width, layer.height, layer.fps);
+                    let eff = fps_list
+                        .as_ref()
+                        .and_then(|f| f.get(i).copied())
+                        .filter(|f| *f > 0)
+                        .map(|f| f.min(layer.fps).max(1))
+                        .unwrap_or_else(|| budget_fps(bps, layer.width, layer.height, layer.fps, codec));
                     if eff != layer.eff_fps {
                         layer.eff_fps = eff;
                         layer.interval = Duration::from_micros(1_000_000 / eff as u64);
@@ -1400,16 +1450,6 @@ fn display_refresh_hz() -> Option<u32> {
     let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
     let ok = unsafe { EnumDisplaySettingsW(windows::core::PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool();
     (ok && mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency.clamp(24, 240))
-}
-
-/// Частота, на которую хватает бюджета слоя: сначала падает ЧАСТОТА (до 30 к/с, чтобы на кадр
-/// оставалось ~0,035 бита на пиксель), и только ниже — качество: частота держится на 30, а
-/// кодировщик сжимает сильнее (так просил пользователь, 2026-11-22: «сначала фпс до 30, потом
-/// качество»). Разрешение слой не меняет никогда.
-fn budget_fps(bps: u64, width: u32, height: u32, max_fps: u32) -> u32 {
-    let px = (width as f64 * height as f64).max(1.0);
-    let by_bits = (bps as f64 / (px * 0.035)).floor() as u32;
-    by_bits.clamp(30.min(max_fps), max_fps)
 }
 
 // --- скрытые приложения (privacy.rs, privacy_win.rs) ------------------------------------

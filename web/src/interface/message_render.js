@@ -124,7 +124,27 @@ ZaliMixin(ZaliInterface, class {
             details.channelId || '',
         ].join('|');
         if (!this._reportedDecryptFailures) this._reportedDecryptFailures = new Set();
-        if (key && this._reportedDecryptFailures.has(key)) return;
+        // The report is sent once per message, but asking the holders to republish is
+        // NOT: the request is a live push (server/src/conversation_keys.rs), so one
+        // sent while the peer was offline is simply lost. With the ask hanging off
+        // the first report only, a message stuck on «🔑 Получение ключа…» was never
+        // asked about again until the app was restarted. The ask has its own
+        // per-scope backoff (requestKeyRepublishForDecryptFailure), so it is safe to
+        // repeat on every failed render.
+        const askHolders = () => {
+            const askScope = details.scope || this.conversationScopeKey(
+                details.sender === this.myName() ? details.receiver : details.sender,
+                details.serverId,
+                details.channelId,
+            );
+            if (!askScope) return;
+            this.requestKeyRepublishForDecryptFailure(askScope)
+                .catch(err => this.trace(`requestKeyRepublishForDecryptFailure failed error=${err?.message || err}`));
+        };
+        if (key && this._reportedDecryptFailures.has(key)) {
+            askHolders();
+            return;
+        }
         if (key) {
             this._reportedDecryptFailures.add(key);
             // Bounded so a long-lived tab doesn't grow this forever.
@@ -189,25 +209,35 @@ ZaliMixin(ZaliInterface, class {
             // Explicitly caught: every helper it calls swallows its own errors today,
             // but this is fire-and-forget from a render path — one future throw in
             // that chain would surface as an unhandled rejection instead of a trace.
-            if (scope) {
-                this.requestKeyRepublishForDecryptFailure(scope)
-                    .catch(err => this.trace(`requestKeyRepublishForDecryptFailure failed error=${err?.message || err}`));
-            }
+            askHolders();
         } catch (e) {
             this.trace(`reportDecryptFailure failed error=${e?.message || e}`);
+            // A telemetry timeout must not also cancel the recovery it was meant to
+            // accompany (the cooldown absorbs a second call if the first one ran).
+            askHolders();
         }
     }
 
     // Rate-limited per scope: a screenful of undecryptable history would otherwise
     // fire one request per message, and every request fans out to every device of
     // every participant.
-    async requestKeyRepublishForDecryptFailure(scope, { cooldownMs = 60000 } = {}) {
+    //
+    // Backs off 1 → 2 → 5 → 10 min per scope while the messages stay unreadable
+    // (the count resets when a sync imports new key material), and schedules a
+    // re-check so a chat left open on the placeholder asks again by itself.
+    async requestKeyRepublishForDecryptFailure(scope, { cooldownMs = null } = {}) {
         const scoped = this.canonicalConversationScope(String(scope || '').trim());
         if (!scoped) return false;
         if (!this._republishAskedAt) this._republishAskedAt = new Map();
+        if (!this._republishAskCount) this._republishAskCount = new Map();
+        const ladder = [60000, 120000, 300000, 600000];
+        const asked = Number(this._republishAskCount.get(scoped) || 0);
+        const wait = cooldownMs ?? ladder[Math.min(asked, ladder.length - 1)];
         const last = Number(this._republishAskedAt.get(scoped) || 0);
-        if (last && Date.now() - last < cooldownMs) return false;
+        if (last && Date.now() - last < wait) return false;
         this._republishAskedAt.set(scoped, Date.now());
+        this._republishAskCount.set(scoped, asked + 1);
+        this.scheduleKeyRepublishRetry(scoped, ladder[Math.min(asked + 1, ladder.length - 1)]);
         const ok = await this.requestKeyRepublish(scoped, { reason: 'decrypt_failure' });
         if (ok) {
             // The answer arrives as envelopes; pick them up without waiting for the
@@ -216,6 +246,30 @@ ZaliMixin(ZaliInterface, class {
             await this.syncIncomingKeyEnvelopes({ reason: 'decrypt_failure', triggerRefresh: true });
         }
         return ok;
+    }
+
+    // Nothing re-renders an idle chat, so without this the placeholder would sit
+    // there until the user touched something. When the timer fires and the chat is
+    // still the one that is unreadable, refreshAfterKey() pulls envelopes and, if
+    // placeholders remain, reloads history — which fails to decrypt again and
+    // re-enters the backoff above, now past its cooldown. One timer per scope; a
+    // hidden window skips it (the next visible render asks instead).
+    scheduleKeyRepublishRetry(scoped, delayMs) {
+        if (!this._republishRetryTimers) this._republishRetryTimers = new Map();
+        if (this._republishRetryTimers.has(scoped)) return;
+        const timer = setTimeout(() => {
+            this._republishRetryTimers.delete(scoped);
+            if (!this.S.session?.token) return;
+            if (typeof document !== 'undefined' && document.hidden) return;
+            const current = this.S.navMode === 'servers'
+                ? this.conversationScopeKey(null, this.S.activeServer, this.S.activeChannel)
+                : this.conversationScopeKey(this.S.current, null, null);
+            if (!current || this.canonicalConversationScope(String(current).trim()) !== scoped) return;
+            this.trace(`keyRepublishRetry scope=${scoped}`);
+            void this.refreshAfterKey();
+        }, delayMs + 2000);
+        timer?.unref?.();
+        this._republishRetryTimers.set(scoped, timer);
     }
 
     hydrateGifMedia(root = document) {

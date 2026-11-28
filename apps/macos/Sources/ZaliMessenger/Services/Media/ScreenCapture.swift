@@ -322,15 +322,17 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                 let lw = max(16, Int((Double(w) / max(spec.scale, 1)).rounded()) & ~1)
                 let lh = max(16, Int((Double(h) / max(spec.scale, 1)).rounded()) & ~1)
                 let lfps = max(1, min(spec.fps, rate))
-                let lowerEncoder = try H264Encoder(width: lw, height: lh, fps: lfps, bitrate: bps(spec, lw, lh, lfps), keyframeSeconds: 10, codec: codec)
+                let target = bps(spec, lw, lh, lfps)
+                let lowerEncoder = try H264Encoder(width: lw, height: lh, fps: lfps, bitrate: target, keyframeSeconds: 10, codec: codec)
                 let index = lowerLayers.count
                 lowerEncoder.onOutput = { [weak self] out in self?.layerOutput(index, out) }
                 lowerLayers.append(lowerEncoder)
-                info.append(.init(rid: spec.rid, width: lw, height: lh, fps: lfps, maxBitrate: spec.maxBps))
+                info.append(.init(rid: spec.rid, width: lw, height: lh, fps: lfps, maxBitrate: spec.maxBps, minBitrate: spec.minBps, targetBitrate: target))
             }
             let topFps = max(1, min(top.fps, rate))
-            encoder = try H264Encoder(width: w, height: h, fps: topFps, bitrate: bps(top, w, h, topFps), keyframeSeconds: 10, codec: codec)
-            info.append(.init(rid: top.rid, width: w, height: h, fps: topFps, maxBitrate: top.maxBps))
+            let topTarget = bps(top, w, h, topFps)
+            encoder = try H264Encoder(width: w, height: h, fps: topFps, bitrate: topTarget, keyframeSeconds: 10, codec: codec)
+            info.append(.init(rid: top.rid, width: w, height: h, fps: topFps, maxBitrate: top.maxBps, minBitrate: top.minBps, targetBitrate: topTarget))
             layerCount = layers.count
             layerInfo = info
             self.previewLayer = max(0, min(previewLayer, layers.count - 1))
@@ -432,10 +434,13 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Бюджет слоёв снизу вверх, бит/с (из оценки канала издателя). 0 — слой выключить:
     /// не кодировать, пока бюджет не вернётся; включённый снова начинает с ключевого кадра.
-    func setLayerBitrates(_ bitrates: [Int]) {
+    /// `fps` — частота слоёв по тому же бюджету (считает ядро, `budget_fps`): сначала падает
+    /// частота (до 30 к/с), потом битрейт, слой выключается последним. Пусто — не трогаем.
+    func setLayerBitrates(_ bitrates: [Int], fps: [Int] = []) {
         guard layerCount > 0 else { return }
         for (i, bps) in bitrates.enumerated() where bps > 0 {
             layerEncoder(i)?.setBitrate(bps)
+            if i < fps.count, fps[i] > 0 { layerEncoder(i)?.setFrameRateLimit(fps[i]) }
         }
         videoQueue.async { [self] in
             for (i, bps) in bitrates.enumerated() where i < layerCount {

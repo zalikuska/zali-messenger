@@ -68,9 +68,23 @@ object ZaliCoreBridge {
      */
     const val MAX_DECRYPT_CANDIDATES: Int = 12
 
+    /**
+     * Зеркало `canonicalConversationScope` в вебе (`web/src/interface/conversation_keys.js`):
+     * веб кладёт ключи в карту под scope из имён в нижнем регистре, и ЭТА строка
+     * ищется в той же карте — они обязаны совпасть до символа.
+     *
+     * Имена приходят из записи сообщения, то есть в написании сервера («Pivovarca»),
+     * а веб строит scope из `pivovarca`. Без `lowercase()` для любого ника с заглавной
+     * буквой запись в карте не находилась никогда: `hasConversationScopeKey` отвечал
+     * «ключа нет», каждое сообщение переписки висело на «🔑 Получение ключа…» вечно
+     * (репорт 4f020be3, 2026-11-28, 17 сообщений с Pivovarca при `keyMatches=true`),
+     * а расшифровка шла одним `currentE2eKey`. Порядок участников тоже считается по
+     * нижнему регистру: `Zulu` по коду символа раньше `test`, а `zulu` — позже.
+     * macOS и Windows это делают давно (`ZaliCore.swift`, `native/cache.rs`).
+     */
     fun dmConversationScope(a: String, b: String): String? {
-        val first = a.trim()
-        val second = b.trim()
+        val first = a.trim().lowercase()
+        val second = b.trim().lowercase()
         if (first.isEmpty() || second.isEmpty()) return null
         val sorted = listOf(first, second).sorted()
         return "dm:${sorted[0]}:${sorted[1]}"
@@ -150,12 +164,23 @@ object ZaliCoreBridge {
         channelId: String? = null,
     ): List<String> {
         val keys = mutableListOf<String>()
-        if (!serverId.isNullOrBlank()) {
-            if (channelId != null) {
-                serverConversationScope(serverId, channelId)?.let { pushCandidateKey(keys, conversationKeys[it]) }
-            }
+        val ownScope: String? = if (!serverId.isNullOrBlank()) {
+            if (channelId != null) serverConversationScope(serverId, channelId) else null
         } else if (participantA != null && participantB != null) {
-            dmConversationScope(participantA, participantB)?.let { pushCandidateKey(keys, conversationKeys[it]) }
+            dmConversationScope(participantA, participantB)
+        } else null
+        ownScope?.let { pushCandidateKey(keys, conversationKeys[it]) }
+        // Старые ключи ЭТОЙ ЖЕ переписки — до общего хвоста. Хвост идёт по всей карте в
+        // отсортированном порядке под потолком в MAX_DECRYPT_CANDIDATES, а записи `alt:`
+        // сортируются раньше `dm:`/`server:`: на устройстве с длинной историей ключей
+        // первые слоты занимали `alt:`-ключи чатов с ником раньше по алфавиту, и ключ, которым
+        // сообщение реально написано, не пробовался вовсе («зашифровано другим ключом» при
+        // ключе на устройстве). Зеркало `native/cache.rs::candidate_message_keys`.
+        ownScope?.let { scope ->
+            val prefix = "alt:$scope:"
+            for (name in conversationKeys.keys.filter { it.startsWith(prefix) }.sorted()) {
+                pushCandidateKey(keys, conversationKeys[name])
+            }
         }
         pushCandidateKey(keys, currentKey)
         for (scope in conversationKeys.keys.sorted()) {

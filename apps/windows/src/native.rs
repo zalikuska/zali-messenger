@@ -59,7 +59,7 @@ const BRIDGE_PROTOCOL_JSON: &str = include_str!("../../../web/bridge_protocol.js
 // `version`, which must stay strict SemVer for Cargo itself and no longer tracks
 // this value 1:1. Bump this — and the mirror in scripts/build_app.sh's
 // APP_VERSION — on every release published via POST /api/version.
-const APP_DISPLAY_VERSION: &str = "0.2b95";
+const APP_DISPLAY_VERSION: &str = "0.2b96";
 
 include!(concat!(env!("OUT_DIR"), "/bridge_protocol.rs"));
 
@@ -2010,12 +2010,14 @@ pub fn handle_ipc_message(
                         requested_key.clone()
                     },
                     guard.current_device_id.clone(),
+                    guard.conversation_keys.clone(),
                 )
             };
             let proxy = proxy.clone();
             runtime.spawn(async move {
                 refresh_server_history(
-                    snapshot.0, snapshot.1, snapshot.3, server_id, channel_id, snapshot.2, proxy,
+                    snapshot.0, snapshot.1, snapshot.3, server_id, channel_id, snapshot.2,
+                    snapshot.4, proxy,
                 )
                 .await;
             });
@@ -2284,6 +2286,8 @@ pub fn handle_ipc_message(
                     requested_peer.clone(),
                     key,
                     guard.current_device_id.clone(),
+                    guard.conversation_keys.clone(),
+                    guard.current_username.trim().to_string(),
                 );
                 // Previously gated on is_direct_message_key(&snapshot.3), which checks for a
                 // "zali-e2e:v1:dm:" prefix that no key produced anywhere in this codebase
@@ -2303,7 +2307,8 @@ pub fn handle_ipc_message(
                     let proxy = proxy.clone();
                     runtime.spawn(async move {
                         refresh_direct_history(
-                            snapshot.0, snapshot.1, snapshot.2, snapshot.3, snapshot.4, proxy,
+                            snapshot.0, snapshot.1, snapshot.2, snapshot.3, snapshot.5, snapshot.6,
+                            snapshot.4, proxy,
                         )
                         .await;
                     });

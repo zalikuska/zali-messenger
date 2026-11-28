@@ -272,6 +272,7 @@ pub fn handle(request: MediaRequest, events: EventSink) {
         }
         "set_processing" => {
             mic::set_processing(Processing::from_flags(&request.options, mic::current_processing()));
+            mic::set_tuning(super::format::Tuning::from_options(&request.options, mic::current_tuning()));
         }
         // NV12 без сжатия: каждый кадр и так ключевой (слоям SFU ключевые кадры
         // заказывает издатель ядра, screen.rs).

@@ -196,7 +196,13 @@ class ScreenCaptureService : Service() {
                         "keyframe" -> layers.requestKeyframe(ev.optInt("layer", 0))
                         "bitrates" -> {
                             val list = ev.optJSONArray("bitrates")
-                            if (list != null) layers.setBitrates((0 until list.length()).map { list.optInt(it, 0) })
+                            if (list != null) {
+                                val fpsList = ev.optJSONArray("fps")
+                                layers.setBitrates(
+                                    (0 until list.length()).map { list.optInt(it, 0) },
+                                    fpsList?.let { f -> (0 until f.length()).map { f.optInt(it, 0) } } ?: emptyList(),
+                                )
+                            }
                             NativeBridge.activeInstance?.onMediaSfuEvent(req, ev)
                         }
                         else -> NativeBridge.activeInstance?.onMediaSfuEvent(req, ev)

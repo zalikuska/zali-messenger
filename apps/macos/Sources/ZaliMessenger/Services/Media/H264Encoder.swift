@@ -58,6 +58,10 @@ final class H264Encoder {
     private var forceKey = true
     private var lastEncodeHost: UInt64 = 0
     private var encodeFailures = 0
+    /// Частота по бюджету канала (≤ `fps`): кадры сверх неё не кодируем. 0 — без ограничения.
+    private var frameRateLimit = 0
+    /// Срок следующего кадра при ограничении частоты (мкс, `MediaClock`); 0 — не задан.
+    private var nextDueMicros: Int64 = 0
 
     /// - bitrate: явный битрейт (слой для сети, его меняет `setBitrate`); 0 — по bitsPerPixel.
     /// - keyframeSeconds: ключевой кадр по таймеру. Для сети — реже: каждый ключевой кадр
@@ -146,6 +150,18 @@ final class H264Encoder {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits)
     }
 
+    /// Частота слоя по бюджету канала (SFU): падает раньше битрейта. Кодировщику сообщаем
+    /// новую ожидаемую частоту — он делит на неё бюджет кадра.
+    func setFrameRateLimit(_ limit: Int) {
+        let value = max(1, min(limit, fps))
+        lock.lock()
+        let changed = frameRateLimit != value
+        frameRateLimit = value
+        let s = session
+        lock.unlock()
+        if changed, let s { VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: value as NSNumber) }
+    }
+
     /// Кодирует кадр. Чаще `fps` не кодирует (камера/экран могут отдавать больше).
     func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime) {
         lock.lock()
@@ -157,6 +173,20 @@ final class H264Encoder {
         if lastEncodeHost != 0, MediaClock.micros(hostTime: now &- lastEncodeHost) < minGapMicros, !forceKey {
             lock.unlock()
             return
+        }
+        // Частота по бюджету канала (ниже `fps`): пейсер по сроку следующего кадра. Простой зазор
+        // квантует источник 60 Гц до 60 или 30 к/с, а лимит 45 должен дать ~45: кадр берём не
+        // раньше, чем за 0,4 интервала до срока, срок сдвигаем на интервал (после паузы — заново).
+        if frameRateLimit > 0, frameRateLimit < fps {
+            let nowMicros = Int64(MediaClock.micros(hostTime: now))
+            let interval = Int64(1_000_000 / frameRateLimit)
+            if nextDueMicros != 0, nowMicros < nextDueMicros - interval * 4 / 10, !forceKey {
+                lock.unlock()
+                return
+            }
+            nextDueMicros = nextDueMicros != 0 && nowMicros < nextDueMicros + interval ? nextDueMicros + interval : nowMicros + interval
+        } else {
+            nextDueMicros = 0
         }
         // Вход другого размера масштабируем сами: VideoToolbox на несовпадающем входе
         // (камера 1920×1080 → энкодер 1280×720) выдавал чёрные кадры (стенд 2026-11-12).

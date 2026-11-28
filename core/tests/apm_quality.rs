@@ -10,7 +10,7 @@
 //! измерений — нет.
 #![cfg(feature = "apm")]
 
-use zali_messenger_core::audio_processing::{VoiceProcessingConfig, VoiceProcessor, VoiceProcessingStats, FRAME, NS_DELAY_FRAMES, SAMPLE_RATE};
+use zali_messenger_core::audio_processing::{VoiceProcessingConfig, VoiceProcessor, VoiceProcessingStats, VoiceTuning, FRAME, NS_DELAY_FRAMES, SAMPLE_RATE};
 
 const SR: usize = SAMPLE_RATE as usize;
 
@@ -922,3 +922,202 @@ fn phrase_start_after_long_silence_is_not_eaten() {
       }
     }
 }
+
+// ── тонкая настройка (VoiceTuning) ──────────────────────────────────────────
+
+fn run_tuned(config: VoiceProcessingConfig, tuning: VoiceTuning, mic: &[f32]) -> Vec<f32> {
+    let mut p = VoiceProcessor::new(config);
+    p.set_tuning(tuning);
+    let mut out = Vec::with_capacity(mic.len());
+    for chunk in mic.chunks(FRAME) {
+        p.process_capture(chunk, &mut out);
+    }
+    out.resize(mic.len(), 0.0);
+    out
+}
+
+/// Тишина с редкими щелчками, между ними речь: смесь для проверки затвора.
+fn clicks_between_phrases() -> (Vec<f32>, Vec<f32>, impl Fn(usize) -> bool) {
+    let fx = fixtures();
+    let len = fx.len;
+    let segs: Vec<(f32, f32)> = (0..10).map(|k| (k as f32 * 6.0, k as f32 * 6.0 + 3.0)).collect();
+    let near = gate(&fx.near, &segs);
+    let clicks = keyboard(len, 0.03, 5);
+    let mic: Vec<f32> = (0..len).map(|i| near[i] + clicks[i]).collect();
+    let pause = move |i: usize| {
+        let t = i as f32 / SR as f32;
+        t > 1.0 && !segs.iter().any(|&(a, b)| t >= a - 0.05 && t < b + 0.4)
+    };
+    (mic, near, pause)
+}
+
+fn pause_energy(out: &[f32], pause: &dyn Fn(usize) -> bool) -> f64 {
+    let d = NS_DELAY_FRAMES * FRAME;
+    (0..out.len() - d).filter(|&i| pause(i)).map(|i| (out[i + d] as f64).powi(2)).sum()
+}
+
+#[test]
+fn default_tuning_is_a_no_op() {
+    // Стендовое поведение не должно зависеть от того, звали ли `set_tuning` со значениями по умолчанию.
+    let (mic, _, _) = clicks_between_phrases();
+    assert_eq!(run(AGC, &vec![0.0; mic.len()], &mic), run_tuned(AGC, VoiceTuning::DEFAULT, &mic));
+    // И значения вне диапазона обрезаются, а не ломают обработку.
+    let wild = VoiceTuning { ns_strength: 255, gate_enabled: true, gate_sensitivity: 255, gate_hold_ms: 60_000, gate_depth_db: 255, agc_target_dbfs: 100 };
+    let out = run_tuned(AGC, wild, &mic);
+    assert!(out.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+}
+
+#[test]
+fn gate_setting_controls_how_quiet_the_pauses_are() {
+    let (mic, near, pause) = clicks_between_phrases();
+    let on = run_tuned(AGC, VoiceTuning::DEFAULT, &mic);
+    let off = run_tuned(AGC, VoiceTuning { gate_enabled: false, ..VoiceTuning::DEFAULT }, &mic);
+    let shallow = run_tuned(AGC, VoiceTuning { gate_depth_db: 10, ..VoiceTuning::DEFAULT }, &mic);
+    let (e_on, e_off, e_shallow) = (pause_energy(&on, &pause), pause_energy(&off, &pause), pause_energy(&shallow, &pause));
+    eprintln!("паузы: затвор {e_on:e}, без затвора {e_off:e}, глубина 10 дБ {e_shallow:e}");
+    assert!(e_off > e_on * 10.0, "без затвора паузы должны быть заметно громче (≥10 дБ): {e_off:e} против {e_on:e}");
+    assert!(e_shallow > e_on * 2.0 && e_shallow <= e_off * 1.01, "мелкий затвор — между: {e_shallow:e}");
+    // Речь при выключенном затворе цела.
+    let (sim, level) = similarity(&off, &near, 1.0, &|_| true);
+    assert!(sim >= 0.7 && level >= -6.0, "речь без затвора: {sim:.3} ({level:+.1} дБ)");
+}
+
+#[test]
+fn gate_hold_keeps_the_gate_open_after_speech() {
+    // Длинное удержание — затвор закрывается позже, хвост после фразы громче.
+    let (mic, _, _) = clicks_between_phrases();
+    let short = run_tuned(AGC, VoiceTuning { gate_hold_ms: 0, ..VoiceTuning::DEFAULT }, &mic);
+    let long = run_tuned(AGC, VoiceTuning { gate_hold_ms: 1500, ..VoiceTuning::DEFAULT }, &mic);
+    let d = NS_DELAY_FRAMES * FRAME;
+    // Окно после каждой фразы: от 0.4 до 1.4 с после её конца (фразы 0–3, 6–9, … с).
+    let tail = |out: &[f32]| -> f64 {
+        (0..out.len() - d)
+            .filter(|&i| {
+                let t = i as f32 / SR as f32;
+                let phase = t % 6.0;
+                t > 1.0 && (3.4..4.4).contains(&phase)
+            })
+            .map(|i| (out[i + d] as f64).powi(2))
+            .sum()
+    };
+    let (a, b) = (tail(&short), tail(&long));
+    eprintln!("хвост: удержание 0 мс {a:e}, 1500 мс {b:e}");
+    assert!(b > a * 2.0, "с удержанием 1.5 с хвост после речи должен звучать: {b:e} против {a:e}");
+}
+
+#[test]
+fn noise_strength_caps_how_much_noise_is_removed() {
+    let fx = fixtures();
+    let mut rng = Rng(21);
+    let len = fx.len;
+    let mut noise: Vec<f32> = (0..len).map(|_| rng.next()).collect();
+    scale_to(&mut noise, energy(&fx.near) / 10f64.powf(0.5));
+    let mic: Vec<f32> = (0..len).map(|i| fx.near[i] + noise[i]).collect();
+    let ce = frame_db(&fx.near);
+    let atten = |t: VoiceTuning| -> f64 {
+        let out = run_tuned(NS, t, &mic);
+        let (mut em, mut eo) = (0.0, 0.0);
+        let d = NS_DELAY_FRAMES;
+        for f in (SR / FRAME)..ce.len() - d {
+            if ce[f] < -70.0 && ce[f + 1] < -70.0 {
+                em += energy(&mic[f * FRAME..f * FRAME + FRAME]);
+                eo += energy(&out[(f + d) * FRAME..(f + d) * FRAME + FRAME]);
+            }
+        }
+        db(em, eo)
+    };
+    let nogate = |s: u8| VoiceTuning { ns_strength: s, gate_enabled: false, ..VoiceTuning::DEFAULT };
+    // Под таким шумом (SNR 5 дБ) шумодав и сам не глубже 30 дБ, так что 50 % (30 дБ) от 100 % не отличается.
+    let (full, half, weak, zero) = (atten(nogate(100)), atten(nogate(40)), atten(nogate(20)), atten(nogate(0)));
+    eprintln!("ослабление шума: 100 % {full:.1}, 40 % {half:.1}, 20 % {weak:.1}, 0 % {zero:.1} дБ");
+    assert!(full > half + 3.0 && half > weak + 3.0 && weak > zero, "сила шумодава не монотонна: {full:.1} {half:.1} {weak:.1} {zero:.1}");
+    assert!(half <= 25.0, "потолок 40 % = 24 дБ: {half:.1}");
+    assert!(zero < 3.0, "0 % — шумодав ничего не снимает: {zero:.1}");
+}
+
+#[test]
+fn agc_target_moves_the_speech_level() {
+    let base = live_like_speech();
+    let zeros = vec![0.0f32; base.len()];
+    let level = |t: i8| -> f64 {
+        let out = run_tuned(AGC, VoiceTuning { agc_target_dbfs: t, ..VoiceTuning::DEFAULT }, &base);
+        let _ = &zeros;
+        let d = NS_DELAY_FRAMES;
+        let frames: Vec<f64> = out.chunks(FRAME).skip(900 + d).map(|c| 10.0 * (energy(c) / FRAME as f64).max(1e-12).log10()).filter(|&x| x > -45.0).collect();
+        10.0 * (frames.iter().map(|x| 10f64.powf(x / 10.0)).sum::<f64>() / frames.len() as f64).log10()
+    };
+    let (quiet, normal, loud) = (level(-30), level(-24), level(-18));
+    eprintln!("уровень речи: цель −30 → {quiet:.1}, −24 → {normal:.1}, −18 → {loud:.1}");
+    assert!((quiet + 30.0).abs() <= 3.0 && (normal + 24.0).abs() <= 3.0 && (loud + 18.0).abs() <= 3.0);
+    assert!(quiet < normal - 3.0 && normal < loud - 3.0);
+}
+
+#[test]
+fn ffi_set_tuning_matches_the_rust_api() {
+    use zali_messenger_core::audio_processing::*;
+    let (mic, _, _) = clicks_between_phrases();
+    let tuning = VoiceTuning { ns_strength: 60, gate_enabled: false, gate_sensitivity: 70, gate_hold_ms: 500, gate_depth_db: 20, agc_target_dbfs: -20 };
+    let expected = run_tuned(AGC, tuning, &mic);
+    let apm = zali_apm_new(false, true, true);
+    let mut got = Vec::new();
+    let mut buf = vec![0.0f32; 4096];
+    unsafe {
+        zali_apm_set_tuning(apm, 60, false, 70, 500, 20, -20);
+        for chunk in mic.chunks(FRAME) {
+            let k = zali_apm_process_capture(apm, chunk.as_ptr(), chunk.len(), buf.as_mut_ptr(), buf.len());
+            got.extend_from_slice(&buf[..k]);
+        }
+        zali_apm_free(apm);
+    }
+    assert_eq!(got, expected[..got.len()]);
+}
+
+/// Метки микрофона сдвинуты относительно меток опорного на `skew_ms` (драйвер ставит метку
+/// не там, где мы думаем): опорный приходит без опоздания, а время шкал расходится.
+fn run_skewed(config: VoiceProcessingConfig, far: &[f32], mic: &[f32], skew_ms: i64) -> (Vec<f32>, VoiceProcessingStats) {
+    let ns = |samples: usize| (samples as i64) * 1_000_000_000 / SR as i64;
+    let burst = 10 * SR / 1000;
+    let mut p = VoiceProcessor::new(config);
+    let mut out = Vec::with_capacity(mic.len());
+    let (mut r, mut i) = (0usize, 0usize);
+    // Опорный по меткам начинается с 1 с, чтобы сдвиг не уходил в отрицательное время.
+    let base = 1_000_000_000i64;
+    while i < mic.len() {
+        let n = FRAME.min(mic.len() - i);
+        while r + burst <= far.len() && r + burst <= i + n {
+            p.push_render_at(&far[r..r + burst], 1, base + ns(r));
+            r += burst;
+        }
+        p.process_capture_at(&mic[i..i + n], base + ns(i) + skew_ms * 1_000_000, &mut out);
+        i += n;
+    }
+    let stats = p.stats();
+    out.resize(mic.len(), 0.0);
+    (out, stats)
+}
+
+/// Метки микрофона и опорного расходятся (драйвер ставит их не там): эхо оказывается
+/// раньше опорного по меткам, и AEC3 его не находит. Замер сдвига (`LagProbe`) должен это
+/// увидеть и подать опорный раньше — ERLE возвращается, а голос задерживается не дольше
+/// самой поправки. Живой Windows 2026-11-28: ERLE ≈ 4 дБ, `delay_ms=0`, `hold_ms=0`.
+#[test]
+fn echo_before_the_reference_by_timestamps_is_found_by_the_probe() {
+    let fx = fixtures();
+    let echo = convolve(&fx.far, &room_ir(5.0, 0.6, 0.25, 3));
+    let mic: Vec<f32> = echo.iter().zip(&fx.floor).map(|(a, b)| a + b).collect();
+    for skew in [-120i64, -80, -40, -20, 0, 40, 120] {
+        let (out, st) = run_skewed(AEC, &fx.far, &mic, skew);
+        // Замеру нужно 5–6 с, чтобы сойтись; после него ERLE должен быть как при честных метках.
+        let (med, min) = erle(&mic, &out, &echo, 8.0);
+        eprintln!(
+            "сдвиг меток микрофона {skew:+} мс: ERLE {med:.1}/{min:.1} дБ, delay_ms={:?} замер {:?} мс corr {:?} поправка {:.0} мс",
+            st.delay_ms, st.echo_lag_ms, st.echo_corr, st.ref_bias_ms
+        );
+        assert!(med >= 35.0 && min >= 20.0, "сдвиг {skew:+} мс: ERLE медиана {med:.1}, минимум {min:.1} дБ");
+        // Поправка не больше нужной: голос не задерживается зря.
+        // Эхо впритык или раньше опорного (путь 5 мс + сдвиг < 2 мс) — поправка до 12 мс позже опорного.
+        let need = if 5 + skew < 2 { (12 - 5 - skew) as f64 } else { 0.0 };
+        assert!(st.ref_bias_ms <= need + 12.0, "сдвиг {skew:+} мс: поправка {:.0} мс при нужной ≈ {need:.0}", st.ref_bias_ms);
+    }
+}
+

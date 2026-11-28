@@ -27,7 +27,7 @@ ZaliMixin(ZaliInterface, class {
               icon: ico('<circle cx="12" cy="8" r="3.6"/><path d="M4.5 20c.6-3.8 3.6-6 7.5-6s6.9 2.2 7.5 6"/>') },
             { id: 'appearance', label: 'Оформление', sections: ['theme', 'design', 'navigation'],
               icon: ico('<path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.8-.9 1.5-1.9-.3-1 .4-2.1 1.5-2.1H17a4 4 0 0 0 4-4c0-5-4-10-9-10z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="15" cy="7.5" r="1"/>') },
-            { id: 'sound', label: 'Звук и звонки', sections: ['audio', 'notify-sound'],
+            { id: 'sound', label: 'Звук и звонки', sections: ['audio', 'voice-fx', 'notify-sound'],
               icon: ico('<path d="M4 10v4h4l5 4V6l-5 4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/>') },
             { id: 'stream', label: 'Трансляция', sections: ['screen-privacy', 'hotkeys'],
               icon: ico('<rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M8.5 20h7M12 16.5V20"/><path d="M9 10.5h6"/>') },

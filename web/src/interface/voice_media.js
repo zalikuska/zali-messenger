@@ -113,7 +113,7 @@ ZaliMixin(ZaliInterface, class {
                 kind: 'mic',
                 deviceId,
                 defaultIfUnknown: true,
-                options: { processing: this.voiceProcessingEnabled() },
+                options: { processing: this.voiceFlags(), tuning: this.voiceTuning() },
             });
         } catch (error) {
             this.voiceDiag('native-mic-fallback', { error: error?.message || String(error), code: error?.code || '' }, 'WARN');
@@ -168,7 +168,7 @@ ZaliMixin(ZaliInterface, class {
         const hasPickedDevice = !!this.audioPrefs?.micDeviceId;
         // На WebKit/macOS при выключенной обработке просим ОБЯЗАТЕЛЬНО без неё (см.
         // micAudioConstraints); отказ движка — не ошибка звонка, идём на обычные.
-        const strictFirst = this.isWebKitOnMac() && !this.voiceProcessingEnabled();
+        const strictFirst = this.isWebKitOnMac() && !Object.values(this.voiceFlags()).some(Boolean);
         const getAudioOnlyStream = async () => {
             const native = await this.tryNativeMicStream();
             if (native) return native;
@@ -250,26 +250,27 @@ ZaliMixin(ZaliInterface, class {
     async enforceMicProcessing(stream) {
         const track = stream?.getAudioTracks?.()[0];
         if (!track) return;
-        const want = this.voiceProcessingEnabled();
+        const flags = this.voiceFlags();
+        const want = flags.aec || flags.ns || flags.agc;
         // Нативный микрофон: обработку делает наш APM в оболочке, у дорожки-генератора
         // настроек движка нет. Итог обработки оболочка присылает событием `stats`.
         if (this.isNativeMediaStream?.(stream)) {
-            this.voiceDiag('mic-processing', { want, native: true, label: track.label || '' });
+            this.voiceDiag('mic-processing', { want, ...flags, native: true, tuning: this.voiceTuning(), label: track.label || '' });
             return;
         }
+        const wanted = { echoCancellation: flags.aec, noiseSuppression: flags.ns, autoGainControl: flags.agc };
         const read = () => {
             const s = track.getSettings?.() || {};
             return { echoCancellation: s.echoCancellation, noiseSuppression: s.noiseSuppression, autoGainControl: s.autoGainControl };
         };
         let actual = read();
-        const mismatch = ['echoCancellation', 'noiseSuppression', 'autoGainControl']
-            .some(key => typeof actual[key] === 'boolean' && actual[key] !== want);
+        const mismatch = Object.keys(wanted).some(key => typeof actual[key] === 'boolean' && actual[key] !== wanted[key]);
         if (mismatch && typeof track.applyConstraints === 'function') {
             try {
                 await track.applyConstraints({
-                    echoCancellation: { exact: want },
-                    noiseSuppression: { exact: want },
-                    autoGainControl: { exact: want },
+                    echoCancellation: { exact: wanted.echoCancellation },
+                    noiseSuppression: { exact: wanted.noiseSuppression },
+                    autoGainControl: { exact: wanted.autoGainControl },
                 });
             } catch (error) {
                 this.voiceTrace('mic-apply-constraints-failed', { error: error?.message || String(error) }, 'WARN');

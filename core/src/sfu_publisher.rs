@@ -49,12 +49,56 @@ pub struct LayerConfig {
     /// Минимум, с которым слой ещё стоит слать, бит/с (`minBps` страницы). Нет — 1/10 потолка.
     #[serde(default)]
     pub min_bitrate: Option<u64>,
+    /// Сколько слою нужно «по расчёту» на H.264 (пиксели × к/с × бит на пиксель, в рамках
+    /// минимума и потолка страницы), бит/с. С ним потолок слоя — расчёт × `LAYER_TARGET_HEADROOM`
+    /// × выигрыш кодека, а не общий потолок страницы (40 Мбит/с у f): иначе кодировщики
+    /// получали почти весь канал, а BWE зондировал до суммы потолков. Нет — потолок страницы.
+    #[serde(default)]
+    pub target_bitrate: Option<u64>,
 }
 
 impl LayerConfig {
+    /// Потолок слоя для кодека `codec`, бит/с.
+    fn cap(&self, codec: VideoCodec) -> u64 {
+        match self.target_bitrate {
+            Some(t) => {
+                let want = (t as f64 * LAYER_TARGET_HEADROOM * codec.bitrate_factor()) as u64;
+                want.clamp(100_000.min(self.max_bitrate), self.max_bitrate)
+            }
+            None => self.max_bitrate,
+        }
+    }
+
     fn min(&self) -> u64 {
         self.min_bitrate.unwrap_or(self.max_bitrate / 10).clamp(100_000.min(self.max_bitrate), self.max_bitrate)
     }
+}
+
+/// Запас потолка слоя над расчётным битрейтом: активные сцены кодируются дороже среднего.
+const LAYER_TARGET_HEADROOM: f64 = 1.5;
+
+/// Бит на пиксель кадра, ниже которого частота слоя не опускается раньше 30 к/с (`budget_fps`):
+/// кодировщик делит бюджет на заявленную частоту, и «120 к/с» на 2,5 Мбит/с выкидывал кадры.
+const MIN_BITS_PER_PIXEL: f64 = 0.035;
+
+/// Запас под голос и служебный трафик звонка (звук идёт mesh-соединениями мимо этого
+/// издателя, а аплинк общий): оценка канала издателя их не видит, поэтому видео берёт
+/// не всю свою долю.
+const VOICE_RESERVE_BPS: f64 = 200_000.0;
+
+/// Доля оценки канала, которую раздаём слоям.
+const BUDGET_SHARE: f64 = 0.9;
+
+/// Частота кадров слоя по его бюджету: сначала падает ЧАСТОТА (до 30 к/с — пока на кадр
+/// остаётся `MIN_BITS_PER_PIXEL`, у более экономных кодеков — пропорционально меньше), потом
+/// битрейт (кодировщик сжимает сильнее на тех же 30 к/с), и только если не помещается совсем —
+/// слой выключается и зритель уходит на нижний (разрешение — в последнюю очередь).
+/// Разрешение самого слоя не меняется никогда.
+pub fn budget_fps(bps: u64, width: u32, height: u32, max_fps: u32, codec: VideoCodec) -> u32 {
+    let px = (width as f64 * height as f64).max(1.0);
+    let need_per_frame = px * MIN_BITS_PER_PIXEL * codec.bitrate_factor();
+    let by_bits = (bps as f64 / need_per_frame).floor() as u32;
+    by_bits.clamp(30.min(max_fps), max_fps.max(1))
 }
 
 /// Запас над суммой минимумов, чтобы слой включился (выключается — ниже самой суммы).
@@ -93,8 +137,20 @@ pub fn allocate_layers(budget: f64, bounds: &[(f64, f64)], on: &[bool]) -> Vec<u
     for i in 0..top {
         give[i] = (bounds[i].0 * 1.5).min(bounds[i].1);
     }
-    let lower: f64 = give[..top].iter().sum();
     let floor = if top == 0 { bounds[0].0.min(150_000.0) } else { bounds[top].0 };
+    // Верхнему слою нужен хотя бы его минимум: недостающее забираем у нижних (до их минимумов),
+    // а не добавляем сверху бюджета — слой держится при budget ≥ сумма минимумов, и раздача не
+    // должна выходить за оценку канала (раньше при budget = Σmin уходило на ~16 % больше).
+    let mut short = floor - (budget - give[..top].iter().sum::<f64>());
+    for i in (0..top).rev() {
+        if short <= 0.0 {
+            break;
+        }
+        let cut = short.min(give[i] - bounds[i].0).max(0.0);
+        give[i] -= cut;
+        short -= cut;
+    }
+    let lower: f64 = give[..top].iter().sum();
     give[top] = (budget - lower).clamp(floor, bounds[top].1);
     let mut left = budget - give.iter().sum::<f64>();
     for i in (0..top).rev() {
@@ -145,6 +201,71 @@ mod allocate_tests {
         let a = allocate_layers(60e6, &L, &[true, true, true]);
         assert_eq!(a, vec![400_000, 12_000_000, 40_000_000]);
     }
+
+    #[test]
+    fn never_hands_out_more_than_the_budget() {
+        // Слой, уже включённый, держится при budget ≥ Σ минимумов; верхний при этом получает свой
+        // минимум за счёт нижних, а не сверх бюджета.
+        let sum = 150e3 + 1e6 + 2.5e6;
+        for k in [1.0, 1.02, 1.1, 1.3, 2.0, 4.0, 12.0] {
+            let budget = sum * k;
+            for on in [[true, true, true], [true, true, false], [true, false, false]] {
+                let a = allocate_layers(budget, &L, &on);
+                assert!(a.iter().sum::<u64>() as f64 <= budget + 1.0, "k={k} on={on:?} {a:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod codec_budget_tests {
+    use super::{budget_fps, LayerConfig, VideoCodec};
+
+    #[test]
+    fn fps_falls_first_down_to_thirty_then_stays() {
+        // 1080p60, H.264: на 60 к/с нужно ~4,4 Мбит/с, на 30 — ~2,2.
+        assert_eq!(budget_fps(10_000_000, 1920, 1080, 60, VideoCodec::H264), 60);
+        let mid = budget_fps(3_000_000, 1920, 1080, 60, VideoCodec::H264);
+        assert!((30..60).contains(&mid), "{mid}");
+        // Бюджета не хватает и на 30: частота держится на 30, дальше падает только битрейт.
+        assert_eq!(budget_fps(800_000, 1920, 1080, 60, VideoCodec::H264), 30);
+        // Слой, заявленный на 15 к/с, выше своей частоты не поднимается.
+        assert_eq!(budget_fps(50_000_000, 480, 270, 15, VideoCodec::H264), 15);
+        assert_eq!(budget_fps(10_000, 480, 270, 15, VideoCodec::H264), 15);
+    }
+
+    #[test]
+    fn efficient_codecs_keep_the_framerate_longer() {
+        let (h264, h265, av1) = (
+            budget_fps(2_600_000, 1920, 1080, 60, VideoCodec::H264),
+            budget_fps(2_600_000, 1920, 1080, 60, VideoCodec::H265),
+            budget_fps(2_600_000, 1920, 1080, 60, VideoCodec::Av1),
+        );
+        assert!(h264 < h265 && h265 <= av1, "{h264} {h265} {av1}");
+    }
+
+    #[test]
+    fn layer_cap_follows_the_codec_not_the_page_ceiling() {
+        let layer = |target| LayerConfig {
+            rid: "f".into(),
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            max_bitrate: 40_000_000,
+            min_bitrate: Some(2_500_000),
+            target_bitrate: target,
+        };
+        // Без расчёта — потолок страницы (старые оболочки).
+        assert_eq!(layer(None).cap(VideoCodec::H264), 40_000_000);
+        // С расчётом 1080p60 (~10 Мбит/с): H.264 — 15, H.265 — 9, AV1 — 7,5; не 40.
+        let (h264, h265, av1) = (
+            layer(Some(10_000_000)).cap(VideoCodec::H264),
+            layer(Some(10_000_000)).cap(VideoCodec::H265),
+            layer(Some(10_000_000)).cap(VideoCodec::Av1),
+        );
+        assert_eq!(h264, 15_000_000);
+        assert!(h265 < h264 && av1 < h265, "{h264} {h265} {av1}");
+    }
 }
 
 /// Кодек слоёв. Оболочка кодирует все слои одним кодеком; оффер содержит только его —
@@ -176,6 +297,18 @@ impl VideoCodec {
             Self::H264 => "H264",
             Self::H265 => "H265",
             Self::Av1 => "AV1",
+        }
+    }
+
+    /// Сколько битрейта нужно кодеку относительно H.264 при том же качестве экрана (замер
+    /// 2026-11-24: 1080p60 — ~12 Мбит/с у H.264, ~6 у H.265 и ~5 у AV1; берём с запасом, чтобы
+    /// сцены с движением не упёрлись в потолок). Бюджет слоя и порог частоты считаются с ним —
+    /// иначе экономному кодеку отдавали бы H.264-расчёт, и канал занимался впустую.
+    pub fn bitrate_factor(self) -> f64 {
+        match self {
+            Self::H264 => 1.0,
+            Self::H265 => 0.6,
+            Self::Av1 => 0.5,
         }
     }
 
@@ -621,7 +754,7 @@ impl Worker {
         // включались. Канал разведывают пробы str0m (начальные 3×/6×, экспоненциальные, на
         // рост желаемого, периодические в ALR раз в 5 с, при застое), найденная оценка в покое
         // не падает. Свои 50 кбит/с (NAT, RTX) str0m держит и при нулевом минимуме.
-        let desired: u64 = self.layers.iter().map(|l| l.max_bitrate).sum();
+        let desired: u64 = self.layers.iter().map(|l| l.cap(self.codec)).sum();
         self.rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::from(desired));
         Ok(())
     }
@@ -752,12 +885,25 @@ impl Worker {
 
     /// Бюджет слоёв от оценки канала — `allocate_layers`.
     fn allocate(&mut self, force: bool) {
-        let bounds: Vec<(f64, f64)> = self.layers.iter().map(|l| (l.min() as f64, l.max_bitrate as f64)).collect();
+        let codec = self.codec;
+        let bounds: Vec<(f64, f64)> = self
+            .layers
+            .iter()
+            .map(|l| {
+                let cap = l.cap(codec) as f64;
+                ((l.min() as f64).min(cap), cap)
+            })
+            .collect();
         let on: Vec<bool> = self.alloc.iter().map(|a| *a > 0).collect();
-        let mut next = allocate_layers(self.estimate * 0.9, &bounds, &on);
+        // Не вся оценка: доля `BUDGET_SHARE` минус запас под голос звонка (он идёт мимо этого
+        // издателя по mesh, а аплинк общий).
+        let budget = (self.estimate * BUDGET_SHARE - VOICE_RESERVE_BPS).max(0.0);
+        let mut next = allocate_layers(budget, &bounds, &on);
         // Короткий провал оценки (Wi-Fi: 65 → 2 → 50 Мбит/с за секунды) не выключает слой:
         // выключение — ключевой кадр и смена слоя у зрителя, то есть фриз. Слой держится на
-        // минимуме, пока бюджета не хватает меньше `LAYER_OFF_HOLD`.
+        // минимуме, пока бюджета не хватает меньше `LAYER_OFF_HOLD` — но только пока сумма
+        // с этим минимумом помещается в саму оценку канала: за её границу не выходим, иначе
+        // в самый провал канала мы же его и добиваем.
         let now_hold = Instant::now();
         for i in 1..next.len() {
             if next[i] > 0 || !on[i] {
@@ -765,7 +911,8 @@ impl Worker {
                 continue;
             }
             let since = *self.below_since[i].get_or_insert(now_hold);
-            if now_hold.duration_since(since) < LAYER_OFF_HOLD && next[i - 1] > 0 {
+            let sum_with_min = next.iter().sum::<u64>() as f64 + bounds[i].0;
+            if now_hold.duration_since(since) < LAYER_OFF_HOLD && next[i - 1] > 0 && sum_with_min <= self.estimate {
                 next[i] = bounds[i].0 as u64;
             }
         }
@@ -783,7 +930,15 @@ impl Worker {
                 (0..next.len()).filter(|&i| next[i] > 0 && self.alloc[i] == 0 && !force).collect();
             self.alloc = next;
             self.alloc_sent_at = Some(now);
-            self.emit(json!({"event": "bitrates", "bitrates": self.alloc, "estimate": self.estimate as u64}));
+            // К битрейту — частота слоя по этому бюджету: у всех оболочек одна формула, ядро
+            // решает, оболочки исполняют (порядок: частота → битрейт → слой выключается).
+            let fps: Vec<u32> = self
+                .alloc
+                .iter()
+                .zip(&self.layers)
+                .map(|(bps, l)| budget_fps(*bps, l.width, l.height, l.fps, codec))
+                .collect();
+            self.emit(json!({"event": "bitrates", "bitrates": self.alloc, "fps": fps, "estimate": self.estimate as u64}));
             for i in resumed {
                 self.need_key[i] = true;
                 self.emit(json!({"event": "keyframe", "layer": i}));

@@ -595,6 +595,16 @@ ZaliMixin(ZaliInterface, class {
         } else if (event === 'rc_revoked') {
             // Оболочка сама сняла разрешение на удалённое управление (поток экрана кончился).
             this.onNativeRemoteControlRevoked?.(payload);
+        } else if (event === 'info' && payload.code === 'screen_audio_census') {
+            // Windows: кто звучит при показе экрана и внутри ли он вырезаемого дерева (in — не
+            // попадёт в стрим, out — попадёт). Строка ≤400 символов (отчёт режет длиннее).
+            this.voiceDiag?.('screen-audio-census', {
+                stream,
+                phase: payload.phase,
+                root: payload.root,
+                why: payload.why,
+                census: String(payload.census || '').slice(0, 260),
+            });
         } else if (event === 'warn' && payload.code === 'mic_digital_silence') {
             // Windows: устройство отдаёт ровные нули — почти всегда выключен доступ
             // классических приложений к микрофону. Собеседник слышит тишину, пакеты идут.
@@ -622,7 +632,7 @@ ZaliMixin(ZaliInterface, class {
             this.voiceDiag?.('mic-processing-native-2', {
                 stream,
                 ...pick(['noise_in_dbfs', 'noise_out_dbfs', 'noise_final_dbfs', 'echo_return_loss_db', 'ref_lag_ms', 'hold_ms',
-                    'ref_zero_frames', 'ref_forced_frames', 'ref_late_dropped', 'clipped_frames', 'capture', 'device_rate', 'source']),
+                    'ref_zero_frames', 'ref_forced_frames', 'ref_late_dropped', 'echo_lag_ms', 'echo_corr', 'ref_bias_ms', 'clipped_frames', 'capture', 'device_rate', 'source']),
                 ...this.nativeMediaPageCounters(entry),
             });
         } else if (event === 'stats' && payload.video) {
@@ -839,13 +849,17 @@ ZaliMixin(ZaliInterface, class {
         return Array.isArray(res?.sources) ? res.sources : [];
     }
 
-    /** Эхо/шум/громкость нашей обработки микрофона (core APM) — на лету. */
-    setNativeVoiceProcessing(enabled) {
-        const on = !!enabled;
+    /**
+     * Эхо/шум/громкость нашей обработки микрофона (core APM) — на лету.
+     * flags — `{aec, ns, agc}` (или один boolean на все три), tuning — тонкая настройка
+     * (`voiceTuning()` в prefs.js: сила шумодава, затвор, уровень голоса).
+     */
+    setNativeVoiceProcessing(flags, tuning = null) {
+        const f = typeof flags === 'boolean' ? { aec: flags, ns: flags, agc: flags } : { aec: !!flags?.aec, ns: !!flags?.ns, agc: !!flags?.agc };
         return this.postNativeMessage({
             type: NativeMessageTypes.MEDIA_REQUEST,
             op: 'set_processing',
-            options: { aec: on, ns: on, agc: on },
+            options: tuning ? { ...f, tuning } : f,
         });
     }
 

@@ -65,11 +65,11 @@ final class MicCapture {
     /// Источник пропал (устройство отключили) — поток закончен.
     var onEnded: ((String) -> Void)?
 
-    init(stream: UInt32, deviceUID: String, processing: (aec: Bool, ns: Bool, agc: Bool), bridge: MediaBridgeServer) {
+    init(stream: UInt32, deviceUID: String, processing: (aec: Bool, ns: Bool, agc: Bool), tuning: VoiceTuning = VoiceTuning(), bridge: MediaBridgeServer) {
         self.stream = stream
         self.requestedUID = deviceUID
         self.bridge = bridge
-        self.apm = ApmHandle(aec: processing.aec, ns: processing.ns, agc: processing.agc)
+        self.apm = ApmHandle(aec: processing.aec, ns: processing.ns, agc: processing.agc, tuning: tuning)
     }
 
     var followsDefault: Bool { requestedUID.isEmpty }
@@ -301,6 +301,13 @@ final class MicCapture {
             offset += 480
         }
         if offset > 0 { pending.removeFirst(offset) }
+    }
+
+    func setTuning(_ tuning: VoiceTuning) {
+        processingQueue.async { [self] in
+            apm.setTuning(tuning)
+            mediaLog("mic: tuning stream=\(stream) ns=\(tuning.nsStrength)% gate=\(tuning.gateEnabled) sens=\(tuning.gateSensitivity) hold=\(tuning.gateHoldMs) depth=\(tuning.gateDepthDb) agc=\(tuning.agcTargetDbfs)")
+        }
     }
 
     func setProcessing(aec: Bool, ns: Bool, agc: Bool) {
