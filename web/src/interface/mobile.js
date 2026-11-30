@@ -877,8 +877,12 @@ ZaliMixin(ZaliInterface, class {
             const layoutH = window.innerHeight || root.clientHeight || 0;
             const visibleH = vv ? vv.height : layoutH;
             const mobile = this.isMobileLayout();
+            // Без `- vv.offsetTop`: iOS на фокусе прокручивает документ к полю
+            // (offsetTop > 0), и вычитание давало «клавиатуры нет» ровно пока
+            // страница уехала вверх — шапка за краем, поле под клавиатурой
+            // (запись экрана 2026-11-30). Верх мы всё равно возвращаем scrollTo ниже.
             const rawInset = mobile && vv
-                ? Math.max(0, Math.round(layoutH - vv.height - vv.offsetTop))
+                ? Math.max(0, Math.round(layoutH - vv.height))
                 : 0;
 
             // Полная высота для этой ширины — наибольшая из виденных. Поворот
@@ -891,7 +895,12 @@ ZaliMixin(ZaliInterface, class {
             }
             if (visibleH > baselineHeight) baselineHeight = visibleH;
             const covered = baselineHeight - visibleH;
-            const open = mobile && covered > KEYBOARD_MIN && isTextEntry(document.activeElement);
+            // Вторая опора: сжатие visualViewport относительно layout. Если страница
+            // открылась уже с клавиатурой, «наибольшая виденная высота» сама мала и
+            // `covered` врёт; `idleGap` (без клавиатуры, ≤ KEYBOARD_MIN) это не ломает.
+            const shrunk = rawInset - idleGap;
+            const open = mobile && (covered > KEYBOARD_MIN || shrunk > KEYBOARD_MIN)
+                && isTextEntry(document.activeElement);
             // Разница layout/visual viewport БЕЗ клавиатуры — не клавиатура. На iOS в
             // PWA с главного экрана `visualViewport.height` бывает короче `innerHeight`
             // на ~60 pt постоянно (баг-репорты 2026-11-27: поле ввода обрезано на этой
@@ -899,7 +908,7 @@ ZaliMixin(ZaliInterface, class {
             // разница считалась клавиатурой: `.app` ужимался до 791 pt навсегда, а
             // `--kbd-inset` поднимал список. Теперь вставка считается, только когда
             // клавиатура действительно открыта, и за вычетом этого «холостого» зазора.
-            if (!open) idleGap = rawInset;
+            if (!open && rawInset <= KEYBOARD_MIN) idleGap = rawInset;
             const inset = open ? Math.max(0, rawInset - idleGap) : 0;
 
             const insetValue = `${inset}px`;
