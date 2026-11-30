@@ -39,7 +39,9 @@ ZaliMixin(ZaliInterface, class {
 
     /** Атрибуты «открыть профиль» для аватарки/имени — пусто, пока профили выключены. */
     profileOpenAttrs(username, title = '') {
-        if (!this.profilesEnabled()) return '';
+        // Профили выключены, но колонка справа (profile_side.js) работает всегда:
+        // аватарка в ленте ведёт в неё. Из списка диалогов слева атрибут не ставят —
+        // там клик по строке открывает чат.
         const name = String(username || '');
         return ` data-profile-open="${this.esc(name)}" title="${this.esc(title || `Профиль: ${name}`)}"`;
     }
@@ -125,7 +127,11 @@ ZaliMixin(ZaliInterface, class {
     async openProfile(username, { editing = false, tab = '' } = {}) {
         const name = String(username || '').trim();
         if (!name) return;
-        if (!this.profilesEnabled()) return;
+        // Прежний оверлей выключен — вместо него колонка справа от чата.
+        if (!this.profilesEnabled()) {
+            void this.openProfileSide(name, { edit: editing });
+            return;
+        }
         if (!this.S.session?.token) {
             this.addLogEntry({ type: 'WARN', msg: 'Профили доступны только после входа', ts: new Date().toLocaleTimeString() });
             return;

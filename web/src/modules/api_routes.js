@@ -101,6 +101,10 @@
             treasuryDeposit: (serverId) => apiRoute(`/servers/${encodeURIComponent(serverId)}/treasury/deposit`),
             treasuryPayout: (serverId) => apiRoute(`/servers/${encodeURIComponent(serverId)}/treasury/payout`),
         },
+        // Значок сайта из ссылки профиля: сервер тянет и кэширует (favicons.rs).
+        // Обложка игры из истории профиля (game_art.rs, SteamGridDB через сервер).
+        gameArt: (name) => apiRoute(`/game-art/${encodeURIComponent(name)}`),
+        favicon: (host) => apiRoute(`/favicon/${encodeURIComponent(host)}`),
         profiles: {
             byUsername: (username) => apiRoute(`/profile/${encodeURIComponent(username)}`),
             update: apiRoute('/profile'),

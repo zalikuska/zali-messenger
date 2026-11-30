@@ -1094,6 +1094,27 @@ ZaliMixin(ZaliInterface, class {
                     codec: ev.codec || ns.codec, estimate: ev.estimate_kbps, alloc: (ev.alloc_kbps || []).join('/'), sent: (ev.sent_kbps || []).join('/'), wire: ev.wire_kbps, dropped: ev.dropped, connected: ev.connected,
                 }, ev.connected ? 'INFO' : 'WARN');
             }
+        } else if (kind === 'load') {
+            // Регулятор нагрузки ядра снизил частоту слоёв или выключил верхние: кодировщик
+            // отправителя не успевал. Сами решения уже в `bitrates` — тут только след в журнале.
+            this.voiceDiag('sfu-native-screen-load', { fpsCap: (ev.fps_cap || []).join('/'), layers: ev.layers }, 'WARN');
+        } else if (kind === 'starved') {
+            // Кодировщик не успевает, а кодек не H.264 (аппаратный HEVC/AV1 на слабой видеокарте
+            // тяжелее H.264): выводим кодек из выбора на SFU_CODEC_BAN_MS и перезапускаем показ —
+            // `voiceNativeSfuScreenCodecs` возьмёт H.264, пол, который тянут все. Ядро шлёт событие
+            // один раз за публикацию; не забаненный впервые (H.264, уже в бане) — не перезапускаем.
+            // Банятся ВСЕ кроме H.264, не только текущий: слабая карта, не потянувшая HEVC, не
+            // потянет и AV1 — иначе перезапуск выбрал бы его и так же упёрся.
+            const codec = String(ev.codec || ns.codec || '').toUpperCase();
+            this.voiceDiag('sfu-native-screen-starved', { codec }, 'WARN');
+            // На H.264 перезапускать не на что: сниматься с него некуда, слои и частоту уже
+            // убавило ядро.
+            if (!codec || codec === 'H264') return;
+            let banned = false;
+            for (const heavy of ZaliInterface.SFU_CODEC_ORDER.filter(c => c !== 'H264' && c !== 'VP8')) {
+                if (this.banVoiceCodec('encode', heavy, 'native-encoder-starved')) banned = true;
+            }
+            if (banned) void this.restartVoiceScreenShare('native-sfu-starved');
         } else if (kind === 'state' || kind === 'warn') {
             this.voiceTrace('sfu-native-screen-' + kind, { state: ev.state || '', message: ev.message || '' }, 'WARN');
         }

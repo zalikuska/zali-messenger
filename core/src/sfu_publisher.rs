@@ -14,13 +14,20 @@
 //! - `{"event":"keyframe","layer":N}` — SFU просит ключевой кадр слоя (PLI/FIR);
 //! - `{"event":"bitrates","bitrates":[q,h,f]}` — бюджет слоёв из оценки канала; 0 — слой
 //!   выключить (не кодировать), пока бюджет не вернётся;
-//! - `{"event":"stats",...}` — раз в 2 с для диагностики.
+//! - `{"event":"stats",...}` — раз в 2 с для диагностики;
+//! - `{"event":"load","fps_cap":[..],"layers":N}` — регулятор нагрузки (`load_governor.rs`)
+//!   сменил потолки частоты или число включённых слоёв (то же уже в `bitrates`: `fps` и 0 у
+//!   выключенного слоя — отдельно исполнять не нужно, событие для журнала);
+//! - `{"event":"starved","codec":"H265"}` — кодировщик не тянет, а кодек не H.264: страница
+//!   выводит кодек из выбора на 5 минут и перезапускает показ (один раз за публикацию).
+//!   Замеры оболочки — `SfuPublisher::report_load` (раз в ≈10 с).
 //!
 //! Ограничения первой версии: только UDP (без ICE-TCP — у клиента с закрытым UDP экран
 //! пойдёт старым путём через страницу), без звука экрана. Кодек — один на издателя
 //! (`PublisherConfig::codec`): H.264, H.265 или AV1, как его кодирует оболочка (2026-11-24;
 //! до этого — только H.264).
 
+use crate::load_governor::{LayerLoad, LoadGovernor};
 use serde::Deserialize;
 use serde_json::json;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -346,6 +353,10 @@ enum Cmd {
     Frame { layer: usize, data: Vec<u8>, keyframe: bool, pts_us: i64 },
     /// Кадр слоя выброшен до отправки (очередь полна): дальше — только с ключевого.
     Broken(usize),
+    /// Замер нагрузки кодировщиков за окно (по слоям снизу вверх).
+    Load(Vec<LayerLoad>),
+    /// Кодировщик программный; размеры слоёв — чтобы не брать тяжёлые.
+    SoftwareEncoder(Vec<(u32, u32)>),
     Close,
 }
 
@@ -508,6 +519,7 @@ impl SfuPublisher {
             codec,
             first_pts: vec![None; config.layers.len()],
             need_key: vec![true; config.layers.len()],
+            governor: LoadGovernor::new(&config.layers.iter().map(|l| l.fps).collect::<Vec<_>>(), codec == VideoCodec::H264),
         };
         let thread = std::thread::Builder::new()
             .name("zali-sfu-pub".into())
@@ -523,6 +535,20 @@ impl SfuPublisher {
 
     pub fn accept_answer(&self, sdp: String) {
         let _ = self.cmd.send(Cmd::Answer(sdp));
+        self.wake();
+    }
+
+    /// Оболочка раз в окно (≈10 с) сообщает, сколько кадров каждый слой отдал кодировщику
+    /// и сколько тот не взял (занят). Решает регулятор нагрузки: частота слоя вниз, слой
+    /// выключается, смена кодека — через `bitrates`/`load`/`starved`.
+    pub fn report_load(&self, loads: Vec<LayerLoad>) {
+        let _ = self.cmd.send(Cmd::Load(loads));
+        self.wake();
+    }
+
+    /// Кодировщики программные: сразу не больше 30 к/с и без слоёв тяжелее 1080p.
+    pub fn set_software_encoder(&self, sizes: Vec<(u32, u32)>) {
+        let _ = self.cmd.send(Cmd::SoftwareEncoder(sizes));
         self.wake();
     }
 
@@ -604,6 +630,8 @@ struct Worker {
     /// Слой ждёт ключевого кадра (старт, восстановление после обрыва, возврат из паузы):
     /// разностные до него зритель всё равно не декодирует — не тратим на них канал.
     need_key: Vec<bool>,
+    /// Что делать, когда кодировщик отправителя не успевает (`load_governor.rs`).
+    governor: LoadGovernor,
 }
 
 impl Worker {
@@ -637,6 +665,14 @@ impl Worker {
                         self.write_frame(layer, data, keyframe, pts_us);
                     }
                     Ok(Cmd::Broken(layer)) => self.mark_broken(layer),
+                    Ok(Cmd::Load(loads)) => {
+                        let verdict = self.governor.observe(&loads);
+                        self.apply_governor(verdict);
+                    }
+                    Ok(Cmd::SoftwareEncoder(sizes)) => {
+                        self.governor.software_encoder(&sizes);
+                        self.apply_governor(crate::load_governor::Verdict { changed: true, demote_codec: false });
+                    }
                     Err(TryRecvError::Empty) => break,
                 }
             }
@@ -883,6 +919,24 @@ impl Worker {
         }
     }
 
+    /// Итог окна регулятора нагрузки: потолки частоты и число слоёв уходят оболочкам тем же
+    /// событием `bitrates` (`fps`, 0 у выключенного слоя) — исполнять отдельно нечего.
+    fn apply_governor(&mut self, verdict: crate::load_governor::Verdict) {
+        if verdict.demote_codec {
+            self.emit(json!({"event": "starved", "codec": self.codec.name()}));
+            return;
+        }
+        if !verdict.changed {
+            return;
+        }
+        let caps: Vec<u32> = (0..self.layers.len()).map(|i| self.governor.fps_cap(i)).collect();
+        self.emit(json!({"event": "load", "fps_cap": caps, "layers": self.governor.layer_limit()}));
+        // До соединения раздавать нечего: состояние регулятора учтёт `allocate(true)` на `Connected`.
+        if self.connected {
+            self.allocate(true);
+        }
+    }
+
     /// Бюджет слоёв от оценки канала — `allocate_layers`.
     fn allocate(&mut self, force: bool) {
         let codec = self.codec;
@@ -916,6 +970,11 @@ impl Worker {
                 next[i] = bounds[i].0 as u64;
             }
         }
+        // Регулятор нагрузки выключил верхние слои: кодировщик отправителя их не тянет, а
+        // бюджет канала тут ни при чём. Нижний слой регулятор не трогает никогда.
+        for slot in next.iter_mut().skip(self.governor.layer_limit()) {
+            *slot = 0;
+        }
         let now = Instant::now();
         let changed_pause = next.iter().zip(&self.alloc).any(|(a, b)| (*a == 0) != (*b == 0));
         let big = next.iter().zip(&self.alloc).any(|(a, b)| {
@@ -936,7 +995,10 @@ impl Worker {
                 .alloc
                 .iter()
                 .zip(&self.layers)
-                .map(|(bps, l)| budget_fps(*bps, l.width, l.height, l.fps, codec))
+                .enumerate()
+                // Потолок регулятора нагрузки — поверх бюджета канала (там пол 30 к/с, здесь
+                // кодировщик, который и 30 не отдаёт).
+                .map(|(i, (bps, l))| budget_fps(*bps, l.width, l.height, l.fps, codec).min(self.governor.fps_cap(i)).max(1))
                 .collect();
             self.emit(json!({"event": "bitrates", "bitrates": self.alloc, "fps": fps, "estimate": self.estimate as u64}));
             for i in resumed {

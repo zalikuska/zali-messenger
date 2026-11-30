@@ -96,6 +96,17 @@ ZaliMixin(ZaliInterface, class {
         // 25–40 с, а звонок, пришедший в это окно, терялся: сервер не шлёт пуш на
         // устройство, которое смотрит в приложение (push.rs::push_suppressed_for).
         if (this.isAppAttended()) this.kickBrowserVoiceSocket?.('native-focus');
+        // Телефон: открыли приложение по пушу — сообщение, о котором он сказал, могло не прийти
+        // по сокету (мёртвый путь, бэкофф). Не ждём реконнекта (проба сокета + 500 мс на
+        // догрузку — секунды, пока уведомление уже в руках): открытый чат обновляем сразу по
+        // HTTP. Не чаще раза в 3 с — шторка уведомлений и системные диалоги дёргают фокус.
+        if (this.isAppAttended() && this.nativeBridge?.()?.transport === 'android') {
+            const now = Date.now();
+            if (now - (this._focusSyncAt || 0) > 3000) {
+                this._focusSyncAt = now;
+                void this.syncActiveConversation({ force: true });
+            }
+        }
         // Открытый чат перед глазами глушит уведомления на всех устройствах
         // (device_activity.js) — ушедшее с экрана окно обязано снять это сразу.
         this.reportConversationView?.();
@@ -348,6 +359,9 @@ ZaliMixin(ZaliInterface, class {
         };
         this._contactContextMenuOutsideHandler = outsideHandler;
         setTimeout(() => {
+            // Меню успели закрыть в тот же тик — подписываться уже не на что, иначе
+            // обработчик повиснет и будет закрывать каждое следующее меню.
+            if (this._contactContextMenuOutsideHandler !== outsideHandler) return;
             document.addEventListener('click', outsideHandler);
             document.addEventListener('contextmenu', outsideHandler);
         }, 0);
@@ -378,6 +392,12 @@ ZaliMixin(ZaliInterface, class {
         menu.className = 'peer-context-menu';
         menu.setAttribute('role', 'menu');
         menu.tabIndex = -1;
+        // Личный чат с человеком: из звонка/списка голосового канала до него иначе
+        // не добраться (строки там не открывают диалог). Себе писать нечего.
+        const chatItem = isSelf ? '' : `
+            <button type="button" class="peer-context-menu-item" role="menuitem" data-action="open-chat">
+                ${this.uiIcon('chat')}<span>Открыть чат</span>
+            </button>`;
         // Без профилей первая группа меню (профиль, подписка, дружба) пропадает
         // целиком вместе со своим разделителем.
         const profileItems = !this.profilesEnabled() ? '' : `
@@ -418,7 +438,7 @@ ZaliMixin(ZaliInterface, class {
             <button type="button" class="peer-context-menu-item${blocked ? '' : ' is-danger'}" role="menuitem" data-action="block">
                 ${this.uiIcon(blocked ? 'user-plus' : 'bell-off')}<span>${blocked ? 'Разблокировать' : 'Заблокировать'}</span>
             </button>`;
-        menu.innerHTML = `${profileItems}${pinItem}${recoveryItem}${muteItem}${localItems}
+        menu.innerHTML = `${chatItem}${profileItems}${pinItem}${recoveryItem}${muteItem}${localItems}
             ${(fromVoice && isSelf) ? '' : `<div class="peer-context-menu-volume">
                 <div class="peer-context-menu-volume-head"><span>Громкость</span><strong id="contactVolumeValue">${percent}%</strong></div>
                 <input type="range" min="0" max="200" step="5" value="${percent}" id="contactVolumeRange"
@@ -451,6 +471,10 @@ ZaliMixin(ZaliInterface, class {
         menu.style.top = `${top}px`;
         menu.style.setProperty('--menu-origin', `${flipY ? 'bottom' : 'top'} ${flipX ? 'right' : 'left'}`);
 
+        menu.querySelector('[data-action="open-chat"]')?.addEventListener('click', () => {
+            this.closeContactContextMenu();
+            this.switchChat(name);
+        });
         menu.querySelector('[data-action="profile"]')?.addEventListener('click', () => {
             this.closeContactContextMenu();
             void this.openProfile(name);
@@ -780,8 +804,8 @@ ZaliMixin(ZaliInterface, class {
     // Сервер не знает, что человек прочитал, а счётчик непрочитанного живёт в памяти сессии. Чтобы
     // прочитанное не считалось новым, когда догрузка принесла его снова (кэш обрезан, сообщений нет
     // в списке), по каждой переписке хранится время самого нового увиденного сообщения. Время — серверное
-    // из самих сообщений, а не часы устройства. Чтение на ДРУГОМ устройстве сюда не попадает: для этого
-    // нужна отметка на сервере.
+    // из самих сообщений, а не часы устройства. Чтение на ДРУГОМ устройстве попадает сюда через сервер
+    // (read_marks_sync.js).
     readMarkKey({ isChannel = false, peer = '', key = '' } = {}) {
         return isChannel ? String(key || '').trim() : `dm:${String(peer || '').trim().toLowerCase()}`;
     }
@@ -813,6 +837,8 @@ ZaliMixin(ZaliInterface, class {
         const marks = this.loadReadMarks();
         if (value <= Number(marks[key] || 0)) return;
         marks[key] = value;
+        // На другие устройства аккаунта (read_marks_sync.js); чужое, применённое отсюда же, не эхом.
+        this.queueReadMarkPush?.(key, value);
         if (this._readMarksSaveTimer) return;
         this._readMarksSaveTimer = setTimeout(() => {
             this._readMarksSaveTimer = null;

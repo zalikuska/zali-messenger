@@ -272,6 +272,14 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         transferClient.connectionPool.evictAll()
         if (PushSession.appVisible) warmApiConnection()
 
+        kickWebSocket(WS_KICK_PROBE_TIMEOUT_MS)
+    }
+
+    /**
+     * Сокет сообщений: ждущий бэкоффа подключается сразу, открытый получает пинг с дедлайном
+     * [probeTimeoutMs] (жив — остаётся, нет — переподключение без бэкоффа). Main thread.
+     */
+    private fun kickWebSocket(probeTimeoutMs: Long) {
         val pending = wsReconnectRunnable
         if (pending != null) {
             mainHandler.removeCallbacks(pending)
@@ -296,7 +304,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
             if (generation != wsGeneration || token != wsProbeToken || wsProbeAnswered) return@postDelayed
             android.util.Log.i("ZaliNative", "ws kick probe unanswered; reconnecting now")
             reconnectWebSocketNow(generation)
-        }, WS_KICK_PROBE_TIMEOUT_MS)
+        }, probeTimeoutMs)
     }
 
     private fun reconnectWebSocketNow(generation: Int) {
@@ -3142,6 +3150,11 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         mainHandler.removeCallbacks(warmupRunnable)
         if (visible) mainHandler.postDelayed(warmupRunnable, warmupIntervalMs)
         sendClientPresence()
+        // Вернулись в приложение: сокет мог умереть или сидеть в бэкоффе, пока процесс был в
+        // фоне, и сообщение, о котором сказал пуш, не пришло бы до пинга OkHttp (до 50 с) или
+        // конца бэкоффа (до 30 с). Проверяем сразу, с коротким дедлайном; сеть не менялась,
+        // пулы HTTP не трогаем.
+        if (visible && wsAuthToken.isNotEmpty()) kickWebSocket(WS_FOREGROUND_PROBE_TIMEOUT_MS)
         // Вебвью без onPause остаётся «видимым» и в фоне — фокус сообщаем явно
         // (isAppAttended в web/src/interface/notifications.js).
         val js = "window.__zaliNativeAppFocus = $visible; var ui = window.__ZALI_INTERFACE; " +
@@ -3293,6 +3306,8 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
 
         /** Сколько ждать ответа на пробу сокета после смены сети (kickConnections). */
         private const val WS_KICK_PROBE_TIMEOUT_MS = 5_000L
+        /** Возврат из фона: человек уже смотрит в экран, ждать пять секунд ответа нечем. */
+        private const val WS_FOREGROUND_PROBE_TIMEOUT_MS = 2_000L
         /** Сколько сокет должен прожить, чтобы бэкофф реконнекта сбросился. */
         private const val WS_STABLE_AFTER_MS = 15_000L
 

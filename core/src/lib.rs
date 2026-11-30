@@ -4,6 +4,7 @@ pub mod android_jni;
 pub mod audio_processing;
 pub mod bus;
 pub mod crypto;
+pub mod load_governor;
 pub mod loader;
 pub mod net;
 #[cfg(feature = "sfu")]

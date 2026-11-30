@@ -811,8 +811,14 @@ ZaliMixin(ZaliInterface, class {
             // asked it to play — and, being muted by default, an actual video
             // also started silent. A real video now waits for the play button.
             const gifPlayback = gifLike ? ' autoplay loop muted' : '';
+            // Обычное видео играет на месте; в просмотр на весь экран (media_viewer.js) его
+            // открывает отдельная кнопка — клик по самому ролику у него play/pause. GIF-ролик
+            // без панели открывается кликом по нему, как GIF-картинка.
+            const expandBtn = !compact && !gifLike
+                ? '<button type="button" class="media-expand" data-media-expand aria-label="Открыть в просмотре" title="Открыть в просмотре"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7"/></svg></button>'
+                : '';
             return `<div class="${shellClass}"${shellStyle}>
-                <video class="media media-video${compact ? ' compact' : ''}${gifLike ? ' media-gif-like' : ''}" data-gif-like="${gifLike ? '1' : '0'}" src="${this.esc(src)}"${videoSizeAttrs}${showControls ? ' controls' : ''}${gifPlayback} playsinline preload="${gifLike ? 'auto' : 'metadata'}"></video>
+                <video class="media media-video${compact ? ' compact' : ''}${gifLike ? ' media-gif-like' : ''}" data-gif-like="${gifLike ? '1' : '0'}" data-name="${this.esc(attachment.name)}" src="${this.esc(src)}"${videoSizeAttrs}${showControls ? ' controls' : ''}${gifPlayback} playsinline preload="${gifLike ? 'auto' : 'metadata'}"></video>${expandBtn}
             </div>`;
         }
 

@@ -133,8 +133,7 @@ ZaliMixin(ZaliInterface, class {
             this.renderContacts();
             if (this.S.navMode !== 'servers' && this.S.current) {
                 const name = this.contactDisplayName(this.S.current);
-                const hdr = document.getElementById('chatHdrName');
-                if (hdr) hdr.textContent = name;
+                this.setChatHdrPeerName(name, this.S.current);
                 const tb = document.getElementById('tbChat');
                 if (tb) tb.textContent = name;
                 this.updateChatHeaderCryptoKey?.({ peer: this.S.current });

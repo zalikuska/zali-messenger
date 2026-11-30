@@ -132,6 +132,7 @@ ZaliMixin(ZaliInterface, class {
             forward: `<svg ${attrs} fill="none"><path d="M14.6 6.6 19.8 11.8l-5.2 5.2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M19.2 11.8h-8.9a5.9 5.9 0 0 0-5.9 5.9v.7" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
             reply: `<svg ${attrs} fill="none"><path d="M9.4 6.6 4.2 11.8l5.2 5.2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.8 11.8h8.9a5.9 5.9 0 0 1 5.9 5.9v.9" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>`,
             pencil: `<svg ${attrs} fill="none"><path d="M15.05 5.5 18.5 8.95" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="m16.05 4.5 1.5 1.5a1.6 1.6 0 0 1 0 2.26L9.4 16.4l-3.4 1.1 1.1-3.4 8.14-8.15a1.6 1.6 0 0 1 2.26 0Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M4.9 20.3h14.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
+            chat: `<svg ${attrs} fill="none"><path d="M5.2 6.2a2 2 0 0 1 2-2h9.6a2 2 0 0 1 2 2v8.1a2 2 0 0 1-2 2H11l-3.9 3v-3H7.2a2 2 0 0 1-2-2V6.2Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>`,
             // Монета ZaliCoin — тот же «Ƶ», что в coinGiftIcon и на кнопке композера.
             coin: `<svg ${attrs} fill="none"><circle cx="12" cy="12" r="8.6" stroke="currentColor" stroke-width="1.8"/><path d="M9.5 9h5l-5 6h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M10.5 12h3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
             // Лист галереи (media_sheet.js): первая плитка — камера, «выбрать ещё» — плюс.
@@ -187,7 +188,14 @@ ZaliMixin(ZaliInterface, class {
         return this.messageTimestampValue(a?.timestamp) - this.messageTimestampValue(b?.timestamp);
     }
 
+    // Подсказка `title` с полным временем — только для мыши. На телефоне время уже в пузыре
+    // (`messageInlineTimeLabel`), а iOS показывает `title` системным облачком по долгому
+    // нажатию на сообщение — поверх поля ввода, «Сегодня, 17:12» (репорт 2026-11-30).
     messageHoverTimeLabel(msg) {
+        if (this._noHoverDevice === undefined) {
+            this._noHoverDevice = !!window.matchMedia?.('(hover: none)')?.matches;
+        }
+        if (this._noHoverDevice) return '';
         const iso = msg?.timestamp || '';
         const time = this.fmtTime(iso);
         if (!time) return '';

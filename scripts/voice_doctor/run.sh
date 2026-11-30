@@ -35,6 +35,10 @@ run "remote control: consent, input filtering, revoke (real client code)" \
     node scripts/voice_doctor/check_remote_control.mjs
 run "shared browser: input filter, cursors, community profile (real client code)" \
     node scripts/voice_doctor/check_shared_browser.mjs
+run "native SFU screen: encoder starved -> heavy codecs banned, restart on H.264 (real client code)" \
+    node scripts/voice_doctor/check_native_sfu_load.mjs
+run "mic recovery: dead native mic reopened, mute survives (real client code)" \
+    node scripts/voice_doctor/check_mic_recovery.mjs
 
 if [ "$WITH_TURN" = "1" ]; then
   run "live TURN relay path" python3 scripts/voice_doctor/check_turn.py

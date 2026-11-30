@@ -447,9 +447,22 @@ ZaliMixin(ZaliInterface, class {
             if (!st.info && !st.result) return '';
             const info = st.info;
             const owner = String(info?.signature?.owner || '');
-            const text = info?.signature?.state === 'official' && owner && owner !== String(this.myName() || '')
-                ? `Подпись выдана @${this.esc(owner)} — в магазин выкладывает только он.`
-                : 'В магазин попадают только официально подписанные аддоны: нажмите «Отправить на проверку» — после одобрения оператором сборка получит официальную подпись и сама появится в магазине.';
+            // Подсказка должна соответствовать тому, что на экране: «Отправить на проверку»
+            // есть только у уже подписанного (самоподписью) аддона и пока нет заявки на эту сборку.
+            const manifestId = info?.manifest?.id;
+            const item = manifestId && Array.isArray(st.mine) ? st.mine.find(a => a.id === manifestId) : null;
+            const request = item?.officialRequest || null;
+            const pending = !!request && request.digest === st.digest && request.status === 'pending';
+            let text;
+            if (info?.signature?.state === 'official' && owner && owner !== String(this.myName() || '')) {
+                text = `Подпись выдана @${this.esc(owner)} — в магазин выкладывает только он.`;
+            } else if (pending) {
+                text = 'Заявка уже отправлена оператору. После одобрения сборка получит официальную подпись и появится в магазине — повторно отправлять не нужно.';
+            } else if (!item) {
+                text = 'В магазин попадают только официально подписанные аддоны. Сначала нажмите «Подписать» — после этого рядом появится кнопка «Отправить на проверку».';
+            } else {
+                text = 'В магазин попадают только официально подписанные аддоны: нажмите «Отправить на проверку» — после одобрения оператором сборка получит официальную подпись и сама появится в магазине.';
+            }
             return `<p class="addon-sign-hint store-publish-hint">${text}</p>`;
         }
         const m = source.manifest;

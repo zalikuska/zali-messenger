@@ -428,7 +428,7 @@ ZaliMixin(ZaliInterface, class {
         const chatHdrAva = document.getElementById('chatHdrAva');
         if (chatHdrAva) {
             chatHdrAva.addEventListener('click', () => {
-                if (this.S.navMode === 'servers' || !this.profilesEnabled()) return;
+                if (this.S.navMode === 'servers') return;
                 if (this.S.current) void this.openProfile(this.S.current);
             });
         }
@@ -891,6 +891,7 @@ ZaliMixin(ZaliInterface, class {
             msgInput.addEventListener('input', () => {
                 this.resizeComposer({ typing: true });
                 this.updateSendButtonState();
+                this.reportTypingInput();
             });
             // Высота могла остаться от прошлого текста, если поле очистили без пересчёта:
             // при фокусе меряем заново, до первого символа.
@@ -1351,6 +1352,10 @@ ZaliMixin(ZaliInterface, class {
             this.renderVoiceFxSettings();
         });
         document.getElementById('voiceFxResetBtn')?.addEventListener('click', () => this.resetVoiceFx());
+        document.getElementById('voiceSelfListenBtn')?.addEventListener('click', () => {
+            if (this._selfListen || this._selfListenStarting) this.stopSelfListen();
+            else void this.startSelfListen();
+        });
         if (inputAudioSpeaker) {
             inputAudioSpeaker.addEventListener('change', () => {
                 this.setAudioOutputDevice(inputAudioSpeaker.value);
@@ -1827,19 +1832,15 @@ ZaliMixin(ZaliInterface, class {
                 }
             });
         }
-        // Клик по своей аватарке слева снизу открывает СВОЙ профиль как обычный
-        // просмотр — оттуда же доступны приглашения в друзья и кнопка
-        // «Редактировать», если человек действительно хочет что-то поменять.
-        // Сменить картинку можно кнопкой внутри редактора и здесь же в
-        // настройках, поэтому прежний прямой вызов выбора файла не потерян.
+        // Клик по своей аватарке слева снизу открывает свой профиль в колонке справа
+        // (profile_side.js): там он выглядит так, как его видят другие, и кнопка
+        // «Редактировать» правит описание и ссылки, а крупная аватарка меняется кликом.
+        // Без входа профиля нет — ведём в настройки, как раньше.
         const meAvaBtn = document.getElementById('meAvaBtn');
         if (meAvaBtn) {
             meAvaBtn.addEventListener('click', () => {
-                // Профили выключены — своя аватарка ведёт туда, где её меняют:
-                // в настройки, к карточке «Аватар профиля».
-                if (!this.profilesEnabled()) {
+                if (!this.S.session?.token) {
                     this.openSettingsView?.();
-                    requestAnimationFrame(() => document.querySelector('[data-settings-section="profile"]')?.scrollIntoView?.({ block: 'start' }));
                     return;
                 }
                 void this.openProfile(this.myName());
@@ -1849,7 +1850,7 @@ ZaliMixin(ZaliInterface, class {
         // внутри этого метода, поэтому вешаем его на экземпляр — иначе
         // редактор профиля (profile_ui.js) до него не дотянется.
         this.openAvatarPicker = openAvatarPicker;
-        if (meAva) meAva.title = this.profilesEnabled() ? 'Мой профиль' : 'Аватар и настройки профиля';
+        if (meAva) meAva.title = 'Мой профиль';
         if (clearLogsBtn) {
             clearLogsBtn.addEventListener('click', () => {
                 this._pendingLogEntries = [];

@@ -77,6 +77,7 @@ ZaliMixin(ZaliInterface, class {
             }
             this.renderHubSupport();
             this.renderComposerModerationNote();
+            this.maybeShowModerationNotice?.();
         })();
         return st.loading;
     }

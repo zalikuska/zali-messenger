@@ -90,9 +90,9 @@ ZaliMixin(ZaliInterface, class {
                 ? `<span class="contact-pin-badge" title="Закреплён" aria-label="Закреплён">${this.uiIcon('pin')}</span>`
                 : '';
             return `<div class="contact ${active}${cnt > 0 ? ' has-unread' : ''}${pinned ? ' is-pinned' : ''}" data-name="${this.esc(contact)}">
-                ${this.presenceAvatarSlotHTML(contact, `<div class="ava"${this.profileOpenAttrs(contact)}>${this.renderAvatarHTML(contact, 'avatar-img', contact)}</div>`)}
+                ${this.presenceAvatarSlotHTML(contact, `<div class="ava">${this.renderAvatarHTML(contact, 'avatar-img', contact)}</div>`)}
                 <div class="contact-info">
-                    <div class="contact-name"${shownName !== contact ? ` title="${this.esc(`@${contact}`)}"` : ''}>${this.esc(shownName)}${gameBadge}${pinBadge}</div>
+                    <div class="contact-name"${shownName !== contact ? ` title="${this.esc(`@${contact}`)}"` : ''}>${this.esc(shownName)}${this.badgeHTML('user', contact)}${gameBadge}${pinBadge}</div>
                     <div class="contact-prev">${preview}</div>
                 </div>
                 <div class="contact-actions">

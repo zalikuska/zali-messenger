@@ -550,6 +550,9 @@ pub(crate) async fn handle_socket(
                                         &value["activity"],
                                     )
                                     .await;
+                                } else if event_type == "client_typing" {
+                                    // «Печатает…» собеседнику лички — см. activity.rs.
+                                    crate::activity::relay_typing(&state, &username, &value).await;
                                 } else if event_type == "ping" {
                                     let pong = serde_json::json!({
                                         "type": "pong",

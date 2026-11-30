@@ -852,9 +852,9 @@ ZaliMixin(ZaliInterface, class {
             if (!box.dataset.built) {
                 box.dataset.built = '1';
                 box.innerHTML = this.voiceFxControls().map(c => `
-                    <label class="settings-field" data-fx-key="${c.key}">
+                    <label class="settings-field" data-fx-key="${this.esc(c.key)}">
                         <span>${this.esc(c.label)}: <span data-fx-value></span></span>
-                        <input type="range" class="settings-range" min="${c.min}" max="${c.max}" step="${c.step}">
+                        <input type="range" class="settings-range" min="${this.esc(String(c.min))}" max="${this.esc(String(c.max))}" step="${this.esc(String(c.step))}">
                         <small class="settings-help">${this.esc(c.hint)}</small>
                     </label>`).join('');
                 box.addEventListener('input', event => {
@@ -866,7 +866,7 @@ ZaliMixin(ZaliInterface, class {
                 });
             }
             for (const c of this.voiceFxControls()) {
-                const row = box.querySelector(`[data-fx-key="${c.key}"]`);
+                const row = box.querySelector(`[data-fx-key="${this.esc(c.key)}"]`);
                 const input = row?.querySelector('input');
                 if (!input) continue;
                 if (document.activeElement !== input) input.value = String(fx[c.key]);
@@ -887,12 +887,117 @@ ZaliMixin(ZaliInterface, class {
     renderVoiceFxValues() {
         const fx = this.sanitizeVoiceFx(this.audioPrefs?.voiceFx);
         for (const c of this.voiceFxControls()) {
-            const out = document.querySelector(`#voiceFxSliders [data-fx-key="${c.key}"] [data-fx-value]`);
+            const out = document.querySelector(`#voiceFxSliders [data-fx-key="${this.esc(c.key)}"] [data-fx-value]`);
             if (out) out.textContent = `${fx[c.key]}${c.unit}`;
         }
     }
 
+    // Самопрослушивание (настройки → «Обработка голоса» → «Слышать себя»): свой микрофон
+    // после эхо/шумодава/AGC идёт в динамики, а собеседники в это время молчат. В звонке
+    // слушаем КЛОН дорожки звонка (у клона свой `enabled`) и глушим дорожку звонка —
+    // иначе её тишина досталась бы и нам; вне звонка открываем свой микрофон. Параметры
+    // обработки применяются на лету, поэтому на слух видно, что они делают.
+    async startSelfListen() {
+        if (this._selfListen || this._selfListenStarting) return !!this._selfListen;
+        this._selfListenStarting = true;
+        let ownStream = null;
+        let ctx = null;
+        try {
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            if (!AudioCtx) throw new Error('Воспроизведение звука здесь недоступно');
+            const callStream = this.voice?.localStream || null;
+            const callTrack = callStream?.getAudioTracks?.()[0] || null;
+            let track = null;
+            if (callTrack && callTrack.readyState === 'live') {
+                try { track = callTrack.clone(); } catch (e) { track = null; }
+            }
+            if (!track) {
+                ownStream = (await this.tryNativeMicStream?.())
+                    || await navigator.mediaDevices.getUserMedia({ audio: this.micAudioConstraints(), video: false });
+                track = ownStream.getAudioTracks()[0];
+                if (!track) throw new Error('Микрофон не отдал звук');
+            }
+            ctx = new AudioCtx();
+            const source = ctx.createMediaStreamSource(new MediaStream([track]));
+            const gain = ctx.createGain();
+            gain.gain.value = 1;
+            source.connect(gain);
+            gain.connect(ctx.destination);
+            const sink = this.audioPrefs?.speakerDeviceId || '';
+            if (sink && typeof ctx.setSinkId === 'function') {
+                try { await ctx.setSinkId(sink); } catch (e) { /* динамики по умолчанию */ }
+            }
+            await this.resumeVoiceAudioContext(ctx);
+            const state = { ctx, source, gain, track, ownStream, mutedByUs: false, timer: 0 };
+            // В звонке: собеседникам — тишина, пока слушаем себя.
+            if (this.voice?.localStream && !state.ownStream && !this.voice.muted) {
+                state.mutedByUs = this.setVoiceMuted(true, { remember: false });
+                this.renderVoicePanel();
+            }
+            // Ушли из раздела — выключаем: иначе микрофон звонка остался бы заглушённым
+            // и свой голос шёл бы в динамики незаметно.
+            state.timer = setInterval(() => {
+                const view = document.getElementById('viewSettings');
+                const visible = !!view && view.offsetParent !== null && this.settingsActiveCategory() === 'sound';
+                if (!visible) this.stopSelfListen();
+            }, 500);
+            this._selfListen = state;
+            return true;
+        } catch (error) {
+            try { ctx?.close(); } catch (e) { /* уже закрыт */ }
+            ownStream?.getTracks().forEach(t => { try { t.stop(); } catch (e) { /* уже остановлен */ } });
+            this.addLogEntry({ type: 'ERROR', msg: this.describeMicError(error), ts: new Date().toLocaleTimeString() });
+            return false;
+        } finally {
+            this._selfListenStarting = false;
+            this.renderSelfListenToggle();
+        }
+    }
+
+    // restoreMute: false — когда микрофон звонка дальше решает человек (нажал «микрофон»)
+    // или звонок кончился; иначе выключаем его мьют, если ставили сами.
+    stopSelfListen({ restoreMute = true } = {}) {
+        const state = this._selfListen;
+        this._selfListen = null;
+        if (!state) { this.renderSelfListenToggle(); return; }
+        clearInterval(state.timer);
+        try { state.source.disconnect(); state.gain.disconnect(); } catch (e) { /* уже отключены */ }
+        try { void state.ctx.close(); } catch (e) { /* уже закрыт */ }
+        const tracks = state.ownStream ? state.ownStream.getTracks() : [state.track];
+        for (const t of tracks) { try { t.stop(); } catch (e) { /* уже остановлена */ } }
+        if (state.mutedByUs && restoreMute && this.voice?.muted && this.voice.localStream) {
+            this.setVoiceMuted(false, { remember: false });
+            this.renderVoicePanel();
+        }
+        this.renderSelfListenToggle();
+    }
+
+    // Кнопка отдельная, а не строка-переключатель среди других: это действие «проверить
+    // на слух», а не настройка, которая сохраняется. Подпись и вид показывают состояние.
+    renderSelfListenToggle() {
+        const btn = document.getElementById('voiceSelfListenBtn');
+        if (!btn) return;
+        const starting = !!this._selfListenStarting && !this._selfListen;
+        const on = !!this._selfListen;
+        btn.textContent = starting ? 'Включаем…' : (on ? 'Остановить прослушивание' : 'Послушать себя');
+        btn.classList.toggle('is-listening', on);
+        btn.disabled = starting;
+        btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+
+    // Смена микрофона или перезахват с новыми ограничениями обработки: слушающий себя
+    // перезапускается на новом источнике, иначе он остался бы на старой (остановленной) дорожке.
     async setAudioInputDevice(deviceId) {
+        const relisten = !!this._selfListen;
+        if (relisten) this.stopSelfListen();
+        try {
+            await this.applyAudioInputDevice(deviceId);
+        } finally {
+            if (relisten) await this.startSelfListen();
+        }
+    }
+
+    async applyAudioInputDevice(deviceId) {
         this.audioPrefs.micDeviceId = String(deviceId || '');
         this.saveAudioPrefs();
         if (!this.voice.localStream) return;
@@ -905,6 +1010,10 @@ ZaliMixin(ZaliInterface, class {
             }
             const newTrack = newStream.getAudioTracks()[0];
             if (!newTrack) return;
+            // Новая дорожка рождается включённой: без этого смена устройства под мьютом
+            // молча открывала микрофон, а следующее нажатие «микрофон» его выключало.
+            newTrack.enabled = !this.voice.muted;
+            this.watchVoiceMicTrack?.(newTrack);
             const oldTrack = this.voice.localStream.getAudioTracks()[0];
             for (const entry of this.voice.peerConnections.values()) {
                 if (entry.audioSender) {

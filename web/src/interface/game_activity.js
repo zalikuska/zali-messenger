@@ -161,9 +161,9 @@ ZaliMixin(ZaliInterface, class {
             stored = JSON.parse(localStorage.getItem(this.gameActivityStorageKey()) || '{}') || {};
         } catch (e) {}
         this._gameActivityPrefs = {
-            // По умолчанию выключено: по статусу видно, чем человек занят прямо
-            // сейчас, и включать это должен он сам.
-            enabled: stored.enabled === true,
+            // По умолчанию включено (решение владельца, 2026-11-28): выключает
+            // только явный `false` из настроек.
+            enabled: stored.enabled !== false,
             manual: String(stored.manual || '').trim().slice(0, 64),
             ignored: Array.isArray(stored.ignored)
                 ? stored.ignored.map(item => String(item || '').trim()).filter(Boolean).slice(0, 100)
@@ -325,6 +325,10 @@ ZaliMixin(ZaliInterface, class {
         // Настройки режима «в игре» живут на сервере: подтянуть их на каждом входе —
         // от них зависит, нужно ли вообще определять игру (game_focus.js).
         this.settingsSyncOnConnected?.();
+        // Что прочитано на других устройствах (read_marks_sync.js).
+        this.readMarksOnConnected?.();
+        // Галочки пользователей и серверов (badges.js).
+        this.badgesOnConnected?.();
         // Состояние аккаунта (support_hub.js): ограничения видны до первой попытки отправить.
         this.moderationOnConnected?.();
         const me = this.myName?.() || '';
@@ -460,6 +464,7 @@ ZaliMixin(ZaliInterface, class {
                 this.updateChatHeaderCryptoKey({ peer: this.S.current });
             }
             if (this.ensureProfileState?.().open) this.renderProfileOverlay();
+            if (this.profileSideState?.().open) this.renderProfileSide();
             const serverOverlay = document.getElementById('serverOverlay');
             if (serverOverlay && !serverOverlay.hidden && this.S.serverModal?.mode === 'edit') {
                 this.renderServerModalMembers();

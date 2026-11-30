@@ -28,10 +28,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
+use zali_messenger_core::load_governor::LayerLoad;
 use zali_messenger_core::sfu_publisher::{budget_fps, LayerConfig, PublisherConfig, SfuPublisher, VideoCodec};
 use windows::core::{factory, Interface, Result, BOOL, PWSTR};
 use windows::Foundation::TypedEventHandler;
-use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
@@ -289,6 +290,27 @@ struct Capture {
     pool_size: SizeInt32,
 }
 
+/// Один раз на процесс просит у системы право снимать без жёлтой рамки (Windows 11 / 10 21H1+).
+/// Для обычного приложения запрос выдаётся без диалога; отказ или отсутствие API — не ошибка захвата.
+fn request_borderless_access() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        let result = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless).and_then(|op| op.get());
+        match result {
+            Ok(status) => tracing::info!("[ZALI][WIN] media screen: borderless capture access = {:?}", status),
+            Err(error) => tracing::warn!("[ZALI][WIN] media screen: borderless capture access unavailable: {}", super::com::describe(&error).1),
+        }
+    });
+}
+
+/// Рамку убрать не вышло — пишем в журнал один раз, чтобы по отчёту было видно причину.
+fn log_border_failure(error: &windows::core::Error) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::warn!("[ZALI][WIN] media screen: capture border cannot be disabled (yellow frame stays): {}", super::com::describe(error).1);
+    }
+}
+
 impl Capture {
     fn start(d3d: &D3d, item: &GraphicsCaptureItem, buffers: i32, cursor: bool) -> Result<Self> {
         let size = item.Size()?;
@@ -297,7 +319,15 @@ impl Capture {
         let _ = session.SetIsCursorCaptureEnabled(cursor);
         // Жёлтая рамка вокруг захватываемого: на Windows 11 её можно убрать, на 10 —
         // метод отсутствует или требует разрешения; ошибка не мешает захвату.
-        let _ = session.SetIsBorderRequired(false);
+        // Без запроса доступа «без рамки» часть сборок Windows всё равно рисует рамку
+        // (жалоба 2026-11-29: «иногда жёлтая рамка вокруг экрана»), поэтому доступ
+        // запрашивается один раз на процесс, а итог пишется в журнал — раньше ошибка
+        // проглатывалась и причину рамки было не узнать.
+        request_borderless_access();
+        match session.SetIsBorderRequired(false) {
+            Ok(()) => {}
+            Err(error) => log_border_failure(&error),
+        }
         session.StartCapture()?;
         Ok(Self { pool, session, pool_size: size })
     }
@@ -1362,6 +1392,12 @@ impl SfuSession {
                 busy: 0,
             });
         }
+        // Программный кодировщик (нет аппаратного): три слоя и 1080p60 ему не по силам — сразу
+        // не больше 30 к/с и без слоёв тяжелее 1080p (HEVC/AV1 в софте не бывает).
+        if layers.iter().any(|l| l.encoder.description.to_lowercase().contains("software")) {
+            tracing::info!("[ZALI][WIN] media screen sfu: программный кодировщик — потолок 30 к/с, слои тяжелее 1080p выключены");
+            publisher.set_software_encoder(layers.iter().map(|l| (l.width, l.height)).collect());
+        }
         sfu_publishers().insert(stream, Arc::clone(&publisher));
         Ok(Self { stream, publisher, layers, codec, preview: spec.preview, control, events: ctx.events.clone(), failed: false })
     }
@@ -1422,17 +1458,24 @@ impl SfuSession {
         }
     }
 
+    /// Раз в окно (≈10 с): статистика для журнала, а замеры занятости кодировщиков — регулятору
+    /// нагрузки ядра (`load_governor.rs`): он понижает частоту, выключает верхние слои и просит
+    /// страницу сменить кодек, если кодировщик не успевает (kleywo, 2026-11-28: q 13 к/с, h 6, f 3).
     fn stats(&mut self) -> Value {
+        let mut loads = Vec::with_capacity(self.layers.len());
         let out: Vec<Value> = self
             .layers
             .iter_mut()
             .map(|l| {
                 let v = json!({"size": format!("{}x{}", l.width, l.height), "fps": l.fps, "eff_fps": l.eff_fps, "sent": l.submitted, "busy": l.busy, "paused": l.paused});
+                // Слой на паузе кадров не берёт — это не голодание.
+                loads.push(if l.paused { LayerLoad::default() } else { LayerLoad { submitted: l.submitted, busy: l.busy } });
                 l.submitted = 0;
                 l.busy = 0;
                 v
             })
             .collect();
+        self.publisher.report_load(loads);
         json!(out)
     }
 }

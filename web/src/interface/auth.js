@@ -670,6 +670,11 @@ ZaliMixin(ZaliInterface, class {
         const token = String(this.S.session?.token || '').trim();
         if (!token) return;
         const runId = ++this.postAuthSetupRunId;
+        // Нативный вход Windows идёт мимо apiFetch и не несёт id установки: один лёгкий
+        // запрос с заголовком, чтобы антифрод успел сверить устройство (antifraud.rs).
+        if (this.isWindowsNativeAuth?.()) {
+            void this.apiFetch(this.apiRoutes.auth.me, { timeoutMs: 10000 }).catch(() => {});
+        }
         void (async () => {
             // A newer run supersedes this one. bootstrapSession can fire two setups
             // back-to-back (fallback + token branch); without a real guard both ran

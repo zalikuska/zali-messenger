@@ -173,6 +173,9 @@ ZaliMixin(ZaliInterface, class {
         const msgs = this.getCurrentMessages();
         const channel = this.currentChannel();
         const server = this.currentServer();
+        // Плашка «возможно, мошенники» (scam_warning.js): до ранних выходов ниже —
+        // она нужна и при пустой, и при восстановленной ленте (там просто скроется).
+        this.renderScamWarning?.();
 
         if (!isServers && (!Array.isArray(msgs) || msgs.length === 0) && !this.S.loading) {
             const restored = this.ensureConversationLoaded(this.S.current);
@@ -646,7 +649,7 @@ ZaliMixin(ZaliInterface, class {
 
         const set = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
         set('tbChat',       this.contactDisplayName(peer));
-        set('chatHdrName',  this.contactDisplayName(peer));
+        this.setChatHdrPeerName(this.contactDisplayName(peer), peer);
         this.updateChatHeaderCryptoKey({ peer });
         const chatHdrAva = document.getElementById('chatHdrAva');
         if (chatHdrAva) {

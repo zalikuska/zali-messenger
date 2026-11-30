@@ -216,6 +216,169 @@ pub(crate) async fn activity_audience(state: &AppState, username: &str) -> HashS
     audience
 }
 
+/// «Печатает…» в личке: клиент шлёт `client_typing {to, typing}`, собеседнику
+/// уходит `user_typing {from, typing}`. Ничего не хранится — кадр живёт секунды,
+/// у получателя облачко само гаснет по таймеру, если «перестал» не пришло.
+///
+/// Только между людьми, у которых уже есть общая переписка или дружба: иначе
+/// любой авторизованный мог бы мигать облачком у незнакомого человека.
+pub(crate) async fn relay_typing(state: &Arc<AppState>, from: &str, value: &Value) {
+    let to = value["to"].as_str().unwrap_or_default().trim();
+    if to.is_empty() || to.len() > 64 || to == from {
+        return;
+    }
+    let typing = value["typing"].as_bool().unwrap_or(true);
+    let related = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE server_id IS NULL
+                       AND ((sender = ?1 AND receiver = ?2) OR (sender = ?2 AND receiver = ?1)))
+             OR EXISTS(SELECT 1 FROM friend_links
+                       WHERE (user_low = ?1 AND user_high = ?2) OR (user_low = ?2 AND user_high = ?1))",
+    )
+    .bind(from)
+    .bind(to)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(0);
+    if related == 0 {
+        return;
+    }
+    send_json_to_user(
+        state,
+        to,
+        json!({ "type": "user_typing", "from": from, "typing": typing }),
+    )
+    .await;
+}
+
+// ------------------------------------------------------------
+// История игр для профиля
+// ------------------------------------------------------------
+
+/// Сколько дней игра считается «недавней» в профиле.
+const GAME_HISTORY_DAYS: i64 = 30;
+/// Строк истории на человека: название игры — свободный текст (ручной статус),
+/// без потолка таблицу можно было бы раздуть.
+const GAME_HISTORY_MAX_ROWS: i64 = 50;
+/// Сколько игр профиль показывает.
+const GAME_HISTORY_SHOWN: i64 = 8;
+/// Одна игровая сессия дольше суток — потерянный «стоп», а не реальные часы.
+const MAX_SESSION_SECONDS: i64 = 24 * 3600;
+
+/// Игра из профиля: название, когда играл последний раз (мс) и сколько всего секунд.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct RecentGame {
+    pub(crate) name: String,
+    #[serde(rename = "lastPlayed")]
+    pub(crate) last_played: i64,
+    pub(crate) seconds: i64,
+}
+
+pub(crate) async fn init_game_history_table(pool: &sqlx::SqlitePool) {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS user_game_history (
+            username TEXT NOT NULL,
+            game TEXT NOT NULL,
+            last_played INTEGER NOT NULL,
+            total_seconds INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (username, game)
+        )",
+    )
+    .execute(pool)
+    .await
+    .expect("Ошибка создания таблицы user_game_history");
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_user_game_history_recent
+         ON user_game_history (username, last_played DESC)",
+    )
+    .execute(pool)
+    .await
+    .ok();
+}
+
+/// Записать смену ПУБЛИЧНОГО статуса аккаунта (то, что видят зрители). Игра, о
+/// которой человек никому не говорит (`share:false`), в историю не попадает: в
+/// профиле она стала бы утечкой ровно того, что он скрыл.
+///
+/// Конец сессии прибавляет секунды, начало и продолжение — только отметку
+/// «играл». Тот же титул в обеих половинах смены (повтор с другим `id`) ничего не
+/// считает заново: иначе одна сессия набегала бы дважды.
+pub(crate) async fn record_game_change(
+    pool: &sqlx::SqlitePool,
+    username: &str,
+    before: Option<&GameActivity>,
+    after: Option<&GameActivity>,
+    now_ms: i64,
+) {
+    let same = matches!((before, after), (Some(a), Some(b)) if a.name.eq_ignore_ascii_case(&b.name));
+    if !same {
+        if let Some(previous) = before {
+            let seconds = ((now_ms - previous.since) / 1000).clamp(0, MAX_SESSION_SECONDS);
+            bump_game(pool, username, &previous.name, now_ms, seconds).await;
+        }
+    }
+    if let Some(next) = after {
+        bump_game(pool, username, &next.name, now_ms, 0).await;
+    }
+    let oldest = now_ms - GAME_HISTORY_DAYS * 3 * 24 * 3600 * 1000;
+    sqlx::query(
+        "DELETE FROM user_game_history
+         WHERE username = ?1 AND (last_played < ?2 OR game NOT IN (
+             SELECT game FROM user_game_history WHERE username = ?1
+             ORDER BY last_played DESC LIMIT ?3))",
+    )
+    .bind(username)
+    .bind(oldest)
+    .bind(GAME_HISTORY_MAX_ROWS)
+    .execute(pool)
+    .await
+    .ok();
+}
+
+async fn bump_game(pool: &sqlx::SqlitePool, username: &str, game: &str, now_ms: i64, seconds: i64) {
+    if let Err(e) = sqlx::query(
+        "INSERT INTO user_game_history (username, game, last_played, total_seconds)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(username, game) DO UPDATE SET
+            last_played = MAX(last_played, excluded.last_played),
+            total_seconds = total_seconds + excluded.total_seconds",
+    )
+    .bind(username)
+    .bind(game)
+    .bind(now_ms)
+    .bind(seconds)
+    .execute(pool)
+    .await
+    {
+        warn!("activity: game history write failed user={} err={}", username, e);
+    }
+}
+
+/// Игры человека за последний месяц, свежие первыми. Решает ли зритель вправе их
+/// видеть, определяет вызывающий (profiles.rs).
+pub(crate) async fn recent_games(pool: &sqlx::SqlitePool, username: &str) -> Vec<RecentGame> {
+    let since = Utc::now().timestamp_millis() - GAME_HISTORY_DAYS * 24 * 3600 * 1000;
+    match sqlx::query_as::<_, (String, i64, i64)>(
+        "SELECT game, last_played, total_seconds FROM user_game_history
+         WHERE username = ? AND last_played >= ?
+         ORDER BY last_played DESC LIMIT ?",
+    )
+    .bind(username)
+    .bind(since)
+    .bind(GAME_HISTORY_SHOWN)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(name, last_played, seconds)| RecentGame { name, last_played, seconds })
+            .collect(),
+        Err(e) => {
+            warn!("activity: recent games lookup failed user={} err={}", username, e);
+            Vec::new()
+        }
+    }
+}
+
 fn activity_payload(username: &str, activity: Option<&GameActivity>) -> Value {
     json!({
         "type": "user_activity",
@@ -284,6 +447,7 @@ pub(crate) async fn set_connection_activity(
             username,
             after.as_ref().map(|a| a.name.as_str())
         );
+        record_game_change(&state.db, username, before.as_ref(), after.as_ref(), now_ms).await;
         publish(state, username, after.as_ref()).await;
     }
     if session_before && user_activity(state, username).is_none() {
@@ -300,6 +464,14 @@ pub(crate) async fn connection_closed(state: &Arc<AppState>, connection_id: u64,
     if before.is_some() {
         let after = public_activity(state, username);
         if before != after {
+            record_game_change(
+                &state.db,
+                username,
+                before.as_ref(),
+                after.as_ref(),
+                Utc::now().timestamp_millis(),
+            )
+            .await;
             publish(state, username, after.as_ref()).await;
         }
     }

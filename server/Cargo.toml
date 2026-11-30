@@ -78,6 +78,10 @@ name = "settings_sync"
 path = "../tests/settings_sync.rs"
 
 [[test]]
+name = "read_marks"
+path = "../tests/read_marks.rs"
+
+[[test]]
 name = "browser_profiles"
 path = "../tests/browser_profiles.rs"
 
@@ -171,6 +175,18 @@ name = "device_activity"
 path = "../tests/device_activity.rs"
 
 [[test]]
+name = "badges"
+path = "../tests/badges.rs"
+
+[[test]]
+name = "favicons"
+path = "../tests/favicons.rs"
+
+[[test]]
+name = "game_art"
+path = "../tests/game_art.rs"
+
+[[test]]
 name = "focus"
 path = "../tests/focus.rs"
 
@@ -206,3 +222,7 @@ str0m = { git = "https://github.com/zalikuska/str0m-zali", rev = "d22d5e01cb859f
 [[test]]
 name = "guest_money"
 path = "../tests/guest_money.rs"
+
+[[test]]
+name = "antifraud"
+path = "../tests/antifraud.rs"

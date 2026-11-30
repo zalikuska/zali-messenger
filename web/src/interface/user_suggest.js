@@ -180,7 +180,7 @@ ZaliMixin(ZaliInterface, class {
         menu.active = previous ? items.findIndex(item => item.username === previous) : -1;
         menu.el.innerHTML = items.map((item, index) => `<div class="us-opt${index === menu.active ? ' is-active' : ''}" role="option" data-us-name="${this.esc(item.username)}">
             <span class="us-ava">${this.renderAvatarHTML(item.username, 'avatar-img', '')}</span>
-            <span class="us-name">${this.esc(item.username)}</span>
+            <span class="us-name">${this.esc(item.username)}${this.badgeHTML('user', item.username)}</span>
             ${item.reason ? `<span class="us-reason">${this.esc(item.reason)}</span>` : ''}
         </div>`).join('');
         const rect = input.getBoundingClientRect();

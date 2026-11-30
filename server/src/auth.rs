@@ -279,8 +279,13 @@ pub(crate) fn password_policy_error(username: &str, password: &str) -> Option<&'
 
 pub(crate) async fn me(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     AuthenticatedUser(username): AuthenticatedUser,
 ) -> impl IntoResponse {
+    // Восстановление сессии: человек вошёл раньше (или до антифрода) — сверяем
+    // устройство и адрес с приостановленными аккаунтами (antifraud.rs).
+    crate::antifraud::observe_auth(&state, &username, remote_addr, &headers).await;
     match load_cloud_vault_sync_enabled(&state.db, &username).await {
         Ok(enabled) => Json(MeResponse {
             username,
@@ -660,11 +665,15 @@ pub(crate) async fn register(
                 username
             );
             match issue_auth_response(username.to_string(), 0, true, &state.config.jwt_secret) {
-                Ok(auth) => auth_response_with_cookie_and_secure(
-                    StatusCode::CREATED,
-                    auth,
-                    state.config.auth_cookie_secure,
-                ),
+                Ok(auth) => {
+                    // Новый аккаунт на устройстве/адресе приостановленного — обход блокировки.
+                    crate::antifraud::observe_auth(&state, username, remote_addr, &headers).await;
+                    auth_response_with_cookie_and_secure(
+                        StatusCode::CREATED,
+                        auth,
+                        state.config.auth_cookie_secure,
+                    )
+                }
                 Err(e) => {
                     error!("Ошибка генерации JWT после регистрации: {}", e);
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -825,6 +834,7 @@ pub(crate) async fn login(
             ) {
                 Ok(auth) => {
                     info!("Успешный вход: {}", username);
+                    crate::antifraud::observe_auth(&state, &username, remote_addr, &headers).await;
                     auth_response_with_cookie_and_secure(
                         StatusCode::OK,
                         auth,

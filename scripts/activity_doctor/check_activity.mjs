@@ -50,10 +50,16 @@ const detect = (api, name, id = '') =>
     api.handleGameActivityRealtime({ type: 'native_game_activity', activity: name ? { name, id, source: 'process' } : undefined });
 
 // ── приватность ────────────────────────────────────────────────────────────
-console.log('\n──────── по умолчанию ничего не уходит');
+console.log('\n──────── по умолчанию статус включён (решение 2026-11-28)');
+{
+    const { api } = makeClient();
+    check('статус включён по умолчанию', api.gameActivityPrefs().enabled === true);
+}
+
+console.log('\n──────── явно выключено — ничего не уходит');
 {
     const { api, frames, detectorConfigs } = makeClient();
-    check('статус выключен по умолчанию', api.gameActivityPrefs().enabled === false);
+    api.saveGameActivityPrefs({ enabled: false });
     detect(api, 'Dota 2');
     api.onGameActivityConnected();
     check('найденная игра без согласия не отправляется', frames().length === 0, `кадров: ${frames().length}`);

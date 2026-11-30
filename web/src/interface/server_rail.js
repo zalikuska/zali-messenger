@@ -25,7 +25,7 @@ ZaliMixin(ZaliInterface, class {
                     : sum + Number(this.S.channelUnread?.[`${server.id}:${ch.id}`] || 0)
             ), 0);
             const badge = unread > 0 ? `<span class="server-rail-badge">${unread > 99 ? '99+' : unread}</span>` : '';
-            return `<button class="server-rail-item${active}" type="button" data-server-id="${this.esc(server.id)}" data-rail-tip="${this.esc(server.name || 'Сервер')}" aria-label="${this.esc(server.name || 'Сервер')}">${this.renderServerAvatarHTML(server, 'server-rail-avatar')}${badge}</button>`;
+            return `<button class="server-rail-item${active}" type="button" data-server-id="${this.esc(server.id)}" data-rail-tip="${this.esc(server.name || 'Сервер')}" aria-label="${this.esc(server.name || 'Сервер')}">${this.renderServerAvatarHTML(server, 'server-rail-avatar')}${this.badgeHTML('server', server.id, { corner: true })}${badge}</button>`;
         }).join('');
         const action = (cls, glyph, label) => `<button class="server-rail-item server-rail-action ${cls}" type="button" data-rail-tip="${this.esc(label)}" aria-label="${this.esc(label)}"><span class="server-avatar server-rail-avatar">${glyph}</span></button>`;
         return items

@@ -5,7 +5,8 @@
 // медиа на весь экран:
 //   - видео звонка — камера или показ экрана (#voiceFocus, voice_ui.js openVoiceFocus);
 //   - фото из ленты (#mediaViewer, ниже: зум, листание, поворот);
-//   - видео из ленты, развёрнутое кнопкой своей панели (document.fullscreenElement).
+//   - видео из ленты: в том же просмотре (кнопка «развернуть» на ролике, клик по GIF-ролику),
+//     со своей панелью плеера; либо развёрнутое кнопкой этой панели (document.fullscreenElement).
 // Веб сообщает оболочке SCREEN_ROTATION { free }, она переключает ориентацию на
 // пользовательскую (с учётом системной блокировки поворота) и обратно на портрет.
 //
@@ -22,7 +23,23 @@ ZaliMixin(ZaliInterface, class {
         document.addEventListener('click', (event) => {
             // Не только телефон: на десктопе фото из ленты тоже разворачивается
             // (раньше клик по нему не делал ничего — репорты a9227ff3, 1a749380).
-            const img = event.target?.closest?.('#msgs img.media-img');
+            const target = event.target;
+            // Видео: кнопка «развернуть» на ролике с панелью или сам GIF-ролик без панели.
+            const expand = target?.closest?.('#msgs [data-media-expand]');
+            const clip = expand
+                ? expand.parentElement?.querySelector('video.media-video')
+                : target?.closest?.('#msgs video.media-video[data-gif-like="1"]');
+            if (clip) {
+                if (clip.classList.contains('compact') || !(clip.currentSrc || clip.src)) return;
+                if (clip.closest('.is-reporting')) return;
+                event.preventDefault();
+                event.stopPropagation();
+                const startAt = clip.getAttribute('data-gif-like') === '1' ? 0 : clip.currentTime || 0;
+                if (!clip.paused && clip.getAttribute('data-gif-like') !== '1') clip.pause();
+                this.openMediaViewer(clip.currentSrc || clip.src, clip.getAttribute('data-name') || '', { video: true, startAt });
+                return;
+            }
+            const img = target?.closest?.('#msgs img.media-img');
             if (!img || img.classList.contains('compact') || !(img.currentSrc || img.src)) return;
             // В режиме жалобы тап по сообщению выбирает его.
             if (img.closest('.is-reporting')) return;
@@ -45,7 +62,7 @@ ZaliMixin(ZaliInterface, class {
     //   закрытие: Esc, ×, клик/тап по пустому месту, свайп вниз на телефоне.
     // Геометрия: картинка стоит в центре «рамки» (.mv-fitbox — экран за вычетом панелей),
     // `z` — пикселей экрана на пиксель картинки, `fit` — масштаб «вписать» (не больше 1).
-    openMediaViewer(src, label = '') {
+    openMediaViewer(src, label = '', { video = false, startAt = 0 } = {}) {
         if (!src) return;
         this.closeMediaViewer({ keepRotation: true });
         if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
@@ -58,8 +75,13 @@ ZaliMixin(ZaliInterface, class {
             rotate: '<path d="M19.5 12a7.5 7.5 0 1 1-2.4-5.5"/><path d="M19.8 4.2v4.4h-4.4"/>',
             prev: '<path d="M14.5 5.5 8 12l6.5 6.5"/>',
             next: '<path d="M9.5 5.5 16 12l-6.5 6.5"/>',
+            // Плеер: play/pause — сплошные, громкость — линией, как остальные.
+            play: '<path d="M8 5.2v13.6a.6.6 0 0 0 .92.5l10.6-6.8a.6.6 0 0 0 0-1L8.92 4.7A.6.6 0 0 0 8 5.2z" fill="currentColor" stroke="currentColor" stroke-width="1.4"/>',
+            pause: '<rect x="6.5" y="5" width="4" height="14" rx="1.3" fill="currentColor" stroke="none"/><rect x="13.5" y="5" width="4" height="14" rx="1.3" fill="currentColor" stroke="none"/>',
+            volume: '<path d="M4 9.5v5h3.5l4.5 4v-13l-4.5 4z"/><path d="M15.6 9.2a4 4 0 0 1 0 5.6M18.3 6.6a7.8 7.8 0 0 1 0 10.8"/>',
+            muted: '<path d="M4 9.5v5h3.5l4.5 4v-13l-4.5 4z"/><path d="M16 9.6l4.6 4.8M20.6 9.6 16 14.4"/>',
         };
-        const icon = name => `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON[name]}</svg>`;
+        const icon = (name, size = 20) => `<svg viewBox="0 0 24 24" width="${this.esc(String(size))}" height="${this.esc(String(size))}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON[name]}</svg>`;
 
         const root = document.createElement('div');
         root.id = 'mediaViewer';
@@ -67,12 +89,14 @@ ZaliMixin(ZaliInterface, class {
         root.tabIndex = -1;
         root.setAttribute('role', 'dialog');
         root.setAttribute('aria-modal', 'true');
-        root.setAttribute('aria-label', 'Просмотр фото');
+        root.setAttribute('aria-label', 'Просмотр медиа');
         root.innerHTML = `<div class="mv-backdrop"></div>
             <div class="mv-surface">
                 <div class="mv-fitbox"></div>
                 <img class="mv-img" alt="" draggable="false">
             </div>
+            <video class="mv-video" playsinline preload="metadata" hidden></video>
+            <button type="button" class="mv-big" data-mv="play" aria-label="Воспроизвести" hidden>${icon('play', 34)}</button>
             <div class="mv-top">
                 <div class="mv-title"><span class="mv-name"></span><span class="mv-meta"></span></div>
                 <div class="mv-actions">
@@ -80,19 +104,36 @@ ZaliMixin(ZaliInterface, class {
                     <button type="button" class="mv-btn" data-mv="close" aria-label="Закрыть" title="Закрыть (Esc)">${icon('close')}</button>
                 </div>
             </div>
-            <button type="button" class="mv-nav mv-prev" data-mv="prev" aria-label="Предыдущее фото" title="Предыдущее (←)">${icon('prev')}</button>
-            <button type="button" class="mv-nav mv-next" data-mv="next" aria-label="Следующее фото" title="Следующее (→)">${icon('next')}</button>
-            <div class="mv-dock" role="toolbar" aria-label="Масштаб">
+            <button type="button" class="mv-nav mv-prev" data-mv="prev" aria-label="Предыдущее" title="Предыдущее (←)">${icon('prev')}</button>
+            <button type="button" class="mv-nav mv-next" data-mv="next" aria-label="Следующее" title="Следующее (→)">${icon('next')}</button>
+            <div class="mv-dock mv-dock--zoom" role="toolbar" aria-label="Масштаб">
                 <button type="button" class="mv-btn" data-mv="zoom-out" aria-label="Отдалить" title="Отдалить (−)">${icon('zoomOut')}</button>
                 <button type="button" class="mv-zoom" data-mv="zoom-toggle" aria-label="Масштаб" title="Вписать / 100 %">100%</button>
                 <button type="button" class="mv-btn" data-mv="zoom-in" aria-label="Приблизить" title="Приблизить (+)">${icon('zoomIn')}</button>
                 <span class="mv-sep" aria-hidden="true"></span>
                 <button type="button" class="mv-btn" data-mv="rotate" aria-label="Повернуть" title="Повернуть (R)">${icon('rotate')}</button>
+            </div>
+            <div class="mv-dock mv-dock--player" role="toolbar" aria-label="Плеер">
+                <button type="button" class="mv-btn" data-mv="play" aria-label="Воспроизвести" title="Воспроизвести (пробел)"><span class="mv-ic-play">${icon('play')}</span><span class="mv-ic-pause">${icon('pause')}</span></button>
+                <span class="mv-time mv-time-cur">0:00</span>
+                <input type="range" class="mv-range mv-seek" min="0" max="1000" step="1" value="0" aria-label="Перемотка">
+                <span class="mv-time mv-time-dur">0:00</span>
+                <span class="mv-sep mv-sep-vol" aria-hidden="true"></span>
+                <button type="button" class="mv-btn" data-mv="mute" aria-label="Выключить звук" title="Звук (M)"><span class="mv-ic-vol">${icon('volume')}</span><span class="mv-ic-muted">${icon('muted')}</span></button>
+                <input type="range" class="mv-range mv-vol" min="0" max="100" step="1" value="100" aria-label="Громкость">
             </div>`;
 
         const surface = root.querySelector('.mv-surface');
         const fitbox = root.querySelector('.mv-fitbox');
         const img = root.querySelector('.mv-img');
+        const player = root.querySelector('.mv-video');
+        const bigBtn = root.querySelector('.mv-big');
+        const playBtn = root.querySelector('.mv-dock--player [data-mv="play"]');
+        const muteBtn = root.querySelector('[data-mv="mute"]');
+        const seek = root.querySelector('.mv-seek');
+        const vol = root.querySelector('.mv-vol');
+        const curEl = root.querySelector('.mv-time-cur');
+        const durEl = root.querySelector('.mv-time-dur');
         const nameEl = root.querySelector('.mv-name');
         const metaEl = root.querySelector('.mv-meta');
         const zoomEl = root.querySelector('.mv-zoom');
@@ -103,11 +144,15 @@ ZaliMixin(ZaliInterface, class {
 
         // Фото, которые сейчас в ленте, в порядке экрана. Ушедшее из окна виртуализации
         // не попадёт — листать можно по тому, что отрисовано.
-        let items = Array.from(document.querySelectorAll('#msgs img.media-img:not(.compact)'))
+        let items = Array.from(document.querySelectorAll('#msgs img.media-img:not(.compact), #msgs video.media-video:not(.compact)'))
             .filter(el => !el.closest('.is-reporting') && (el.currentSrc || el.src))
-            .map(el => ({ src: el.currentSrc || el.src, name: el.getAttribute('alt') || '' }));
+            .map(el => (el.tagName === 'VIDEO'
+                ? { src: el.currentSrc || el.src, name: el.getAttribute('data-name') || '', video: true }
+                : { src: el.currentSrc || el.src, name: el.getAttribute('alt') || '' }));
         let index = items.findIndex(item => item.src === src);
-        if (index < 0) { items = [{ src, name: label }]; index = 0; }
+        if (index < 0) { items = [{ src, name: label, video }]; index = 0; }
+        else if (video) items[index].startAt = startAt;
+        const isVideo = () => !!items[index]?.video;
 
         let nw = 0, nh = 0;          // естественный размер текущего фото
         let rot = 0;                 // 0 / 90 / 180 / 270
@@ -196,13 +241,82 @@ ZaliMixin(ZaliInterface, class {
             clearTimeout(idleTimer);
             idleTimer = setTimeout(() => {
                 // Панели прячутся только у мыши и пока над ними не держат курсор.
+                if (isVideo() && player.paused) return;
                 if (root.matches(':hover') && !root.querySelector('.mv-top:hover, .mv-dock:hover, .mv-nav:hover')) root.classList.add('is-idle');
             }, 2800);
         };
 
+        // --- плеер ------------------------------------------------------------------
+        const clock = (sec) => {
+            if (!Number.isFinite(sec) || sec < 0) sec = 0;
+            const t = Math.floor(sec);
+            const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, c = t % 60;
+            return h ? `${h}:${String(m).padStart(2, '0')}:${String(c).padStart(2, '0')}` : `${m}:${String(c).padStart(2, '0')}`;
+        };
+        const fillRange = (el) => {
+            const max = Number(el.max) || 1;
+            el.style.setProperty('--p', `${Math.min(100, Math.max(0, (Number(el.value) / max) * 100))}%`);
+        };
+        let seeking = false;
+        const paintTime = () => {
+            const dur = player.duration;
+            const known = Number.isFinite(dur) && dur > 0;
+            curEl.textContent = clock(player.currentTime);
+            durEl.textContent = known ? clock(dur) : '0:00';
+            if (!seeking) { seek.value = known ? String(Math.round((player.currentTime / dur) * 1000)) : '0'; fillRange(seek); }
+        };
+        const paintPlay = () => {
+            const paused = player.paused;
+            root.classList.toggle('is-paused', paused);
+            const label = paused ? 'Воспроизвести' : 'Пауза';
+            playBtn.setAttribute('aria-label', label);
+            playBtn.title = `${label} (пробел)`;
+            bigBtn.setAttribute('aria-label', label);
+            if (!paused) wake();
+        };
+        const paintVolume = () => {
+            const off = player.muted || player.volume === 0;
+            root.classList.toggle('is-muted', off);
+            muteBtn.setAttribute('aria-label', off ? 'Включить звук' : 'Выключить звук');
+            vol.value = String(Math.round((player.muted ? 0 : player.volume) * 100));
+            fillRange(vol);
+        };
+        const togglePlay = () => {
+            if (!isVideo()) return;
+            if (player.paused) { const run = player.play(); run?.catch?.(() => {}); } else player.pause();
+        };
+        const toggleMute = () => {
+            if (!isVideo()) return;
+            if (!player.muted && player.volume === 0) player.volume = 0.6;
+            else player.muted = !player.muted;
+            if (!player.muted && player.volume === 0) player.volume = 0.6;
+        };
+        for (const type of ['timeupdate', 'durationchange', 'loadedmetadata', 'seeked', 'emptied']) player.addEventListener(type, paintTime);
+        for (const type of ['play', 'pause', 'ended', 'emptied']) player.addEventListener(type, paintPlay);
+        player.addEventListener('volumechange', paintVolume);
+        player.addEventListener('click', () => { togglePlay(); wake(); });
+        seek.addEventListener('input', () => {
+            const dur = player.duration;
+            seeking = true;
+            fillRange(seek);
+            if (Number.isFinite(dur) && dur > 0) {
+                player.currentTime = (Number(seek.value) / 1000) * dur;
+                curEl.textContent = clock(player.currentTime);
+            }
+        });
+        seek.addEventListener('change', () => { seeking = false; paintTime(); });
+        vol.addEventListener('input', () => {
+            const v = Number(vol.value) / 100;
+            player.volume = v;
+            player.muted = v === 0;
+        });
+        // Ползунки перехватывают только своё: стрелки и пробел остаются просмотру.
+        for (const el of [seek, vol]) el.addEventListener('keydown', (e) => { if (e.key.startsWith('Arrow')) e.preventDefault(); });
+        paintVolume();
+
         const preload = (i) => {
             const item = items[i];
-            if (!item || /^(blob|data):/i.test(item.src)) return;
+            if (!item || item.video || /^(blob|data):/i.test(item.src)) return;
             const probe = new Image();
             probe.decoding = 'async';
             probe.src = item.src;
@@ -210,7 +324,9 @@ ZaliMixin(ZaliInterface, class {
         const updateMeta = () => {
             const parts = [];
             if (items.length > 1) parts.push(`${index + 1} из ${items.length}`);
-            if (nw && nh) parts.push(`${nw}×${nh}`);
+            if (isVideo()) {
+                if (player.videoWidth && player.videoHeight) parts.push(`${player.videoWidth}×${player.videoHeight}`);
+            } else if (nw && nh) parts.push(`${nw}×${nh}`);
             metaEl.textContent = parts.join(' · ');
         };
         const show = (i) => {
@@ -218,7 +334,31 @@ ZaliMixin(ZaliInterface, class {
             const item = items[index];
             cancelAnim();
             rot = 0; nw = 0; nh = 0;
-            img.style.visibility = 'hidden';
+            const clip = !!item.video;
+            root.classList.toggle('is-video', clip);
+            player.onloadedmetadata = null;
+            if (clip) {
+                // Фото-слой уходит, плеер встаёт в рамку; зум и поворот видео не нужны.
+                img.removeAttribute('src');
+                img.style.visibility = 'hidden';
+                player.hidden = false;
+                player.onloadedmetadata = () => { if (items[index] === item) updateMeta(); };
+                player.src = item.src;
+                paintTime(); paintPlay();
+                if (item.startAt > 0) {
+                    player.addEventListener('loadedmetadata', () => { try { player.currentTime = item.startAt; } catch (e) {} }, { once: true });
+                }
+                const run = player.play();
+                if (run && typeof run.catch === 'function') run.catch(() => { /* автозапуск запрещён — ждём кнопку */ });
+            } else {
+                player.pause();
+                player.removeAttribute('src');
+                player.load();
+                player.hidden = true;
+                img.style.visibility = 'hidden';
+                root.classList.remove('is-paused');
+            }
+            bigBtn.hidden = !clip;
             img.alt = item.name;
             nameEl.textContent = item.name;
             nameEl.hidden = !item.name;
@@ -235,10 +375,12 @@ ZaliMixin(ZaliInterface, class {
                 updateMeta();
                 relayout({ reset: true });
             };
-            img.onload = ready;
-            img.onerror = () => { img.style.visibility = 'hidden'; };
-            img.src = item.src;
-            if (img.complete && img.naturalWidth) ready();
+            if (!clip) {
+                img.onload = ready;
+                img.onerror = () => { img.style.visibility = 'hidden'; };
+                img.src = item.src;
+                if (img.complete && img.naturalWidth) ready();
+            }
             preload(index + 1); preload(index - 1);
         };
         const go = (delta) => {
@@ -248,7 +390,7 @@ ZaliMixin(ZaliInterface, class {
             return true;
         };
         const rotate = () => {
-            if (!nw) return;
+            if (!nw || isVideo()) return;
             cancelAnim();
             rot = (rot + 90) % 360;
             fit = computeFit();
@@ -257,11 +399,11 @@ ZaliMixin(ZaliInterface, class {
         const download = (anchor) => {
             const item = items[index];
             if (!item) return;
-            const base = String(item.name || 'photo').trim() || 'photo';
+            const base = String(item.name || (item.video ? 'video' : 'photo')).trim() || (item.video ? 'video' : 'photo');
             void this.downloadAttachmentFromHref?.(item.src, base, { anchor });
         };
         const close = () => this.closeMediaViewer();
-        const zoomCenter = (factor) => zoomAbout(z * factor, 0, 0, { animate: true });
+        const zoomCenter = (factor) => { if (!isVideo()) zoomAbout(z * factor, 0, 0, { animate: true }); };
 
         const actions = {
             close,
@@ -269,9 +411,12 @@ ZaliMixin(ZaliInterface, class {
             prev: () => go(-1),
             next: () => go(1),
             rotate,
+            play: togglePlay,
+            mute: toggleMute,
             'zoom-in': () => zoomCenter(1.5),
             'zoom-out': () => zoomCenter(1 / 1.5),
             'zoom-toggle': () => {
+                if (isVideo()) return;
                 if (isZoomed() && Math.abs(z - 1) > 0.01) animateTo(1, tx * (1 / z), ty * (1 / z), 200);
                 else toggleZoomAt(0, 0);
             },
@@ -287,6 +432,7 @@ ZaliMixin(ZaliInterface, class {
         // --- мышь / касания ---------------------------------------------------------
         surface.addEventListener('wheel', (event) => {
             event.preventDefault();
+            if (isVideo()) return;
             cancelAnim();
             const dy = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
             // Щипок трекпада приходит как ctrl+wheel и мельче колеса мыши.
@@ -297,6 +443,7 @@ ZaliMixin(ZaliInterface, class {
         }, { passive: false });
 
         const overImage = (x, y) => {
+            if (isVideo()) return false;
             const r = img.getBoundingClientRect();
             return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
         };
@@ -420,14 +567,16 @@ ZaliMixin(ZaliInterface, class {
             const key = event.key;
             let handled = true;
             if (key === 'Escape') close();
+            else if (key === ' ' && isVideo() && !(event.target instanceof HTMLElement && event.target.closest('button'))) togglePlay();
+            else if ((key === 'm' || key === 'M' || key === 'ь' || key === 'Ь') && isVideo()) toggleMute();
             else if (key === 'ArrowLeft') { if (isZoomed()) setView(z, tx + 80, ty); else go(-1); }
             else if (key === 'ArrowRight') { if (isZoomed()) setView(z, tx - 80, ty); else go(1); }
             else if (key === 'ArrowUp' && isZoomed()) setView(z, tx, ty + 80);
             else if (key === 'ArrowDown' && isZoomed()) setView(z, tx, ty - 80);
             else if (key === '+' || key === '=') zoomCenter(1.5);
             else if (key === '-' || key === '_') zoomCenter(1 / 1.5);
-            else if (key === '0') animateTo(fit, 0, 0, 200);
-            else if (key === '1') animateTo(1, 0, 0, 200);
+            else if (key === '0') { if (!isVideo()) animateTo(fit, 0, 0, 200); }
+            else if (key === '1') { if (!isVideo()) animateTo(1, 0, 0, 200); }
             else if (key === 'r' || key === 'R' || key === 'к' || key === 'К') rotate();
             else handled = false;
             if (!handled) return;
@@ -451,6 +600,10 @@ ZaliMixin(ZaliInterface, class {
                 window.removeEventListener('resize', onResize);
                 document.removeEventListener('keydown', onKey, true);
                 img.onload = null; img.onerror = null;
+                player.onloadedmetadata = null;
+                player.pause();
+                player.removeAttribute('src');
+                try { player.load(); } catch (e) { /* уже снят */ }
             },
         };
         document.body.appendChild(root);

@@ -106,6 +106,12 @@ ZaliMixin(ZaliInterface, class {
             return true;
         }
 
+        // «Печатает…» в личке (server/src/activity.rs::relay_typing).
+        if (type === 'user_typing') {
+            this.handleTypingRealtime(payload);
+            return true;
+        }
+
         // «Восстановить переписку» (server/src/history_recovery.rs): собеседник просит
         // ключи нашей переписки — или ответил на наш запрос.
         if (type === 'history_recovery_request') {
@@ -126,6 +132,18 @@ ZaliMixin(ZaliInterface, class {
         // На какие устройства уведомлять о сообщении (server/src/device_activity.rs).
         if (type === 'notify_route') {
             this.rememberNotifyRoute(payload);
+            return true;
+        }
+
+        // Отметки «прочитано» (server/src/read_marks.rs): другое устройство прочитало переписку.
+        if (type === 'read_marks') {
+            this.handleReadMarksRealtime?.(payload);
+            return true;
+        }
+
+        // Галочки (server/src/badges.rs): оператор выдал или снял значок.
+        if (type === 'badges_changed') {
+            this.handleBadgesRealtime?.();
             return true;
         }
 

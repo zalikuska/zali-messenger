@@ -179,6 +179,7 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         wv.scrollView.contentInsetAdjustmentBehavior = .never
         self.webView = wv
         super.init()
+        wv.removeKeyboardAccessoryBar()
         wv.navigationDelegate = self
         // `add(_:name:)` retains its handler strongly; a weak proxy avoids a
         // permanent retain cycle (webView → userContentController → self → webView).
@@ -1502,6 +1503,8 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        // Вью содержимого могли пересоздать (перезапуск процесса веба) — повторяем, это дёшево.
+        webView.removeKeyboardAccessoryBar()
         webView.evaluateJavaScript("document.body && document.body.getAttribute('data-ui-v2')") { [weak self] value, _ in
             let on = (value as? String) == "on"
             self?.includeHub = on
@@ -1531,4 +1534,30 @@ struct WebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView { store.webView }
     func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+extension WKWebView {
+    /// Убирает системную панель над клавиатурой (стрелки «предыдущее/следующее поле» и галочка).
+    /// У веб-приложения одно поле ввода на экране, панель только отъедает высоту (вместе со
+    /// своими полями) и оставляет под полем ввода пустую полосу. Публичного переключателя у
+    /// WKWebView нет: панель отдаёт `inputAccessoryView` вью содержимого (`WKContent…`),
+    /// поэтому его класс подменяется на подкласс, у которого он `nil`. Приватных методов
+    /// не вызывается — ищется подвид по имени класса, как во всех приложениях с этим приёмом.
+    func removeKeyboardAccessoryBar() {
+        guard let content = scrollView.subviews.first(where: { String(describing: type(of: $0)).hasPrefix("WKContent") }),
+              let base = object_getClass(content) else { return }
+        let baseName = String(cString: class_getName(base))
+        if baseName.hasSuffix("_ZaliNoAccessory") { return }
+        let name = baseName + "_ZaliNoAccessory"
+        var cls: AnyClass? = NSClassFromString(name)
+        if cls == nil {
+            guard let created = objc_allocateClassPair(base, name, 0) else { return }
+            let block: @convention(block) (AnyObject) -> AnyObject? = { _ in nil }
+            class_addMethod(created, #selector(getter: UIResponder.inputAccessoryView),
+                            imp_implementationWithBlock(block), "@@:")
+            objc_registerClassPair(created)
+            cls = created
+        }
+        if let cls { object_setClass(content, cls) }
+    }
 }

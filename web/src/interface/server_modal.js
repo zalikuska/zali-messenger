@@ -108,7 +108,7 @@ ZaliMixin(ZaliInterface, class {
             return `<div class="server-member-row ${isOwner ? 'owner' : ''}">
                 ${this.presenceAvatarSlotHTML(member.username, `<span class="sm-member-ava" aria-hidden="true">${this.esc(String(member.username || '?').trim().charAt(0).toUpperCase() || '?')}</span>`)}
                 <div class="server-member-info">
-                    <div class="server-member-name">${this.esc(member.username)}</div>
+                    <div class="server-member-name">${this.esc(member.username)}${this.badgeHTML('user', member.username)}</div>
                     <div class="server-member-meta">${this.esc(this.serverRoleLabel(role))}${joined ? ` · ${this.esc(joined)}` : ''}${this.gameActivityFor(member.username) ? ` · ${this.gameActivityLineHTML(member.username, { withDuration: false })}` : ''}</div>
                 </div>
                 ${select}
@@ -193,7 +193,7 @@ ZaliMixin(ZaliInterface, class {
                 <span class="server-card-banner${banner ? ' has-img' : ''}" style="${bannerStyle}" aria-hidden="true"></span>
                 ${this.renderServerAvatarHTML(server, 'server-card-ava')}
                 <span class="server-card-body">
-                    <span class="server-card-name">${this.esc(server.name)}</span>
+                    <span class="server-card-name">${this.esc(server.name)}${this.badgeHTML('server', server.id)}</span>
                     ${description ? `<span class="server-card-desc">${this.esc(description)}</span>` : ''}
                     <span class="server-card-foot">
                         <span class="server-card-stats">${stats}</span>

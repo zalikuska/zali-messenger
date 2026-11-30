@@ -31,6 +31,7 @@ ZaliMixin(ZaliInterface, class {
             ? this.normalizeAttachments(directAttachments)
             : (isSystemPost ? [] : this.normalizeAttachments(this.S.draftAttachments));
         if (!text && attachments.length === 0) return;
+        if (!isDirectPost) this.stopTypingReport?.();
         // Вложение без байтов (крупное, приехавшее на телефон только описанием) оболочка при
         // упаковке молча пропустила бы — сообщение ушло бы без файла. Не отправляем, ничего не
         // стирая: человек видит причину и может убрать вложение сам.
@@ -852,6 +853,8 @@ ZaliMixin(ZaliInterface, class {
             reactions,
             myReactions,
         } = payload || {};
+        // Написал — значит, печатать перестал: облачко «Печатает…» гаснет сразу.
+        this.clearRemoteTyping?.(sender);
         // Opaque quote string straight from the archive. This handler rebuilds the
         // stored message field by field (it does not spread the payload), so a
         // field left out here is silently lost on live delivery and only reappears

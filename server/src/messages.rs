@@ -1260,6 +1260,10 @@ pub(crate) async fn upload_message_with_context(
             )
             .await;
 
+            // Антифрод считает только «кто, кому, сколько» — содержимое E2E-сообщений
+            // сервер не читает (antifraud.rs).
+            crate::antifraud::observe_message(&state, &auth_user, &receiver, msg.server_id.as_deref()).await;
+
             if msg.server_id.is_some() {
                 info!("UPLOAD delivering server message id={}", msg.id);
                 deliver_server_message(&state, &msg).await;

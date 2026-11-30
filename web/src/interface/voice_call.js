@@ -512,8 +512,100 @@ ZaliMixin(ZaliInterface, class {
     toggleVoiceMute() {
         // Человек сам решил за микрофон — выключение звука больше не вправе его вернуть.
         this._voiceMutedByDeafen = false;
+        // Самопрослушивание держит микрофон заглушённым; нажатие «микрофон» — это
+        // «хочу говорить»: слушать себя прекращаем, а мьют переворачивает ниже.
+        if (this._selfListen) this.stopSelfListen({ restoreMute: false });
         if (!this.setVoiceMuted(!this.voice.muted)) return;
         this.renderVoicePanel();
+        // Размут не должен «получаться» только на экране: дорожка могла умереть (оболочка
+        // закрыла нативный микрофон, устройство пропало) — тогда переоткрываем её сейчас,
+        // а не ждём, пока человек перезайдёт в звонок.
+        this.traceVoiceMicState('mute-toggle');
+        if (!this.voice.muted && !this.voiceMicTrackAlive()) void this.recoverVoiceMic('unmute-dead-track');
+    }
+
+    voiceMicTrack() {
+        return this.voice.localStream?.getAudioTracks?.()[0] || null;
+    }
+
+    voiceMicTrackAlive() {
+        const track = this.voiceMicTrack();
+        return !!track && track.readyState === 'live';
+    }
+
+    // Журнал для разбора «мьют/размьют не сработал»: что видит страница и что отправляет каждый пир.
+    traceVoiceMicState(event) {
+        try {
+            const track = this.voiceMicTrack();
+            const senders = [];
+            for (const [peer, entry] of this.voice.peerConnections?.entries?.() || []) {
+                const t = entry.audioSender?.track;
+                senders.push(`${peer}:${t ? `${t.readyState}:${t.enabled ? 'on' : 'off'}${t === track ? '' : ':other'}` : 'none'}`);
+            }
+            this.voiceTrace(event, {
+                muted: !!this.voice.muted,
+                track: track ? `${track.readyState}:${track.enabled ? 'on' : 'off'}` : 'none',
+                senders: senders.join(',').slice(0, 300),
+            }, track && track.readyState === 'live' ? 'INFO' : 'WARN');
+        } catch (e) { /* журнал не должен ломать мьют */ }
+    }
+
+    // Следим, чтобы микрофон звонка не умер молча: оболочка закрывает нативный поток
+    // (пропало устройство по умолчанию, транспорт закрыт), и без нового захвата собеседники
+    // слышат тишину, хотя кнопка «микрофон» послушно переключается.
+    watchVoiceMicTrack(track) {
+        if (!track || track.__zaliMicWatched) return;
+        track.__zaliMicWatched = true;
+        const epoch = this._voiceResetEpoch || 0;
+        track.addEventListener('ended', () => {
+            // Конец звонка тоже гасит дорожки (и шлёт им 'ended') — тогда эпоха уже выросла.
+            if ((this._voiceResetEpoch || 0) !== epoch) return;
+            if (this.voiceMicTrack() !== track || !this.voice.roomId) return;
+            this.voiceDiag('mic-track-ended', { muted: !!this.voice.muted }, 'WARN');
+            void this.recoverVoiceMic('track-ended');
+        });
+    }
+
+    // Новый микрофон взамен мёртвого: тот же путь, что при смене устройства (оболочка → движок),
+    // дорожка встаёт во все исходящие соединения, мьют сохраняется.
+    async recoverVoiceMic(reason = '') {
+        if (this._voiceMicRecovering || !this.voice.localStream || !this.voice.roomId) return false;
+        if (this.voiceMicTrackAlive()) return true;
+        this._voiceMicRecovering = true;
+        const epoch = this._voiceResetEpoch || 0;
+        try {
+            let fresh = await this.tryNativeMicStream(this.audioPrefs?.micDeviceId || '');
+            if (!fresh) fresh = await navigator.mediaDevices.getUserMedia({ audio: this.micAudioConstraints(), video: false });
+            const track = fresh?.getAudioTracks?.()[0];
+            const stream = this.voice.localStream;
+            if (!track || !stream || (this._voiceResetEpoch || 0) !== epoch) {
+                fresh?.getTracks?.().forEach(t => { try { t.stop(); } catch (e) {} });
+                return false;
+            }
+            track.enabled = !this.voice.muted;
+            for (const entry of this.voice.peerConnections.values()) {
+                if (entry.audioSender) {
+                    try { await entry.audioSender.replaceTrack(track); } catch (e) {}
+                }
+            }
+            const old = this.voiceMicTrack();
+            if (old) {
+                stream.removeTrack(old);
+                try { old.stop(); } catch (e) {}
+            }
+            stream.addTrack(track);
+            this.watchVoiceMicTrack(track);
+            this.ensureMeterEntry?.('local', stream);
+            this.voiceDiag('mic-recovered', { reason, muted: !!this.voice.muted }, 'SUCCESS');
+            this.renderVoicePanel();
+            return true;
+        } catch (error) {
+            this.voiceDiag('mic-recover-failed', { reason, error: error?.message || String(error) }, 'ERROR');
+            this.addLogEntry({ type: 'ERROR', msg: this.describeMicError?.(error) || 'Не удалось вернуть микрофон', ts: new Date().toLocaleTimeString() });
+            return false;
+        } finally {
+            this._voiceMicRecovering = false;
+        }
     }
 
     // "Deafen": silences everything coming FROM the call (remote mic + remote

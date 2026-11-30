@@ -6850,7 +6850,33 @@ span.msg-sender:hover {
 
 .discord-media-shell-video {
     min-height: 0;
+    position: relative;
 }
+
+/* «Открыть в просмотре» на видео ленты (media_viewer.js). Поверх ролика — чёрно-белый литерал. */
+.media-expand {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 0;
+    border-radius: 10px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    background: rgba(20, 22, 26, .78);
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity .15s var(--ease-out, ease-out), background-color .15s var(--ease-out, ease-out);
+}
+.discord-media-shell-video:hover .media-expand,
+.media-expand:focus-visible:where([data-kbd-focus] *) { opacity: 1; }
+.media-expand:hover { background: rgba(52, 55, 62, .96); }
+@media (hover: none) { .media-expand { opacity: .9; } }
+
 
 .discord-media-shell-video video {
     width: 100%;
@@ -20011,6 +20037,111 @@ body[data-sidebar-panel] .sidebar .mode-switch {
     .composer-focus-btn { margin-left: auto; }
 }
 
+/* Плашка «Возможно, это мошенники» — web/src/interface/scam_warning.js.
+   «Фокус»: глубина — тоном, без рамок; знак на плитке (цвет предупреждения — только у
+   глифа), слово-триггер — нейтральная пилюля, единственное сплошное пятно — «Понятно». */
+.scam-warning {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 12px 12px 14px;
+    border-radius: var(--f-radius-l, 16px);
+    background: var(--f-fill, rgba(var(--ink-rgb),.065));
+    animation: scam-warning-in .18s ease-out;
+}
+.scam-warning[hidden] { display: none; }
+.scam-warning-icon {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    height: 40px;
+    border-radius: 12px;
+    background: var(--f-fill-strong, rgba(var(--ink-rgb),.11));
+    color: var(--warn-fg);
+}
+.scam-warning-icon .ui-icon { width: 22px; height: 22px; }
+.scam-warning-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.scam-warning-title { font-size: 14.5px; font-weight: 700; line-height: 1.25; color: var(--text); }
+.scam-warning-text { font-size: 12.5px; line-height: 1.4; color: var(--text2); }
+.scam-warning-text b { color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
+.scam-warning-word {
+    display: inline-block;
+    padding: 0 7px;
+    border-radius: 999px;
+    background: var(--f-fill-strong, rgba(var(--ink-rgb),.11));
+    color: var(--text);
+    font-weight: 600;
+    line-height: 1.5;
+}
+.scam-warning-btn {
+    flex: none;
+    height: 36px;
+    padding: 0 16px;
+    border: 0;
+    border-radius: 12px;
+    background: rgb(var(--accent-rgb));
+    color: var(--on-accent);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 700;
+    white-space: nowrap;
+    cursor: pointer;
+}
+.scam-warning-btn:hover { filter: brightness(1.06); }
+.scam-warning-btn:focus-visible:where([data-kbd-focus] *) { outline: none; box-shadow: var(--f-ring, 0 0 0 3px rgba(var(--accent-rgb),.22)); }
+@keyframes scam-warning-in {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) { .scam-warning { animation: none; } }
+@media (max-width: 560px) {
+    .scam-warning { flex-wrap: wrap; }
+    .scam-warning-body { flex-basis: calc(100% - 56px); }
+    .scam-warning-btn { width: 100%; }
+}
+
+/* Галочки пользователей и серверов — web/src/interface/badges.js (server/src/badges.rs).
+   Два уровня: verified — обычная, серая; developer — золотая, для разработчиков.
+   Минимализм: плоская волнистая розетка одного цвета и галочка цвета фона — ни блика, ни кромки.
+   Рисунок — спрайт #vb-mark в index.html; через <use> работают только простые селекторы по
+   классам внутри спрайта, цвета идут переменными (--vb, --vb-on, --vb-edge): они наследуются
+   в <use>, а потомковые селекторы — нет.
+   Размер в em: галочка растёт вместе с именем (строка списка, шапка, заголовок профиля).
+   Серая — сплошной микс текста и фона (не альфа: в угловой метке под ней аватарка), галочка у неё
+   цвета фона. Золотая — один тон на обе светлоты и тёмно-коричневая галочка (литералы осознанные,
+   как цвета поверх фото, §3): золото не зависит от цветовой схемы, как и значит одно и то же везде. */
+.vbadge {
+    --vb: color-mix(in srgb, var(--text) 56%, var(--bg));
+    --vb-on: var(--bg);
+    display: inline-flex;
+    flex: none;
+    width: 1.18em;
+    height: 1.18em;
+    margin-left: .28em;
+    vertical-align: -.24em;
+    color: var(--vb);
+}
+.vbadge svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.vbadge-seal { fill: currentColor; stroke: var(--vb-edge, none); stroke-width: 2.4; paint-order: stroke; }
+.vbadge-tick { fill: none; stroke: var(--vb-on); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+.vbadge--developer { --vb: #e9ab0c; --vb-on: #2b1d00; }
+/* Угловая метка на аватарке сервера в ленте: кромка цвета фона отделяет её от картинки. */
+.vbadge--corner {
+    --vb-edge: var(--bg);
+    position: absolute;
+    right: -4px;
+    bottom: -4px;
+    width: 18px;
+    height: 18px;
+    margin: 0;
+    vertical-align: baseline;
+    pointer-events: none;
+}
+/* Шапка чата — flex с зазором 12px: галочку к имени придвигаем. */
+.chat-hdr-name > .vbadge { margin-left: -8px; align-self: center; width: 1.05em; height: 1.05em; }
+
 /* Выбор людей для режима «в игре» из контактов — game_focus.js */
 .game-focus-picker {
     display: flex;
@@ -23457,6 +23588,15 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
     html body .app {
         height: var(--app-h, 100vh);
         grid-template-rows: minmax(0, 1fr);
+    }
+    /* iOS Safari (вкладка, 26+): `100vh` — высота С убранной панелью адреса, а панель плавающая
+       и перекрывает низ страницы: каркас был выше видимой области, и поле ввода уходило под неё
+       (проверено в симуляторе iPhone, 2026-11-30). `dvh` — видимая область при любой панели.
+       Отдельное правило под @supports: var() с неизвестной единицей не откатывается на 100vh. */
+    @supports (height: 100dvh) {
+        html body .app {
+            height: var(--app-h, 100dvh);
+        }
     }
     html body .app > .body,
     html body .app .main {
@@ -30665,6 +30805,128 @@ body[data-design-mode="focus"] .raffle-modal {
     cursor: zoom-in;
     -webkit-user-drag: none;
 }
+/* Видео в просмотре: своя панель плеера в языке просмотра фото (плавающая плашка внизу,
+   чёрно-белые литералы), зум и поворот не нужны. Рамка — та же, что у фото. */
+.mv-video {
+    position: absolute;
+    top: calc(var(--m-safe-top, 0px) + 64px);
+    left: 16px;
+    width: calc(100% - 32px);
+    height: calc(100% - var(--m-safe-top, 0px) - var(--m-safe-bottom, 0px) - 156px);
+    object-fit: contain;
+    background: #000;
+    border-radius: 2px;
+    outline: none;
+    cursor: pointer;
+}
+.mv-video[hidden] { display: none; }
+.mv.is-video .mv-img, .mv.is-video .mv-dock--zoom { display: none; }
+.mv:not(.is-video) .mv-dock--player { display: none; }
+
+/* Большая кнопка по центру, пока ролик стоит. */
+.mv-big {
+    appearance: none;
+    position: absolute;
+    left: 50%;
+    top: calc(50% + (var(--m-safe-top, 0px) - var(--m-safe-bottom, 0px) - 28px) / 2);
+    width: 72px;
+    height: 72px;
+    margin: -36px 0 0 -36px;
+    padding: 0 0 0 4px;
+    border: 0;
+    border-radius: 50%;
+    color: var(--mv-ink);
+    background: var(--mv-bar);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, .45);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    opacity: 0;
+    pointer-events: none;
+    transform: scale(.9);
+    transition: opacity .16s var(--ease-out, ease-out), transform .16s var(--ease-out, ease-out), background-color .15s var(--ease-out, ease-out);
+}
+.mv-big[hidden] { display: none; }
+.mv.is-paused .mv-big { opacity: 1; pointer-events: auto; transform: none; }
+.mv-big:hover { background: var(--mv-bar-hover); }
+.mv-big:focus-visible:where([data-kbd-focus] *) { outline: 2px solid var(--mv-ink); outline-offset: 2px; }
+
+.mv-dock--player { width: min(640px, calc(100% - 32px)); gap: 8px; padding: 4px 12px 4px 4px; }
+.mv-time {
+    flex: 0 0 auto;
+    min-width: 38px;
+    font-size: 12.5px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--mv-ink-2);
+}
+.mv-time-cur { text-align: right; color: var(--mv-ink); }
+.mv-ic-pause, .mv-ic-muted { display: none; }
+.mv:not(.is-paused) .mv-ic-play { display: none; }
+.mv:not(.is-paused) .mv-ic-pause { display: inline-flex; }
+.mv.is-muted .mv-ic-vol { display: none; }
+.mv.is-muted .mv-ic-muted { display: inline-flex; }
+.mv-ic-play, .mv-ic-vol { display: inline-flex; }
+.mv-sep-vol { margin: 0 2px; }
+
+/* Ползунки: заливка до --p (его пишет media_viewer.js), ручка видна на наведении и касании. */
+.mv-range {
+    appearance: none;
+    -webkit-appearance: none;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 24px;
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    cursor: pointer;
+    --p: 0%;
+}
+.mv-vol { flex: 0 0 76px; }
+.mv-range:focus { outline: none; }
+.mv-range::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 2px;
+    background: linear-gradient(to right, #fff var(--p), rgba(255, 255, 255, .22) var(--p));
+}
+.mv-range::-moz-range-track {
+    height: 4px;
+    border-radius: 2px;
+    background: rgba(255, 255, 255, .22);
+}
+.mv-range::-moz-range-progress { height: 4px; border-radius: 2px; background: #fff; }
+.mv-range::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 12px;
+    height: 12px;
+    margin-top: -4px;
+    border: 0;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, .5);
+    transform: scale(0);
+    transition: transform .12s var(--ease-out, ease-out);
+}
+.mv-range::-moz-range-thumb {
+    width: 12px;
+    height: 12px;
+    border: 0;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, .5);
+    transform: scale(0);
+    transition: transform .12s var(--ease-out, ease-out);
+}
+.mv-range:hover::-webkit-slider-thumb, .mv-range:active::-webkit-slider-thumb,
+.mv-range:focus-visible:where([data-kbd-focus] *)::-webkit-slider-thumb { transform: scale(1); }
+.mv-range:hover::-moz-range-thumb, .mv-range:active::-moz-range-thumb,
+.mv-range:focus-visible:where([data-kbd-focus] *)::-moz-range-thumb { transform: scale(1); }
+@media (hover: none) {
+    .mv-range::-webkit-slider-thumb { transform: scale(1); }
+    .mv-range::-moz-range-thumb { transform: scale(1); }
+    .mv-vol, .mv-sep-vol { display: none; }
+}
 .mv.is-zoomed .mv-img { cursor: grab; }
 .mv.is-panning .mv-img, .mv.is-panning .mv-surface { cursor: grabbing; }
 
@@ -30802,7 +31064,7 @@ body[data-design-mode="focus"] .raffle-modal {
 .mv.is-idle .mv-top, .mv.is-idle .mv-dock, .mv.is-idle .mv-nav,
 .mv.is-bare .mv-top, .mv.is-bare .mv-dock, .mv.is-bare .mv-nav { opacity: 0; pointer-events: none; }
 .mv.is-idle { cursor: none; }
-.mv.is-idle .mv-img, .mv.is-idle .mv-surface { cursor: none; }
+.mv.is-idle .mv-img, .mv.is-idle .mv-surface, .mv.is-idle .mv-video { cursor: none; }
 .mv.is-bare .mv-top *, .mv.is-bare .mv-dock *, .mv.is-bare .mv-nav { pointer-events: none; }
 
 /* Сенсорный экран: листают свайпом, стрелки не нужны. */
@@ -30810,6 +31072,8 @@ body[data-design-mode="focus"] .raffle-modal {
     .mv-nav { display: none; }
 }
 @media (max-width: 760px) {
+    .mv-video { left: 8px; width: calc(100% - 16px); height: calc(100% - var(--m-safe-top, 0px) - var(--m-safe-bottom, 0px) - 148px); }
+    .mv-dock--player { width: calc(100% - 24px); gap: 6px; }
     .mv-fitbox { left: 8px; right: 8px; bottom: calc(var(--m-safe-bottom, 0px) + 84px); }
     .mv-top { left: 12px; right: 12px; }
     .mv-title { max-width: calc(100% - 128px); }
@@ -31385,4 +31649,746 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
     html body .voice-picker-overlay,
     html body .voice-picker-overlay > .voice-picker,
     html body .avatar-crop-overlay > .avatar-crop-modal { animation: none; }
+}
+
+/* «Послушать себя» (настройки → «Обработка голоса»): отдельная кнопка над строками-переключателями.
+   Идёт, пока слушаем, — тёмная заливка вместо лаймовой, чтобы состояние читалось без подписи. */
+.self-listen-block {
+    display: grid;
+    gap: 8px;
+    padding-bottom: 14px;
+    margin-bottom: 4px;
+    border-bottom: 1px solid color-mix(in srgb, var(--text) 8%, transparent);
+}
+.self-listen-block .auth-btn {
+    width: 100%;
+}
+.self-listen-block .auth-btn.is-listening {
+    background: var(--text);
+    color: var(--bg);
+}
+.self-listen-block .settings-help {
+    margin: 0;
+}
+
+/* ── «Печатает…» собеседника лички (typing.js) ──────────────────────────────
+   Облачко над полем ввода, поверх ленты (как .msgs-jump-btn — внутри
+   .input-area, чтобы стоять над полем при любой его высоте). Вид — входящее
+   сообщение: те же поверхность, граница и радиус; три точки скачут по очереди. */
+.typing-cloud {
+    position: absolute;
+    left: 18px;
+    bottom: calc(100% + 8px);
+    z-index: 3;
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    max-width: calc(100% - 36px);
+    padding: 8px 14px 8px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--r-msg) var(--r-msg) var(--r-msg) 6px;
+    background: var(--menu-bg);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+    color: rgba(var(--ink-rgb),.66);
+    font-size: 13px;
+    line-height: 1.2;
+    box-shadow: 0 8px 20px rgba(0,0,0,calc(.14 * var(--shadow-k)));
+    opacity: 0;
+    transform: translateY(6px) scale(.96);
+    transform-origin: left bottom;
+    pointer-events: none;
+    transition: opacity .16s ease, transform .2s ease;
+}
+.typing-cloud[hidden] { display: none; }
+.typing-cloud.is-visible { opacity: 1; transform: none; }
+.typing-cloud-dots { display: inline-flex; align-items: center; gap: 3px; }
+.typing-cloud-dots i {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+    opacity: .45;
+    animation: typing-cloud-dot 1.2s ease-in-out infinite;
+}
+.typing-cloud-dots i:nth-child(2) { animation-delay: .16s; }
+.typing-cloud-dots i:nth-child(3) { animation-delay: .32s; }
+@keyframes typing-cloud-dot {
+    0%, 60%, 100% { transform: translateY(0); opacity: .35; }
+    30% { transform: translateY(-3px); opacity: 1; }
+}
+@media (max-width: 760px) {
+    .typing-cloud { left: var(--m-gutter, 12px); }
+}
+@media (prefers-reduced-motion: reduce) {
+    .typing-cloud-dots i { animation: none; opacity: .7; }
+    .typing-cloud { transition: none; }
+}
+
+/* ── Профиль человека колонкой справа (profile_side.js) ─────────────────────
+   Третья колонка `.body`, когда открыта (body.profile-side-open). Вид — «Фокус»:
+   сплошная карточка, глубина тоном, карточки-секции r16 на `fill`, контролы формы
+   44 px, один акцентный элемент в зоне («Написать» / «Редактировать» / «Сохранить»).
+   Сверху обложка (цвет профиля, по умолчанию нейтральный тон) и аватарка внахлёст.
+   Токены с запасным значением — как у остальных окон. */
+.profile-side {
+    --ps-fill: var(--f-fill, rgba(var(--ink-rgb),.065));
+    --ps-fill-hover: var(--f-fill-hover, rgba(var(--ink-rgb),.095));
+    --ps-fill-strong: var(--f-fill-strong, rgba(var(--ink-rgb),.11));
+    --ps-hairline: var(--f-hairline, rgba(var(--ink-rgb),.07));
+    /* Непрозрачный тон панели: нужен кольцу аватарки и нижней панели действий. */
+    --ps-solid: color-mix(in srgb, rgb(var(--ink-rgb)) 3.2%, rgb(var(--bg-rgb)));
+    --ps-ctl: 44px;
+    position: relative;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border-radius: var(--f-radius-l, 16px);
+    background: var(--ps-solid);
+    color: var(--text);
+}
+.profile-side[hidden] { display: none; }
+.profile-side.is-entering { animation: ps-enter .2s var(--ease-out, ease-out); }
+@keyframes ps-enter {
+    from { opacity: 0; transform: translateX(14px); }
+    to { opacity: 1; transform: none; }
+}
+.ps-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+}
+.ps-cover {
+    position: relative;
+    flex: 0 0 auto;
+    height: 92px;
+    background: var(--ps-fill-strong);
+}
+.ps-cover[style*="--ps-cover"] { background: color-mix(in srgb, var(--ps-cover) 82%, rgb(var(--bg-rgb))); }
+.ps-close {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    width: 36px;
+    height: 36px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    border: 0;
+    border-radius: 12px;
+    background: var(--menu-bg, var(--ps-solid));
+    color: var(--text);
+    font: inherit;
+    font-size: 20px;
+    line-height: 1;
+    cursor: pointer;
+}
+.ps-close:hover { filter: brightness(1.08); }
+.ps-hero {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    margin-top: -46px;
+    padding: 0 20px;
+    /* Поверх обложки (она position: relative и иначе перекрывала бы аватарку). */
+    position: relative;
+    z-index: 1;
+}
+.ps-ava {
+    width: 92px;
+    height: 92px;
+    margin: 0 0 8px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+    background: var(--ps-fill-strong);
+    color: var(--text);
+    font-size: 36px;
+    font-weight: 700;
+    box-shadow: 0 0 0 5px var(--ps-solid);
+}
+.ps-ava img, .ps-ava .avatar-img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.ps-ava.is-editable { cursor: pointer; }
+.ps-ava.is-editable:hover { filter: brightness(1.06); }
+.ps-ava.is-editable:focus-visible { outline: 0; box-shadow: 0 0 0 5px var(--ps-solid), var(--f-ring, 0 0 0 3px rgba(var(--accent-rgb), .22)); }
+.ps-name { max-width: 100%; font-size: 21px; font-weight: 700; line-height: 1.2; overflow-wrap: anywhere; }
+.ps-login {
+    padding: 2px 0;
+    border: 0;
+    background: none;
+    color: var(--text2, rgba(var(--ink-rgb),.65));
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: left;
+}
+.ps-login:hover { color: var(--text); }
+.ps-status {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-top: 4px;
+    font-size: 13px;
+    color: var(--text2, rgba(var(--ink-rgb),.65));
+}
+.ps-status.is-playing { color: var(--accent-fg); }
+.ps-dot { width: 8px; height: 8px; border-radius: 50%; background: rgb(var(--accent-rgb)); flex: 0 0 auto; }
+.ps-dot.idle { background: var(--text); opacity: var(--meta-45, .45); }
+.ps-hero-actions { display: flex; gap: 8px; width: 100%; margin-top: 14px; }
+.ps-hero-actions .ps-btn { flex: 1; }
+.ps-content { display: flex; flex-direction: column; gap: 12px; padding: 18px 16px 24px; }
+.ps-card {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 14px 16px;
+    border-radius: var(--f-radius-l, 16px);
+    background: var(--ps-fill);
+}
+.ps-card > * { max-width: 100%; }
+.ps-title { margin: 0; font-size: 15px; font-weight: 700; }
+.ps-facts { gap: 12px; }
+.ps-row, .ps-game { display: flex; align-items: center; gap: 12px; width: 100%; min-width: 0; }
+.ps-tile {
+    flex: 0 0 auto;
+    width: 36px;
+    height: 36px;
+    display: grid;
+    place-items: center;
+    border-radius: 11px;
+    background: var(--ps-fill-strong);
+    color: var(--text2, rgba(var(--ink-rgb),.65));
+}
+.ps-tile .zali-sign { width: 20px; height: 20px; }
+.ps-tile-letter { color: var(--text); font-size: 15px; font-weight: 800; }
+.ps-tile-art { overflow: hidden; background: var(--ps-fill-strong); }
+.ps-tile-art img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.ps-row-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ps-label { font-size: 12px; font-weight: 600; color: var(--text2, rgba(var(--ink-rgb),.65)); }
+.ps-value { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.ps-value.is-muted { opacity: var(--meta-50, .5); font-weight: 400; }
+.ps-meta, .ps-meta-line { font-size: 12px; font-weight: 600; opacity: var(--meta-45, .45); font-variant-numeric: tabular-nums; }
+.ps-meta { flex: 0 0 auto; }
+.ps-link-btn {
+    flex: 0 0 auto;
+    padding: 4px 0;
+    border: 0;
+    background: none;
+    color: var(--accent-fg);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+}
+.ps-link-btn:hover { text-decoration: underline; text-underline-offset: 2px; }
+.ps-hint { font-size: 12px; opacity: var(--meta-50, .5); }
+.ps-nick-edit, .ps-link-row { display: flex; gap: 8px; width: 100%; }
+.ps-games { display: flex; flex-direction: column; gap: 12px; width: 100%; }
+.ps-live {
+    flex: 0 0 auto;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgb(var(--accent-rgb));
+    color: var(--on-accent);
+    font-size: 11px;
+    font-weight: 700;
+}
+.ps-bio { margin: 0; font-size: 14px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ps-bio.is-clamped { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 5; line-clamp: 5; overflow: hidden; }
+.ps-sites { display: flex; flex-wrap: wrap; gap: 10px; }
+.ps-site {
+    width: 44px;
+    height: 44px;
+    display: grid;
+    place-items: center;
+    border-radius: 12px;
+    background: var(--ps-fill-strong);
+    color: var(--text);
+    font-size: 16px;
+    font-weight: 800;
+    text-decoration: none;
+    user-select: none;
+}
+.ps-site:hover { background: var(--ps-fill-hover); }
+.ps-site:focus-visible { outline: 0; box-shadow: var(--f-ring, 0 0 0 3px rgba(var(--accent-rgb), .22)); }
+.ps-site-img { width: 24px; height: 24px; object-fit: contain; border-radius: 5px; display: block; }
+.ps-empty { margin: 0; padding: 4px 8px; text-align: center; font-size: 13px; line-height: 1.45; opacity: var(--meta-55, .55); }
+.ps-error { margin: 0; font-size: 13px; color: var(--danger-fg); }
+.ps-editor { gap: 12px; }
+.ps-editor > .ps-input, .ps-editor > .ps-btn { width: 100%; }
+.ps-swatches { display: flex; flex-wrap: wrap; gap: 8px; padding: 2px; }
+.ps-swatch {
+    position: relative;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: var(--sw, var(--ps-fill-strong));
+    cursor: pointer;
+}
+.ps-swatch.is-none::after {
+    content: "";
+    position: absolute;
+    left: 5px;
+    right: 5px;
+    top: 50%;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--text);
+    opacity: var(--meta-45, .45);
+    transform: rotate(-45deg);
+}
+.ps-swatch.is-on { box-shadow: 0 0 0 2px var(--ps-solid), 0 0 0 4px var(--text); }
+.ps-icon-btn {
+    flex: 0 0 auto;
+    width: var(--ps-ctl);
+    height: var(--ps-ctl);
+    display: grid;
+    place-items: center;
+    padding: 0;
+    border: 0;
+    border-radius: 12px;
+    background: var(--ps-fill-strong);
+    color: var(--text);
+    font: inherit;
+    font-size: 20px;
+    line-height: 1;
+    cursor: pointer;
+}
+.ps-icon-btn:hover { background: var(--ps-fill-hover); }
+.ps-input {
+    flex: 1;
+    min-width: 0;
+    height: var(--ps-ctl);
+    padding: 0 14px;
+    border: 1px solid transparent;
+    border-radius: 12px;
+    background: var(--ps-fill-strong);
+    color: var(--text);
+    font: inherit;
+    font-size: 14px;
+}
+.ps-input:focus { outline: 0; border-color: var(--f-ring-border, var(--accent-fg)); box-shadow: var(--f-ring, 0 0 0 3px rgba(var(--accent-rgb), .22)); }
+.ps-textarea { height: auto; min-height: 112px; padding: 12px 14px; line-height: 1.45; resize: vertical; }
+.ps-btn {
+    flex: 0 0 auto;
+    height: var(--ps-ctl);
+    padding: 0 18px;
+    border: 0;
+    border-radius: 12px;
+    background: var(--ps-fill-strong);
+    color: var(--text);
+    font: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+}
+.ps-btn:hover:not(:disabled) { background: var(--ps-fill-hover); }
+.ps-btn:disabled { opacity: .5; cursor: default; }
+.ps-btn-main { background: rgb(var(--accent-rgb)); color: var(--on-accent); }
+.ps-btn-main:hover:not(:disabled) { background: rgb(var(--accent-rgb)); filter: brightness(1.06); }
+.ps-footer {
+    flex: 0 0 auto;
+    display: flex;
+    gap: 8px;
+    padding: 12px 16px;
+    border-top: 1px solid var(--ps-hairline);
+    background: var(--ps-solid);
+}
+.ps-footer .ps-btn-main { flex: 1; }
+
+@media (min-width: 761px) {
+    body.profile-side-open .body { grid-template-columns: 280px minmax(0, 1fr) clamp(290px, 24vw, 350px); }
+    body[data-design-mode="focus"].profile-side-open .body { grid-template-columns: 300px minmax(0, 1fr) clamp(290px, 24vw, 350px); }
+    .profile-side { margin-left: 10px; }
+}
+/* Узкое окно: колонка не отнимает ширину у чата, а лежит поверх его правого края. */
+@media (min-width: 761px) and (max-width: 1060px) {
+    body.profile-side-open .body,
+    body[data-design-mode="focus"].profile-side-open .body { grid-template-columns: 300px minmax(0, 1fr); }
+    .profile-side {
+        position: fixed;
+        z-index: 40;
+        top: calc(var(--titlebar-h, 40px) + 10px);
+        right: 10px;
+        bottom: 10px;
+        width: 330px;
+        margin: 0;
+        box-shadow: var(--menu-shadow);
+    }
+}
+/* Телефон: во весь экран, как лист поверх списка и чата. */
+@media (max-width: 760px) {
+    .profile-side {
+        position: fixed;
+        inset: 0;
+        z-index: 80;
+        border-radius: 0;
+    }
+    .ps-cover { height: calc(92px + env(safe-area-inset-top, 0px)); }
+    .ps-close { top: calc(12px + env(safe-area-inset-top, 0px)); width: 40px; height: 40px; }
+    .ps-footer { padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
+    .ps-content { padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px)); }
+}
+@media (prefers-reduced-motion: reduce) {
+    .profile-side.is-entering { animation: none; }
+}
+
+/* ── Экран «Вы получили нарушение / аккаунт приостановлен» ─────────────────
+   moderation_notice.js. Слой на весь экран, как приветствие (.wt). Статика —
+   плитки и группы тоном, без рамок и теней; цвет тяжести ([data-tier] →
+   --tier-rgb) — только у знака, ячеек шкалы и точек списка (§2 п. 1). */
+.mn {
+    --mn-fill: var(--f-fill, rgba(var(--ink-rgb),.065));
+    --mn-fill-hover: var(--f-fill-hover, rgba(var(--ink-rgb),.095));
+    --mn-surface: var(--f-surface, rgba(var(--ink-rgb),.032));
+    position: fixed;
+    inset: 0;
+    z-index: 10030;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    color: var(--text);
+    transition: opacity .28s var(--ease-out);
+    animation: mn-fade .32s var(--ease-out) backwards;
+}
+.mn[data-tier="warning"] { --tier-rgb: var(--ink-rgb); }
+.mn.is-closing { opacity: 0; pointer-events: none; }
+
+.mn-scroll {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
+.mn-wrap {
+    width: min(100%, 1040px);
+    margin: auto;
+    padding: 56px 40px 32px;
+    animation: mn-rise .5s var(--ease-spring) backwards;
+}
+
+.mn-hero {
+    display: flex;
+    align-items: center;
+    gap: 24px;
+}
+
+.mn .mn-sign.sup-tile--hero {
+    width: 96px;
+    height: 96px;
+    border-radius: 26px;
+}
+
+.mn-hero-copy { min-width: 0; flex: 1; }
+
+.mn-hero h1 {
+    margin: 0;
+    color: var(--text);
+    font-size: 36px;
+    font-weight: 800;
+    line-height: 1.12;
+    letter-spacing: -.02em;
+}
+
+.mn-hero p {
+    max-width: 620px;
+    margin: 10px 0 0;
+    color: var(--text2);
+    font-size: 16px;
+    line-height: 1.5;
+}
+
+.mn-counter { align-self: flex-start; }
+
+.mn-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+    gap: 12px;
+    margin-top: 32px;
+}
+
+.mn-col {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+}
+
+/* Срок — крупная плитка-значение (§4), под ней шкала состояния. */
+.mn-term {
+    display: flex;
+    flex-direction: column;
+    padding: 24px 26px 26px;
+    border-radius: var(--f-radius-l, 16px);
+    background: var(--mn-fill);
+    font-variant-numeric: tabular-nums;
+}
+
+.mn-term-label {
+    color: var(--text2);
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.mn-term-value {
+    margin-top: 6px;
+    color: var(--text);
+    font-size: 44px;
+    font-weight: 800;
+    line-height: 1.1;
+    letter-spacing: -.02em;
+}
+
+.mn-term-meta {
+    margin-top: 6px;
+    color: var(--text2);
+    font-size: 14px;
+}
+
+.mn .mn-meter {
+    max-width: none;
+    margin-top: 22px;
+    gap: 8px;
+}
+
+/* На странице «Поддержка» последняя ячейка отделена зазором; здесь ячейки ровные. */
+.mn .mn-meter .sup-meter-cell.is-last { margin-left: 0; }
+
+.mn-term-note {
+    margin-top: 18px;
+    padding-top: 2px;
+    color: var(--text);
+    font-size: 13px;
+    opacity: var(--meta-55, .55);
+}
+
+.mn-facts {
+    display: grid;
+    margin: 0;
+    padding: 8px 20px;
+    border-radius: var(--f-radius-l, 16px);
+    background: var(--mn-surface);
+}
+
+.mn-facts > div {
+    display: grid;
+    grid-template-columns: 92px minmax(0, 1fr);
+    gap: 12px;
+    padding: 10px 0;
+}
+
+.mn-facts dt {
+    color: var(--text2);
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.mn-facts dd {
+    margin: 0;
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+
+.mn-group {
+    padding: 18px 20px 20px;
+    border-radius: var(--f-radius-l, 16px);
+    background: var(--mn-surface);
+}
+
+.mn-group h3 {
+    margin: 0 0 12px;
+    color: var(--text);
+    font-size: 15px;
+    font-weight: 700;
+}
+
+.mn-group ul {
+    display: grid;
+    gap: 10px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.mn-group li {
+    position: relative;
+    padding-left: 20px;
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.45;
+}
+
+.mn-group li::before {
+    content: "";
+    position: absolute;
+    left: 3px;
+    top: .55em;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text);
+    opacity: .3;
+}
+
+.mn-group[data-kind="blocked"] li::before {
+    background: rgb(var(--tier-rgb, var(--ink-rgb)));
+    opacity: 1;
+}
+
+.mn-appeal {
+    display: flex;
+    align-items: flex-start;
+    gap: 14px;
+    padding: 16px 18px;
+    border-radius: 14px;
+    background: var(--mn-fill);
+}
+
+.mn-appeal strong {
+    display: block;
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 700;
+}
+
+.mn-appeal span:not(.sup-tile) {
+    display: block;
+    margin-top: 3px;
+    color: var(--text2);
+    font-size: 13px;
+    line-height: 1.5;
+}
+
+/* Нижняя панель: граница — тоном, без линии и тени. */
+.mn-bar {
+    flex: none;
+    padding: 14px 40px calc(14px + env(safe-area-inset-bottom, 0px));
+    background: var(--mn-surface);
+}
+
+.mn-bar-inner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    width: min(100%, 1040px);
+    margin: 0 auto;
+}
+
+.mn-bar-note {
+    margin: 0;
+    color: var(--text);
+    font-size: 13px;
+    opacity: var(--meta-55, .55);
+}
+
+.mn-actions { display: flex; gap: 8px; }
+
+.mn-actions .btn-flat,
+.mn-actions .auth-btn {
+    height: 44px;
+    min-height: 44px;
+    padding: 0 22px;
+    border: 0;
+    border-radius: 12px;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+}
+
+.mn-actions .btn-flat {
+    background: var(--mn-fill);
+    color: var(--text);
+}
+
+.mn-actions .btn-flat:hover { background: var(--mn-fill-hover); }
+
+.mn-actions .auth-btn.primary {
+    min-width: 180px;
+    background: rgb(var(--accent-rgb));
+    color: var(--f-on-accent, var(--on-accent));
+}
+
+@keyframes mn-fade { from { opacity: 0; } }
+@keyframes mn-rise { from { opacity: 0; transform: translateY(18px); } }
+
+@media (max-width: 900px) {
+    .mn-grid { grid-template-columns: minmax(0, 1fr); margin-top: 24px; }
+}
+
+@media (max-width: 760px) {
+    .mn-wrap {
+        padding: calc(env(safe-area-inset-top, 0px) + 28px) 16px 20px;
+    }
+    .mn-hero {
+        flex-wrap: wrap;
+        align-items: flex-start;
+        gap: 16px;
+    }
+    .mn .mn-sign.sup-tile--hero {
+        width: 72px;
+        height: 72px;
+        border-radius: 20px;
+    }
+    .mn-hero-copy { flex-basis: 100%; order: 3; }
+    .mn-counter { margin-left: auto; order: 2; }
+    .mn-hero h1 { font-size: 28px; }
+    .mn-hero p { font-size: 15px; }
+    .mn-term { padding: 20px 20px 22px; }
+    .mn-facts > div { grid-template-columns: 78px minmax(0, 1fr); }
+    .mn-term-value { font-size: 36px; }
+    .mn-bar { padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px)); }
+    .mn-bar-note { display: none; }
+    .mn-bar-inner { display: block; }
+    .mn-actions { flex-direction: column; }
+    .mn-actions .btn-flat,
+    .mn-actions .auth-btn { width: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .mn, .mn-wrap { animation: none; }
+    .mn { transition: none; }
+}
+
+/* iOS, приложение с домашнего экрана (PWA): нижний безопасный отступ — 34 pt под жестовую полоску.
+   Поле ввода и док целиком стояли над ним, то есть в 42–44 pt от края экрана: «сильный отступ снизу»
+   (репорты 2026-11-27/30). Полоска занимает нижние ~13 pt, поэтому все, что прижато к низу
+   (поле ввода, док, нижние листы), считает от 20 pt вместо 34. Только iOS-WebKit: `-webkit-touch-callout`
+   в Chrome (Android PWA) не существует, там отступ задаёт оболочка/система как раньше. */
+@media (display-mode: standalone) {
+    @supports (-webkit-touch-callout: none) {
+        :root {
+            --m-safe-bottom: max(0px, calc(env(safe-area-inset-bottom, 0px) - 14px));
+        }
+        /* iOS 26+ в PWA: окно раскладки (`innerHeight`, `100vh`/`100dvh`, `100%`) короче экрана ровно на верхний
+           безопасный отступ — 844 вместо 912 pt в симуляторе iPhone Air (замер в PWA, 2026-11-30), а нижние
+           68 pt экрана раскладке недоступны: каркас и док кончались над ними — это и был «сильный отступ
+           снизу» (~100 pt). `100lvh` — весь экран; замер после правки: `.app` 912 pt, док в 30 pt от края. Под клавиатурой iOS кладёт её поверх,
+           `mobile.js` считает вставку по `visualViewport` — этот случай в PWA не проверялся. */
+        html,
+        body {
+            height: 100lvh;
+        }
+        html body .app {
+            height: var(--app-h, 100lvh);
+        }
+    }
 }

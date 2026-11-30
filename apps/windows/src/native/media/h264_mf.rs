@@ -178,6 +178,13 @@ impl Encoder {
                 set_codec(api, &CODECAPI_AVEncCommonMeanBitRate, VARIANT::from(bitrate));
                 set_codec(api, &CODECAPI_AVEncMPVGOPSize, VARIANT::from(fps.saturating_mul(10)));
                 set_codec(api, &CODECAPI_AVEncMPVDefaultBPictureCount, VARIANT::from(0u32));
+                // Программному кодировщику — быстрый пресет (0 — самый быстрый, 100 — лучшее
+                // качество): по умолчанию он считает ради качества и на слабом процессоре не
+                // успевает даже один слой (kleywo, 2026-11-28). Аппаратные не трогаем — их пресет
+                // подобран драйвером, а нагрузку снимает регулятор ядра (load_governor.rs).
+                if activate.is_none() {
+                    set_codec(api, &CODECAPI_AVEncCommonQualityVsSpeed, VARIANT::from(15u32));
+                }
             }
             let size = ((width as u64) << 32) | height as u64;
             let rate = ((fps as u64) << 32) | 1;

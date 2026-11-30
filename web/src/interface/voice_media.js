@@ -226,6 +226,9 @@ ZaliMixin(ZaliInterface, class {
             this.voiceTrace('local-stream-discarded', { reason: 'session-reset-during-capture' });
             return null;
         }
+        // Звонок занимает микрофон сам: пробный «Слышать себя» (свой поток, не звонка)
+        // не должен остаться включённым, пока собеседники слушают этот же микрофон.
+        if (this._selfListen) this.stopSelfListen({ restoreMute: false });
         this.voice.localStream = stream;
         await this.enforceMicProcessing(stream);
         this.voice.micError = '';
@@ -234,7 +237,10 @@ ZaliMixin(ZaliInterface, class {
         // микрофон остаётся выключенным, а не оживает сам.
         this.voice.muted = !!this._voiceMutedPref || !!this.voice.deafened;
         this._voiceMutedByDeafen = !!this.voice.deafened && !this._voiceMutedPref;
-        for (const track of stream.getAudioTracks()) track.enabled = !this.voice.muted;
+        for (const track of stream.getAudioTracks()) {
+            track.enabled = !this.voice.muted;
+            this.watchVoiceMicTrack?.(track);
+        }
         this.voiceDiag('local-stream-ready', {
             tracks: stream.getTracks().map(track => `${track.kind}:${track.readyState}:${track.enabled ? 'on' : 'off'}`),
         });

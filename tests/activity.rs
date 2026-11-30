@@ -208,3 +208,100 @@ async fn garbage_from_a_modified_client_never_reaches_a_friend_as_a_game() {
         "nothing valid was sent, nothing may be broadcast"
     );
 }
+
+/// «Печатает…»: кадр `client_typing` доходит до друга как `user_typing`, а
+/// незнакомцу — нет (у них нет ни дружбы, ни общей переписки).
+#[tokio::test]
+async fn typing_reaches_a_friend_but_never_a_stranger() {
+    let app = spawn_app().await;
+    let alice = register_user(&app, "typalice01", "correct horse battery staple").await;
+    let bob = register_user(&app, "typbobby01", "correct horse battery staple").await;
+    let eve = register_user(&app, "typeve0001", "correct horse battery staple").await;
+    make_friends(&app, &alice, &bob).await;
+
+    let mut alice_ws = connect_ws(&app, &alice).await;
+    let mut bob_ws = connect_ws(&app, &bob).await;
+    let mut eve_ws = connect_ws(&app, &eve).await;
+    let _ = drain(&mut bob_ws, 150).await;
+    let _ = drain(&mut eve_ws, 150).await;
+
+    send(&mut alice_ws, serde_json::json!({ "type": "client_typing", "to": bob.username, "typing": true })).await;
+    send(&mut alice_ws, serde_json::json!({ "type": "client_typing", "to": eve.username, "typing": true })).await;
+
+    let bob_events = drain(&mut bob_ws, 500).await;
+    let typing: Vec<_> = bob_events.iter().filter(|e| e["type"] == "user_typing").collect();
+    assert_eq!(typing.len(), 1, "friend must get one typing frame: {:?}", bob_events);
+    assert_eq!(typing[0]["from"], alice.username.as_str());
+    assert_eq!(typing[0]["typing"], true);
+
+    let eve_events = drain(&mut eve_ws, 300).await;
+    assert!(
+        eve_events.iter().all(|e| e["type"] != "user_typing"),
+        "stranger must not get a typing frame: {:?}",
+        eve_events
+    );
+
+    send(&mut alice_ws, serde_json::json!({ "type": "client_typing", "to": bob.username, "typing": false })).await;
+    let stop = drain(&mut bob_ws, 400).await;
+    assert!(
+        stop.iter().any(|e| e["type"] == "user_typing" && e["typing"] == false),
+        "stop frame must arrive: {:?}",
+        stop
+    );
+}
+
+/// Профиль: дата регистрации видна всем, а недавние игры — только тем, кто вправе
+/// видеть игровой статус (друг), и не попадают в историю, если статус скрыт.
+#[tokio::test]
+async fn profile_lists_recent_games_for_a_friend_only() {
+    let app = spawn_app().await;
+    let alice = register_user(&app, "gamealice1", "correct horse battery staple").await;
+    let bob = register_user(&app, "gamebobby1", "correct horse battery staple").await;
+    let eve = register_user(&app, "gameeve001", "correct horse battery staple").await;
+    make_friends(&app, &alice, &bob).await;
+
+    let mut alice_ws = connect_ws(&app, &alice).await;
+    send(
+        &mut alice_ws,
+        serde_json::json!({ "type": "client_activity",
+            "activity": { "kind": "game", "name": "Hades", "source": "process", "id": "proc:hades" } }),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+    // Скрытая игра: share:false рассылке и истории не подлежит.
+    send(
+        &mut alice_ws,
+        serde_json::json!({ "type": "client_activity",
+            "activity": { "kind": "game", "name": "Secret Game", "source": "process", "share": false } }),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+    send(&mut alice_ws, serde_json::json!({ "type": "client_activity", "activity": null })).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let fetch = |viewer: &RegisteredUser| {
+        let req = app
+            .http
+            .get(app.url(&format!("/api/profile/{}", alice.username)))
+            .header("Authorization", viewer.auth_header());
+        async move { req.send().await.unwrap().json::<serde_json::Value>().await.unwrap() }
+    };
+
+    let as_bob = fetch(&bob).await;
+    assert!(
+        as_bob["registeredAt"].as_str().map(|s| s.ends_with('Z') && s.contains('T')).unwrap_or(false),
+        "registeredAt must be ISO UTC: {:?}",
+        as_bob["registeredAt"]
+    );
+    let games = as_bob["games"].as_array().expect("games array");
+    assert_eq!(games.len(), 1, "friend sees only the shared game: {:?}", games);
+    assert_eq!(games[0]["name"], "Hades");
+    assert!(games[0]["lastPlayed"].as_i64().unwrap_or(0) > 0);
+
+    let as_self = fetch(&alice).await;
+    assert_eq!(as_self["games"].as_array().map(|g| g.len()), Some(1));
+
+    let as_eve = fetch(&eve).await;
+    assert_eq!(as_eve["games"].as_array().map(|g| g.len()), Some(0), "stranger gets no games");
+    assert!(as_eve["registeredAt"].as_str().is_some(), "registration date is public");
+}

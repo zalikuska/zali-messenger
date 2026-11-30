@@ -4,8 +4,32 @@
 // поэтому поведение и неперечисляемость методов те же, что у class-тела.
 ZaliMixin(ZaliInterface, class {
 
+    /**
+     * Случайный id этой установки приложения (хранилище веб-вью/браузера, один на все
+     * аккаунты устройства — в отличие от `currentDeviceId`, который у каждого аккаунта свой).
+     * Сервер по нему узнаёт, что новый аккаунт заведён на устройстве, где уже входил
+     * приостановленный (антифрод, server/src/antifraud.rs); хранит только HMAC от него.
+     * Не секрет и не идентификатор человека: очистка данных или переустановка выдаёт новый.
+     */
+    installId() {
+        if (this._installId) return this._installId;
+        const storageKey = 'zali_install_id_v1';
+        const valid = value => /^ins_[A-Za-z0-9_-]{16,64}$/.test(value);
+        let id = '';
+        try { id = String(localStorage.getItem(storageKey) || '').trim(); } catch (e) { /* хранилище недоступно */ }
+        if (!valid(id)) {
+            try { id = `ins_${this.randomBase64(24).replace(/[+/=]/g, '').slice(0, 28)}`; } catch (e) { id = ''; }
+            if (!valid(id)) return '';
+            try { localStorage.setItem(storageKey, id); } catch (e) { /* на этой странице id всё равно один */ }
+        }
+        this._installId = id;
+        return id;
+    }
+
     apiHeaders(extra = {}, { includeDeviceId = false } = {}) {
         const headers = { ...extra };
+        const installId = this.installId();
+        if (installId && !headers['X-Zali-Install-ID']) headers['X-Zali-Install-ID'] = installId;
         if (this.S.session?.token && !headers.Authorization) {
             headers.Authorization = `Bearer ${this.S.session.token}`;
         }

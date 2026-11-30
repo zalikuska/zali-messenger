@@ -106,6 +106,15 @@ pub async fn spawn_app_without_mail() -> TestApp {
     spawn_app_with_config(data_dir, zali_server::Config::from_env().with_mail(mail)).await
 }
 
+/// Сервер с ключом SteamGridDB и «API» — локальная заглушка (обложки игр, game_art.rs).
+#[allow(dead_code)]
+pub async fn spawn_app_with_steamgriddb(base_url: &str, key: &str) -> TestApp {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let data_dir: PathBuf =
+        std::env::temp_dir().join(format!("zali-server-test-{}-{}", std::process::id(), n));
+    spawn_app_with_config(data_dir, zali_server::Config::from_env().with_steamgriddb(base_url, key)).await
+}
+
 async fn spawn_app_with_config(data_dir: PathBuf, config: zali_server::Config) -> TestApp {
     let hash_chain_key = config.hash_chain_key().to_string();
     let state = zali_server::build_app_state(data_dir.clone(), config).await;

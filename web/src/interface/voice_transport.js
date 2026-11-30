@@ -638,6 +638,8 @@ ZaliMixin(ZaliInterface, class {
         // эпоху и остановит пришедший поток (captureVoiceLocalStream). При keepMedia поток
         // нужен и следующей комнате — эпоху не трогаем.
         if (!keepMedia) this._voiceResetEpoch = (this._voiceResetEpoch || 0) + 1;
+        // Клон дорожки звонка для самопрослушивания не должен пережить сам звонок.
+        if (!keepMedia && this._selfListen) this.stopSelfListen({ restoreMute: false });
         // Written BEFORE anything is torn down: the per-peer counters, the last
         // stats sample and the selected candidate pair all live on entries this
         // method is about to close, and they are exactly what a post-mortem needs.

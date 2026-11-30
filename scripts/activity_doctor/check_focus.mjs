@@ -222,6 +222,8 @@ console.log('\n──────── настройки и определен
 {
     const { api, frames, shown } = makeClient();
     api._detectedGame = null;
+    // Показ статуса по умолчанию включён (2026-11-28) — здесь нужен выключенный.
+    api.saveGameActivityPrefs({ enabled: false });
     api.handleGameActivityRealtime({ type: 'native_game_activity', activity: { name: 'Dota 2', id: 'proc:dota2', source: 'process' } });
     check('без режима и без показа статус не уходит', frames().length === 0);
     await api.saveGameFocusSettings({ mode: 'defer', audience: 'friends' });

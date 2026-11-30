@@ -611,7 +611,7 @@ ZaliMixin(ZaliInterface, class {
                 const who = this.S.current || this.myName();
                 this.setHTMLIfChanged(chatHdrAva, this.renderAvatarHTML(who, 'avatar-img', who));
             }
-            if (chatHdrName) chatHdrName.textContent = this.S.current ? this.contactDisplayName(this.S.current) : 'Выберите чат';
+            if (chatHdrName) this.setChatHdrPeerName(this.S.current ? this.contactDisplayName(this.S.current) : 'Выберите чат', this.S.current);
             if (tbChat) tbChat.textContent = (this.S.current ? this.contactDisplayName(this.S.current) : '') || (this.S.contacts.length ? 'Выберите чат' : 'Нет контактов');
             if (chatHdrSub) {
                 chatHdrSub.innerHTML = '';
@@ -670,7 +670,7 @@ ZaliMixin(ZaliInterface, class {
                 : (members > 0 ? `${members} ${this.ruPlural(members, 'участник', 'участника', 'участников')}` : '');
             const title = channel
                 ? `${this.channelKindIcon(channel.kind, 'chat-hdr-channel-icon')}<span>${this.esc(channel.name)}</span>`
-                : this.esc(server.name);
+                : `${this.esc(server.name)}${this.badgeHTML('server', server.id)}`;
             this.setHTMLIfChanged(chatHdrName, `<span class="chat-hdr-title">${title}</span>${countText ? `<span class="chat-hdr-count">${this.esc(countText)}</span>` : ''}`);
         }
         const chatHdrSub = document.getElementById('chatHdrSub');
@@ -678,7 +678,17 @@ ZaliMixin(ZaliInterface, class {
             const sub = channel
                 ? `${server.name}${channel.topic ? ` · ${channel.topic}` : ''}`
                 : (server.description || 'Сервер');
-            if (chatHdrSub.textContent !== sub || chatHdrSub.childElementCount) chatHdrSub.textContent = sub;
+            // С галочкой сервера строка — разметка (название + значок), иначе обычный текст.
+            const subBadge = channel ? this.badgeHTML('server', server.id) : '';
+            if (subBadge) {
+                // Один <span>: .chat-hdr-sub — flex-колонка, и голая галочка встала бы отдельной строкой.
+                const html = `<span>${this.esc(server.name)}${subBadge}${channel.topic ? ` · ${this.esc(channel.topic)}` : ''}</span>`;
+                if (chatHdrSub.__badgeHtml !== html || !chatHdrSub.childElementCount) chatHdrSub.innerHTML = html;
+                chatHdrSub.__badgeHtml = html;
+            } else {
+                chatHdrSub.__badgeHtml = '';
+                if (chatHdrSub.textContent !== sub || chatHdrSub.childElementCount) chatHdrSub.textContent = sub;
+            }
         }
     }
 

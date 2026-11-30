@@ -101,7 +101,7 @@ ZaliMixin(ZaliInterface, class {
         return `<header class="profile-head"${accent ? ` style="--profile-accent:${this.esc(accent)}"` : ''}>
             <div class="profile-head-ava">${this.renderAvatarHTML(username, 'avatar-img', username)}</div>
             <div class="profile-head-copy">
-                <h2 class="profile-name" id="profileModalName">${this.esc(title)}</h2>
+                <h2 class="profile-name" id="profileModalName">${this.esc(title)}${this.badgeHTML('user', username)}</h2>
                 <div class="profile-handle">@${this.esc(username)}</div>
                 ${this.gameActivityFor(username) ? `<div class="profile-game">${this.gameActivityLineHTML(username)}</div>` : ''}
                 ${data.bio ? `<div class="profile-bio-inline">${this.esc(data.bio)}</div>` : ''}

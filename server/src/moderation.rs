@@ -299,7 +299,9 @@ pub(crate) const CATEGORIES: &[Category] = &[
 /// Пункт убрали из Правил — меры по нему снимаются при старте: наказание за то,
 /// что больше не запрещено, держать нельзя.
 async fn revoke_retired_categories(pool: &SqlitePool) {
-    let keys: Vec<&str> = CATEGORIES.iter().map(|c| c.key).collect();
+    let mut keys: Vec<&str> = CATEGORIES.iter().map(|c| c.key).collect();
+    // Меры антифрода (antifraud.rs) — не пункт Правил, а своя категория: её не снимать.
+    keys.push(ANTIFRAUD_CATEGORY);
     let sql = format!(
         "UPDATE moderation_violations SET revoked_at = ?, revoked_reason = ?
          WHERE revoked_at IS NULL AND category NOT IN ({})",
@@ -316,6 +318,78 @@ async fn revoke_retired_categories(pool: &SqlitePool) {
         Ok(_) => {}
         Err(e) => error!("moderation: снятие мер по отменённым пунктам: {}", e),
     }
+}
+
+/// Категория мер антифрода. Её нет в [`CATEGORIES`]: пункт Правил — это то, что
+/// классификатор и жалобы выбирают по тексту, а мера антифрода выдаётся по поведению
+/// аккаунта и устройства (antifraud.rs) и в таблицу наказаний хаба не попадает.
+pub(crate) const ANTIFRAUD_CATEGORY: &str = "antifraud";
+
+/// Когда оператор в последний раз снимал меру антифрода с аккаунта (в том числе по
+/// возражению). После этого момента прежние сигналы не считаются.
+pub(crate) async fn antifraud_last_release(pool: &SqlitePool, username: &str) -> Option<DateTime<Utc>> {
+    sqlx::query_scalar::<_, Option<String>>(
+        "SELECT MAX(revoked_at) FROM moderation_violations
+         WHERE username = ? AND category = ? AND revoked_at IS NOT NULL",
+    )
+    .bind(username)
+    .bind(ANTIFRAUD_CATEGORY)
+    .fetch_one(pool)
+    .await
+    .ok()
+    .flatten()
+    .as_deref()
+    .and_then(parse_ts)
+}
+
+/// Приостановить аккаунт по сигналам антифрода на `hours` часов. В отличие от
+/// автоматической меры по жалобе, действует сразу (без `review_pending`): поводом служит
+/// поведение, которое видно серверу само, а не слова заявителя. Возражение и снятие —
+/// обычные пути модерации. `false`, если мера уже действует.
+pub(crate) async fn apply_antifraud_measure(
+    state: &Arc<AppState>,
+    username: &str,
+    hours: i64,
+    signals: &[String],
+    score: i64,
+) -> bool {
+    let now = Utc::now();
+    let active: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM moderation_violations
+         WHERE username = ? AND category = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
+         LIMIT 1",
+    )
+    .bind(username)
+    .bind(ANTIFRAUD_CATEGORY)
+    .bind(ts(now))
+    .fetch_optional(&state.db)
+    .await
+    .unwrap_or(None);
+    if active.is_some() {
+        return false;
+    }
+    let place = json!({ "kind": "antifraud", "signals": signals, "score": score });
+    let inserted = sqlx::query(
+        "INSERT INTO moderation_violations
+            (id, username, report_id, category, tier, gross, expires_at, review_pending,
+             place, fragment, source, created_at)
+         VALUES (?, ?, NULL, ?, 'serious', 0, ?, 0, ?, '[]', 'antifraud', ?)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(username)
+    .bind(ANTIFRAUD_CATEGORY)
+    .bind(ts(now + ChronoDuration::hours(hours)))
+    .bind(place.to_string())
+    .bind(ts(now))
+    .execute(&state.db)
+    .await;
+    if let Err(e) = inserted {
+        error!("antifraud: запись меры {}: {}", username, e);
+        return false;
+    }
+    refresh_restriction_cache(state, username).await;
+    send_json_to_user(state, username, json!({ "type": "moderation_standing" })).await;
+    true
 }
 
 pub(crate) fn category_by_key(key: &str) -> Option<&'static Category> {
@@ -2199,6 +2273,7 @@ pub(crate) fn policy_json() -> Value {
 fn violation_summary(row: &sqlx::sqlite::SqliteRow, now: &str) -> Value {
     let category: String = row.get("category");
     let info = category_by_key(&category);
+    let antifraud = category == ANTIFRAUD_CATEGORY;
     let tier = Tier::parse(&row.get::<String, _>("tier")).unwrap_or(Tier::Violation);
     let revoked = row.get::<Option<String>, _>("revoked_at").is_some();
     let expires: Option<String> = row.get("expires_at");
@@ -2207,9 +2282,10 @@ fn violation_summary(row: &sqlx::sqlite::SqliteRow, now: &str) -> Value {
     json!({
         "id": row.get::<String, _>("id"),
         "tier": tier.key(),
-        "tierTitle": tier.title(),
+        "tierTitle": if antifraud { "Защитная приостановка" } else { tier.title() },
+        "antifraud": antifraud,
         "rule": info.map(|c| c.rule).unwrap_or(""),
-        "title": info.map(|c| c.title).unwrap_or("Нарушение правил"),
+        "title": if antifraud { "Подозрительная активность" } else { info.map(|c| c.title).unwrap_or("Нарушение правил") },
         "createdAt": row.get::<String, _>("created_at"),
         "expiresAt": expires,
         "ttlDays": tier.ttl_days(),
@@ -2218,7 +2294,7 @@ fn violation_summary(row: &sqlx::sqlite::SqliteRow, now: &str) -> Value {
         "reviewPending": row.get::<i64, _>("review_pending") != 0,
         "appealStatus": row.get::<Option<String>, _>("appeal_status"),
         "place": place,
-        "placeLabel": place_label(&place),
+        "placeLabel": if antifraud { "Автоматическая защита от мошенничества".to_string() } else { place_label(&place) },
     })
 }
 

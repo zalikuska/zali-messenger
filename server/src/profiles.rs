@@ -246,6 +246,13 @@ pub(crate) struct ProfileResponse {
     /// всем остальным всегда 0 (чужая очередь модерации не их дело).
     #[serde(rename = "pendingAutographs")]
     pending_autographs: i64,
+    /// Когда создан аккаунт, ISO-8601 в UTC; пусто у очень старых строк без даты.
+    #[serde(rename = "registeredAt")]
+    registered_at: String,
+    /// Игры за последний месяц. Только самому человеку и тем, кто вправе видеть
+    /// его игровой статус (друзья, соседи по серверам, взаимная личка): история
+    /// игр раскрывает то же, что и «Играет в …», и права на неё те же.
+    games: Vec<crate::activity::RecentGame>,
 }
 
 #[derive(Debug, Serialize)]
@@ -558,6 +565,27 @@ async fn build_profile_response(
         0
     };
 
+    let registered_at = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT created_at FROM users WHERE username = ? LIMIT 1",
+    )
+    .bind(owner)
+    .fetch_optional(pool)
+    .await
+    .unwrap_or(None)
+    .flatten()
+    .map(|raw| {
+        // SQLite хранит «2026-11-28 20:56:54» в UTC без пояса.
+        let raw = raw.trim().to_string();
+        if raw.contains('T') { raw } else { format!("{}Z", raw.replacen(' ', "T", 1)) }
+    })
+    .unwrap_or_default();
+
+    let games = if is_self || crate::activity::activity_audience(state, owner).await.contains(viewer) {
+        crate::activity::recent_games(pool, owner).await
+    } else {
+        Vec::new()
+    };
+
     Ok(ProfileResponse {
         username: owner.to_string(),
         display_name: profile.display_name,
@@ -585,6 +613,8 @@ async fn build_profile_response(
             .await
             .unwrap_or(false),
         pending_autographs,
+        registered_at,
+        games,
     })
 }
 
@@ -765,6 +795,9 @@ pub(crate) async fn update_profile(
     }
 
     info!("API update_profile saved owner={}", owner);
+    // Значки новых ссылок — в кэш заранее (favicons.rs): зритель, у которого сайт не
+    // открывается, получит их с сервера.
+    crate::favicons::warm(state.clone(), links.iter().map(|link| link.url.clone()).collect());
     match build_profile_response(&state, &owner, &owner).await {
         Ok(profile) => Json(profile).into_response(),
         Err(e) => {

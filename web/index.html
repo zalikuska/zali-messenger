@@ -42,10 +42,18 @@
     <link rel="manifest" href="manifest.json">
     <link rel="icon" href="icon.svg" type="image/svg+xml">
     <link rel="apple-touch-icon" href="apple-touch-icon.png">
-    <link rel="stylesheet" href="style.css?v=20261128-sfucodec1">
+    <link rel="stylesheet" href="style.css?v=20261130-pwa8">
     <title>ZaliMessenger</title>
 </head>
 <body data-design-mode="focus">
+    <!-- Спрайт галочки (badges.js, .vbadge в style.css): плоская волнистая розетка и галочка, один раз на страницу.
+         Цвета не здесь: заливку и галочку задаёт .vbadge--<уровень> через currentColor и --vb-on. -->
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+        <symbol id="vb-mark" viewBox="0 0 24 24">
+            <path class="vbadge-seal" d="M12.00 1.24L12.42 1.28L12.83 1.41L13.23 1.60L13.61 1.83L13.97 2.07L14.33 2.30L14.68 2.50L15.04 2.64L15.42 2.74L15.82 2.79L16.24 2.81L16.68 2.82L17.12 2.86L17.55 2.94L17.96 3.08L18.33 3.29L18.64 3.57L18.90 3.92L19.11 4.31L19.28 4.72L19.43 5.13L19.58 5.52L19.75 5.89L19.96 6.22L20.21 6.52L20.50 6.79L20.83 7.05L21.18 7.32L21.51 7.61L21.82 7.93L22.07 8.29L22.24 8.67L22.33 9.09L22.33 9.52L22.28 9.96L22.17 10.39L22.05 10.81L21.94 11.22L21.86 11.61L21.84 12.00L21.86 12.39L21.94 12.78L22.05 13.19L22.17 13.61L22.28 14.04L22.33 14.48L22.33 14.91L22.24 15.33L22.07 15.71L21.82 16.07L21.51 16.39L21.18 16.68L20.83 16.95L20.50 17.21L20.21 17.48L19.96 17.78L19.75 18.11L19.58 18.48L19.43 18.87L19.28 19.28L19.11 19.69L18.90 20.08L18.64 20.43L18.33 20.71L17.96 20.92L17.55 21.06L17.12 21.14L16.68 21.18L16.24 21.19L15.82 21.21L15.42 21.26L15.04 21.36L14.68 21.50L14.33 21.70L13.97 21.93L13.61 22.17L13.23 22.40L12.83 22.59L12.42 22.72L12.00 22.76L11.58 22.72L11.17 22.59L10.77 22.40L10.39 22.17L10.03 21.93L9.67 21.70L9.32 21.50L8.96 21.36L8.58 21.26L8.18 21.21L7.76 21.19L7.32 21.18L6.88 21.14L6.45 21.06L6.04 20.92L5.67 20.71L5.36 20.43L5.10 20.08L4.89 19.69L4.72 19.28L4.57 18.87L4.42 18.48L4.25 18.11L4.04 17.78L3.79 17.48L3.50 17.21L3.17 16.95L2.82 16.68L2.49 16.39L2.18 16.07L1.93 15.71L1.76 15.33L1.67 14.91L1.67 14.48L1.72 14.04L1.83 13.61L1.95 13.19L2.06 12.78L2.14 12.39L2.16 12.00L2.14 11.61L2.06 11.22L1.95 10.81L1.83 10.39L1.72 9.96L1.67 9.52L1.67 9.09L1.76 8.67L1.93 8.29L2.18 7.93L2.49 7.61L2.82 7.32L3.17 7.05L3.50 6.79L3.79 6.52L4.04 6.22L4.25 5.89L4.42 5.52L4.57 5.13L4.72 4.72L4.89 4.31L5.10 3.92L5.36 3.57L5.67 3.29L6.04 3.08L6.45 2.94L6.88 2.86L7.32 2.82L7.76 2.81L8.18 2.79L8.58 2.74L8.96 2.64L9.32 2.50L9.67 2.30L10.03 2.07L10.39 1.83L10.77 1.60L11.17 1.41L11.58 1.28Z"/>
+            <path class="vbadge-tick" d="m8.1 12.5 2.5 2.5 5.3-5.6"/>
+        </symbol>
+    </svg>
     <!-- BOOT SPLASH: plain HTML/CSS so it paints before any JS runs — covers the
          window while bootstrapSession() checks a stored token against the server,
          so the login form never flashes on screen just to be replaced a moment
@@ -258,7 +266,7 @@
                     </div>
                 </div>
                 <div class="me">
-                    <button class="me-ava-btn" id="meAvaBtn" type="button" title="Аватар и настройки профиля" aria-label="Аватар и настройки профиля">
+                    <button class="me-ava-btn" id="meAvaBtn" type="button" title="Мой профиль" aria-label="Мой профиль">
                         <div class="ava me-ava" id="meAva">Z</div>
                         <span class="me-friend-badge" id="meFriendBadge" hidden>0</span>
                         <span class="me-status-dot" id="meStatusDot" aria-hidden="true"></span>
@@ -345,6 +353,12 @@
                         <!-- «К последним сообщениям». Внутри .input-area, чтобы стоять над
                              полем ввода при любой его высоте (ответ, вложения, много строк).
                              Показывает syncJumpToBottom() в viewport.js. -->
+                        <!-- «Печатает…» собеседника лички: облачко над полем ввода.
+                             Показывает syncTypingCloud() в typing.js. -->
+                        <div class="typing-cloud" id="typingCloud" role="status" aria-live="polite" hidden>
+                            <span class="typing-cloud-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                            <span class="typing-cloud-text">Печатает…</span>
+                        </div>
                         <button class="msgs-jump-btn" id="msgsJumpBtn" type="button" tabindex="-1" title="К последним сообщениям" aria-label="К последним сообщениям">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m6 9.5 6 6 6-6"/></svg>
                         </button>
@@ -354,6 +368,9 @@
                         <!-- Режим «в игре» у собеседника: сообщение придёт тихо или позже.
                              Наполняет renderComposerFocusNote() в game_focus.js. -->
                         <div class="composer-focus-note" id="composerFocusNote" hidden role="status"></div>
+                        <!-- «Возможно, это мошенники»: во входящих личке есть пароль/аккаунт/телеграм
+                             и т. п. Наполняет renderScamWarning() в scam_warning.js. -->
+                        <div class="scam-warning" id="scamWarning" hidden role="alert"></div>
                         <div class="draft-attachments" id="draftAttachments"></div>
                         <div class="input-bar" id="inputBar">
                             <!-- Поле первым: все кнопки справа от него (2026-11-19). -->
@@ -722,6 +739,10 @@
                                     <span class="settings-card-note">mic</span>
                                 </div>
                                 <div class="settings-stack">
+                                    <div class="self-listen-block">
+                                        <button class="auth-btn primary" id="voiceSelfListenBtn" type="button" aria-pressed="false">Послушать себя</button>
+                                        <p class="settings-help" id="voiceSelfListenHelp">Вы услышите свой микрофон с обработкой, а собеседники в это время вас не слышат. Включайте в наушниках — на колонках будет свист. Прослушивание выключится, когда вы уйдёте из этого раздела</p>
+                                    </div>
                                     <label class="server-toggle settings-toggle">
                                         <input id="inputVoiceFxAec" type="checkbox">
                                         <span>
@@ -1710,6 +1731,12 @@
                 </div>
 
             </div>
+
+            <!-- ПРОФИЛЬ ЧЕЛОВЕКА: колонка справа от чата по клику на аватарку или имя
+                 в ленте и в шапке (не в списке диалогов — там клик открывает чат).
+                 Своя аватарка слева снизу открывает тут свой профиль с редактором.
+                 Наполняет renderProfileSide() в profile_side.js. -->
+            <aside class="profile-side" id="profileSide" role="complementary" aria-label="Профиль" hidden></aside>
         </div>
 
         <div class="mobile-dock" id="mobileDock" aria-label="Мобильная навигация">
@@ -2072,6 +2099,8 @@
         <button class="a2hs-banner-close" id="a2hsBannerClose" type="button" aria-label="Закрыть">&times;</button>
     </div>
 
-    <script src="app.js?v=20261128-sfucodec1"></script>
+    <script src="app.js?v=20261130-pwa8"></script>
+
+
 </body>
 </html>

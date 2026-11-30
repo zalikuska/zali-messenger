@@ -70,8 +70,17 @@ mod activity;
 // Режим «в игре»: откладывание уведомлений о сообщениях. Тоже без glob-реэкспорта.
 mod focus;
 mod settings_sync;
+// Отметки «прочитано до» — счётчик непрочитанного одинаков на всех устройствах аккаунта.
+mod read_marks;
 // Общий профиль «Общего браузера» сообщества (куки).
 mod browser_profiles;
+// Значки сайтов для ссылок профиля: выборка и кэш на сервере.
+mod favicons;
+// Обложки игр для профиля: SteamGridDB и кэш на сервере.
+mod game_art;
+// Галочки у пользователей и серверов: обычная (серая) и золотая (разработчики).
+mod antifraud;
+mod badges;
 // Подпись аддонов, реестр авторов и казна аддонов (ZaliCoin).
 mod addon_cloud;
 mod addons;
@@ -194,6 +203,10 @@ pub struct Config {
     mail: mailer::MailSettings,
     // Ключ приложения KLIPY для выбора GIF (gifs.rs). Не задан — кнопки GIF нет.
     klipy_app_key: Option<String>,
+    // Ключ SteamGridDB для обложек игр в профиле (game_art.rs). Не задан — обложек нет,
+    // в профиле остаётся плитка с первой буквой. `steamgriddb_base` меняют только тесты.
+    steamgriddb_key: Option<String>,
+    steamgriddb_base: String,
 }
 
 impl Config {
@@ -232,6 +245,12 @@ impl Config {
 
     /// Включает гостевой режим в обход `from_env` (и его запрета на не-loopback):
     /// только для тестов, что деньги гостю не доступны.
+    pub fn with_steamgriddb(mut self, base: &str, key: &str) -> Self {
+        self.steamgriddb_base = base.trim_end_matches('/').to_string();
+        self.steamgriddb_key = Some(key.to_string());
+        self
+    }
+
     pub fn with_guest_mode(mut self, enabled: bool) -> Self {
         self.allow_guest_mode = enabled;
         self
@@ -474,6 +493,11 @@ impl Config {
                 .ok()
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty()),
+            steamgriddb_key: std::env::var("STEAMGRIDDB_API_KEY")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+            steamgriddb_base: game_art::DEFAULT_API_BASE.to_string(),
         }
     }
 }
@@ -677,6 +701,8 @@ pub struct AppState {
     // Действующие ограничения аккаунтов, лимиты OpenRouter и будильник очереди
     // жалоб (moderation.rs).
     moderation: moderation::ModerationRuntime,
+    // Антифрод: окна активности и кеш сверки отпечатков (antifraud.rs).
+    antifraud: antifraud::Runtime,
     // Очередь исходящей почты (mailer.rs); выключенная почта — пустая ручка.
     mailer: mailer::Mailer,
     config: Config,
@@ -2245,7 +2271,13 @@ async fn init_db(data_dir: &std::path::Path) -> SqlitePool {
     .expect("Ошибка создания таблицы game_focus_settings");
 
     settings_sync::init_table(&pool).await;
+    read_marks::init_table(&pool).await;
     browser_profiles::init_table(&pool).await;
+    activity::init_game_history_table(&pool).await;
+    favicons::init_table(&pool).await;
+    game_art::init_table(&pool).await;
+    badges::init_table(&pool).await;
+    antifraud::init_tables(&pool).await;
 
     // Две зеркальные строки пришлось бы держать согласованными при каждом
     // удалении, а рассинхрон дал бы "друг у одного, не друг у другого".
@@ -2429,9 +2461,11 @@ pub async fn build_app_state(data_dir: PathBuf, config: Config) -> Arc<AppState>
         presence_audience: DashMap::new(),
         login_attempts_last_swept: std::sync::Mutex::new(Instant::now()),
         moderation,
+        antifraud: antifraud::Runtime::new(),
         mailer,
         config,
     });
+    antifraud::spawn_janitor(Arc::clone(&state));
     // Очередь жалоб: без OPENROUTER_API_KEY задача не стартует, жалобы ждут.
     moderation::spawn_worker(Arc::clone(&state));
     voice::spawn_sfu_relay(Arc::clone(&state), sfu_out_rx);
@@ -2480,6 +2514,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             axum::http::header::COOKIE,
             HeaderName::from_static("x-zali-device-id"),
             HeaderName::from_static("x-zali-device-secret"),
+            // Случайный id установки приложения: по нему антифрод узнаёт устройство,
+            // с которого уже входил приостановленный аккаунт (antifraud.rs).
+            HeaderName::from_static("x-zali-install-id"),
             // Web client's apiFetch() stamps every request with this for log
             // correlation (see loadStoredMessageCache-adjacent apiHeaders() in
             // interface.js). Missing here made the browser's CORS preflight silently
@@ -2697,6 +2734,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/moderation/violations/:id/appeal",
             post(moderation::appeal_violation),
         )
+        .route("/api/admin/antifraud", get(antifraud::admin_overview))
         .route("/api/admin/moderation/queue", get(moderation::admin_queue))
         .route(
             "/api/admin/moderation/reports/:id/decide",
@@ -2720,6 +2758,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             axum::routing::delete(delete_profile_comment),
         )
         .route("/api/profile/autographs/:autograph_id", post(moderate_autograph))
+        .route("/api/favicon/:host", get(favicons::get_favicon))
+        // Галочки пользователей и серверов: справочник — всем, выдача — оператору (badges.rs).
+        .route("/api/badges", get(badges::list_badges))
+        .route("/api/admin/badges", put(badges::set_badge))
+        .route("/api/game-art/:name", get(game_art::get_game_art))
         .route("/api/profile/:username", get(get_profile))
         .route(
             "/api/profile/:username/comments",
@@ -2774,6 +2817,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/settings-sync",
             get(settings_sync::get_settings).put(settings_sync::put_settings),
+        )
+        .route(
+            "/api/read-marks",
+            get(read_marks::get_marks).put(read_marks::put_marks),
         )
         .route("/api/message/:id/notify-now", post(focus::notify_now))
         .route("/api/addons/signing-key", get(addons::get_signing_keys))
