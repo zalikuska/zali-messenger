@@ -48,8 +48,8 @@ const MAX_ID_CHARS: usize = 64;
 const MAX_VIEWERS: usize = 2000;
 /// Чаще смена статуса одним соединением не принимается: настоящий запуск игры
 /// происходит раз в минуты, а флуд из модифицированного клиента стоил бы серверу
-/// запросов в БД на каждую смену. Потерянное из-за этого обновление догонит
-/// повтор клиента.
+/// запросов в БД на каждую смену. Отброшенный кадр не теряется: последний из них
+/// применяется по истечении окна (`ConnectionPresence::activity_pending`).
 const MIN_UPDATE_INTERVAL: Duration = Duration::from_secs(2);
 /// `since` из будущего или старше недели — мусор; тогда берём «сейчас».
 const MAX_SINCE_AGE_MS: i64 = 7 * 24 * 3600 * 1000;
@@ -421,24 +421,45 @@ pub(crate) async fn set_connection_activity(
     let next = parse_activity(raw, now_ms);
     let before = public_activity(state, username);
     let session_before = user_activity(state, username).is_some();
+    let mut held = false;
+    let mut wait_for: Option<Duration> = None;
     {
         let Some(mut entry) = state.push_presence.get_mut(&connection_id) else {
             return;
         };
         let current = entry.activity.as_ref().and_then(|c| c.activity.clone());
         if current == next {
-            // Повтор клиента — ничего не менять и никого не будить.
+            // Повтор клиента — ничего не менять и никого не будить. Отложенный кадр
+            // к этому моменту устарел: принятое значение уже то же самое.
+            entry.activity_pending = None;
             return;
         }
         if let Some(previous) = entry.activity.as_ref() {
-            if previous.updated_at.elapsed() < MIN_UPDATE_INTERVAL {
-                return;
+            let elapsed = previous.updated_at.elapsed();
+            if elapsed < MIN_UPDATE_INTERVAL {
+                // Не выбрасываем: сброс «игра кончилась» в окне троттлинга раньше
+                // терялся навсегда (клиент повторяет статус только при запущенной игре).
+                // Запоминаем последний кадр и применяем, когда окно истечёт.
+                if entry.activity_pending.is_none() {
+                    wait_for = Some(MIN_UPDATE_INTERVAL - elapsed);
+                }
+                entry.activity_pending = Some(raw.clone());
+                held = true;
             }
         }
-        entry.activity = Some(ConnectionActivity {
-            activity: next,
-            updated_at: Instant::now(),
-        });
+        if !held {
+            entry.activity_pending = None;
+            entry.activity = Some(ConnectionActivity {
+                activity: next,
+                updated_at: Instant::now(),
+            });
+        }
+    }
+    if held {
+        if let Some(wait) = wait_for {
+            spawn_pending_activity(Arc::clone(state), connection_id, username.to_string(), wait);
+        }
+        return;
     }
     let after = public_activity(state, username);
     if before != after {
@@ -453,6 +474,24 @@ pub(crate) async fn set_connection_activity(
     if session_before && user_activity(state, username).is_none() {
         crate::focus::on_session_ended(state, username);
     }
+}
+
+/// Применить отложенный троттлингом кадр, когда окно истечёт. Берётся самый свежий
+/// кадр (`activity_pending`), поэтому несколько таких задач не расходятся: первая
+/// забирает значение, остальные находят пусто. Сокет закрылся — запись пропала, и
+/// задача молча выходит.
+fn spawn_pending_activity(state: Arc<AppState>, connection_id: u64, username: String, wait: Duration) {
+    tokio::spawn(async move {
+        // Запас в 50 мс: иначе проверка окна на повторном входе могла бы сработать на микросекунду раньше.
+        tokio::time::sleep(wait + Duration::from_millis(50)).await;
+        let pending = match state.push_presence.get_mut(&connection_id) {
+            Some(mut entry) => entry.activity_pending.take(),
+            None => None,
+        };
+        if let Some(raw) = pending {
+            set_connection_activity(&state, connection_id, &username, &raw).await;
+        }
+    });
 }
 
 /// Сокет закрылся: убрать его запись присутствия и, если от этого поменялся
@@ -716,6 +755,26 @@ mod tests {
         set_connection_activity(&state, conn, "alice", &game("One")).await;
         set_connection_activity(&state, conn, "alice", &game("Two")).await;
         assert_eq!(user_activity(&state, "alice").unwrap().name, "One");
+    }
+
+    #[tokio::test]
+    async fn a_clear_inside_the_throttle_window_is_applied_later_not_lost() {
+        let state = test_state().await;
+        befriend(&state, "alice", "bob").await;
+        let (alice_conn, _alice_rx) = connect(&state, "alice");
+        let (_bob_conn, mut bob_rx) = connect(&state, "bob");
+
+        set_connection_activity(&state, alice_conn, "alice", &game("Celeste")).await;
+        assert!(bob_rx.try_recv().is_ok());
+        // Игра закрылась через секунду: сброс приходит внутри окна троттлинга.
+        set_connection_activity(&state, alice_conn, "alice", &Value::Null).await;
+        assert!(bob_rx.try_recv().is_err(), "held until the window passes");
+        assert_eq!(user_activity(&state, "alice").unwrap().name, "Celeste");
+
+        tokio::time::sleep(MIN_UPDATE_INTERVAL + Duration::from_millis(300)).await;
+        let frame: Value = serde_json::from_str(&bob_rx.try_recv().expect("held clear is applied")).unwrap();
+        assert!(frame["activity"].is_null());
+        assert!(user_activity(&state, "alice").is_none());
     }
 
     #[tokio::test]

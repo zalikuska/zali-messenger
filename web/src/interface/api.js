@@ -159,10 +159,99 @@ ZaliMixin(ZaliInterface, class {
     // for the full 12s timeout. Capping in-flight requests keeps the pool healthy.
     async apiFetch(path, options = {}) {
         await this._acquireApiSlot(!!options.interactive);
+        let res;
+        let tokenUsed = '';
         try {
-            return await this._apiFetchImpl(path, options);
+            tokenUsed = String(this.S.session?.token || options.headers?.Authorization || '').replace(/^Bearer\s+/i, '').trim();
+            res = await this._apiFetchImpl(path, { ...options, deferUnauthorized: !!options.allowSessionInvalidation });
         } finally {
             this._releaseApiSlot();
+        }
+        // 401 на живой сессии: сначала пробуем продлить токен и повторить запрос, и
+        // только если продлить нельзя — сбрасываем сессию (как и раньше).
+        if (res?.status === 401 && options.allowSessionInvalidation && !options.sessionRetried) {
+            const refreshed = await this.refreshSessionToken(tokenUsed);
+            if (refreshed?.token) {
+                const headers = options.headers?.Authorization
+                    ? { ...options.headers, Authorization: `Bearer ${refreshed.token}` }
+                    : options.headers;
+                return this.apiFetch(path, { ...options, headers, sessionRetried: true });
+            }
+            this.handleUnauthorizedApiResponse(res, { Authorization: `Bearer ${tokenUsed}` }, { allowSessionInvalidation: true });
+        }
+        return res;
+    }
+
+    /**
+     * Продлевает сессию по действующему или недавно истёкшему токену (`POST /api/auth/refresh`,
+     * сервер держит grace-окно 30 дней и сверяет `token_version`). Успех — новый токен
+     * применяется и сохраняется (тем же путём, что и вход). Параллельные вызовы с тем же
+     * токеном делят один запрос. Возвращает `{ token, username, cloudVaultSyncEnabled }` или `null`.
+     */
+    async refreshSessionToken(usedToken) {
+        const base = String(usedToken || '').replace(/^Bearer\s+/i, '').trim();
+        if (!base) return null;
+        if (this._sessionRefreshInFlight && this._sessionRefreshInFlight.from === base) {
+            return this._sessionRefreshInFlight.promise;
+        }
+        const run = (async () => {
+            try {
+                const res = await this._apiFetchImpl(this.apiRoutes.auth.refresh, {
+                    method: 'POST',
+                    deferUnauthorized: true,
+                    timeoutMs: 12000,
+                    headers: { Authorization: `Bearer ${base}` },
+                });
+                if (!res.ok) {
+                    this.trace(`sessionRefresh refused status=${res.status}`);
+                    return null;
+                }
+                const data = await res.json();
+                const token = String(data?.token || '').trim();
+                if (!token) return null;
+                // Пока продлевали, пользователь мог выйти или сменить аккаунт: тогда не трогаем сессию.
+                const current = String(this.S.session?.token || '');
+                if (current && current !== base) return null;
+                const username = String(data?.username || this.S.session?.username || '').trim();
+                this._sessionRefreshedFrom = { from: base, to: token };
+                this.applySession({ username, token, guest: false }, { persist: true, syncNative: true });
+                this.trace(`sessionRefresh ok username=${username}`);
+                return {
+                    token,
+                    username,
+                    cloudVaultSyncEnabled: data?.cloudVaultSyncEnabled,
+                };
+            } catch (e) {
+                this.trace(`sessionRefresh failed error=${e?.message || e}`);
+                return null;
+            }
+        })();
+        this._sessionRefreshInFlight = { from: base, promise: run };
+        try {
+            return await run;
+        } finally {
+            if (this._sessionRefreshInFlight?.promise === run) this._sessionRefreshInFlight = null;
+        }
+    }
+
+    /** Токен, который в этой сессии продлили взамен `token` (или он сам). */
+    followRefreshedToken(token) {
+        const base = String(token || '');
+        const last = this._sessionRefreshedFrom;
+        return last && last.from === base ? last.to : base;
+    }
+
+    /** Осталось меньше двух дней — продлеваем заранее, пока истечения не было. Токен декодируется
+     *  только для подсказки о сроке; проверку делает сервер. */
+    sessionTokenNeedsRefresh(token) {
+        try {
+            const part = String(token || '').split('.')[1];
+            if (!part) return false;
+            const json = atob(part.replace(/-/g, '+').replace(/_/g, '/'));
+            const exp = Number(JSON.parse(json).exp || 0);
+            return exp > 0 && exp * 1000 - Date.now() < 2 * 24 * 60 * 60 * 1000;
+        } catch (e) {
+            return false;
         }
     }
 
@@ -173,6 +262,8 @@ ZaliMixin(ZaliInterface, class {
         const {
             includeDeviceId = false,
             allowSessionInvalidation = false,
+            deferUnauthorized = false,
+            sessionRetried = false,
             timeoutMs = 0,
             interactive = false,
             headers: optionHeaders,
@@ -195,7 +286,7 @@ ZaliMixin(ZaliInterface, class {
             });
             this.trace(`apiFetch native response method=${method} path=${path} request_id=${requestId} status=${res.status} ok=${res.ok}`);
             if (!res.ok) this.noteFailedRequest({ method, path, status: res.status, requestId });
-            this.handleUnauthorizedApiResponse(res, headers, { allowSessionInvalidation });
+            if (!deferUnauthorized) this.handleUnauthorizedApiResponse(res, headers, { allowSessionInvalidation });
             return res;
         }
         // The native path has always bounded itself (nativeApiFetch above falls back to
@@ -243,7 +334,7 @@ ZaliMixin(ZaliInterface, class {
             });
             this.trace(`apiFetch response method=${method} path=${path} request_id=${requestId} status=${res.status} ok=${res.ok}`);
             if (!res.ok) this.noteFailedRequest({ method, path, status: res.status, requestId });
-            this.handleUnauthorizedApiResponse(res, headers, { allowSessionInvalidation });
+            if (!deferUnauthorized) this.handleUnauthorizedApiResponse(res, headers, { allowSessionInvalidation });
             return res;
         } catch (error) {
             this.trace(`apiFetch transport_error method=${method} path=${path} request_id=${requestId} err=${error?.message || error}`);

@@ -174,18 +174,17 @@ ZaliMixin(ZaliInterface, class {
             if (!Object.keys(chats).length && !Object.keys(serverChats).length) {
                 return this.loadInjectedMessageCache();
             }
-            return this.restoreAttachmentPayloads({
+            return this.restoreStoredAttachmentBytes(this.restoreAttachmentPayloads({
                 chats: Object.fromEntries(Object.entries(chats).filter(([, msgs]) => Array.isArray(msgs)).map(([peer, msgs]) => [peer, msgs.filter(msg => msg && typeof msg === 'object')])),
                 serverChats: Object.fromEntries(Object.entries(serverChats).filter(([, msgs]) => Array.isArray(msgs)).map(([peer, msgs]) => [peer, msgs.filter(msg => msg && typeof msg === 'object')])),
-            });
+            }));
         } catch (e) {
             return this.loadInjectedMessageCache();
         }
     }
 
     // localStorage wins over the native-injected cache, so once an archive stops
-    // fitting the quota and the payload-free copy takes over (see
-    // writeMessageCacheToStorage), the winning copy is the one WITHOUT the
+    // fitting the quota and the byte keys take over (see attachmentStorageKey), the winning copy is the one WITHOUT the
     // attachment bytes — that would silently turn every photo in history into a
     // name-only placeholder on the next native launch. The native cache file has
     // no quota and still holds the payloads: fold them back in, by message id.
@@ -258,25 +257,51 @@ ZaliMixin(ZaliInterface, class {
         }
     }
 
-    // Debounced wrapper for saveStoredMessageCache(). The full save serializes EVERY
-    // chat (JSON.stringify of the whole store), writes localStorage AND ships the whole
-    // payload over the native bridge — doing that once per received message made bursts
-    // (history merge, reconnect catch-up, busy group chat) quadratic in total work.
-    // Trailing-edge coalesce: bursts collapse into one save ≤400ms after the first call.
-    scheduleSaveStoredMessageCache(delayMs = 400) {
+    // Debounced wrapper for saveStoredMessageCache(). Trailing-edge coalesce: bursts
+    // collapse into one save ≤400ms after the first call.
+    //
+    // `touched` names the chats this call changed: [['chats', peer]] or
+    // [['serverChats', 'serverId:channelId']]. Hot paths (send, receive, edit, delete,
+    // retry) pass it, so the save rebuilds only those chats. A call without it marks
+    // EVERYTHING dirty and the save is a full pass, as it always was — a path that does
+    // not know which chat it touched can never leave a stale copy behind.
+    scheduleSaveStoredMessageCache(delayMs = 400, touched) {
+        this.markMessageCacheTouched(touched);
         if (this._messageCacheSaveTimer) return;
         this._messageCacheSaveTimer = setTimeout(() => {
             this._messageCacheSaveTimer = null;
-            this.saveStoredMessageCache();
+            this.flushMessageCacheTouched();
         }, Math.max(0, Number(delayMs) || 0));
     }
 
+    markMessageCacheTouched(touched) {
+        if (!touched) {
+            this._cacheTouchAll = true;
+            return;
+        }
+        if (this._cacheTouchAll) return;
+        if (!this._cacheTouched) this._cacheTouched = new Set();
+        for (const [store, key] of touched) {
+            this._cacheTouched.add(`${store}\u0001${String(key || '')}`);
+        }
+    }
+
+    flushMessageCacheTouched() {
+        const dirty = this._cacheTouchAll ? null : (this._cacheTouched || new Set());
+        this._cacheTouchAll = false;
+        this._cacheTouched = null;
+        this.saveStoredMessageCache(dirty);
+    }
+
     // Flush a pending debounced save immediately (page hide, logout, account switch) so
-    // the last ≤400ms of messages are never lost to a teardown racing the timer.
+    // the last ≤400ms of messages are never lost to a teardown racing the timer. This is
+    // always a FULL pass: teardown is rare, and it must not depend on the bookkeeping.
     flushPendingMessageCacheSave() {
         if (!this._messageCacheSaveTimer) return;
         clearTimeout(this._messageCacheSaveTimer);
         this._messageCacheSaveTimer = null;
+        this._cacheTouchAll = false;
+        this._cacheTouched = null;
         this.saveStoredMessageCache();
     }
 
@@ -296,21 +321,6 @@ ZaliMixin(ZaliInterface, class {
         };
     }
 
-    // The same store with every attachment payload removed. This — not the full
-    // copy — is what localStorage normally receives, and it is also the change
-    // detector for the whole save. See saveStoredMessageCache().
-    stripMessageCachePayloads(payload) {
-        const strip = (store) => Object.fromEntries(Object.entries(store || {}).map(([key, msgs]) => [
-            key,
-            (msgs || []).map(msg => (
-                (msg.attachments || []).length
-                    ? { ...msg, attachments: msg.attachments.map(att => ({ ...att, dataUrl: '' })) }
-                    : msg
-            )),
-        ]));
-        return { chats: strip(payload.chats), serverChats: strip(payload.serverChats) };
-    }
-
     // True when the attachment payloads are safe to leave out of the localStorage
     // copy, because something else on this platform is keeping them.
     //
@@ -321,11 +331,120 @@ ZaliMixin(ZaliInterface, class {
     //            load, so persisting it never achieved anything; history is
     //            repaired by the network resync instead.
     //   Windows/iOS/Android — no native cache file, so localStorage is the only
-    //            copy there is. Payloads are kept until they stop fitting, and
-    //            writeMessageCacheToStorage() drops them at that point.
+    //            copy there is. Each attachment's bytes live under their own key
+    //            (attachmentStorageKey), written once; the archive itself is text.
     messageCachePayloadsHeldElsewhere() {
         if (this.nativeSupports('saveMessageCache')) return true;
         return !this.hasNativeBridge();
+    }
+
+    // Байты вложения — отдельным ключом localStorage, а не внутри архива. Архив
+    // переписывается целиком на каждое сохранение; байты неизменны и весят мегабайты,
+    // поэтому раньше каждое новое сообщение синхронно переписывало все фото всех чатов.
+    // Теперь ключ пишется один раз и удаляется, когда вложение пропало из истории.
+    // Идентичность — тот же тройной ключ, что у cache.js: id#позиция#имя.
+    attachmentBytesStoredApart() {
+        return !this.messageCachePayloadsHeldElsewhere();
+    }
+
+    attachmentStorageKey(msg, att, index) {
+        const id = String(msg?.id || msg?.clientId || '').trim();
+        if (!id) return '';
+        return `${this.attachmentStoragePrefix()}${id}#${index}#${String(att?.name || '')}`;
+    }
+
+    attachmentStoragePrefix() {
+        return `zali_msg_att_v1${this._userSuffix()}:`;
+    }
+
+    // Ключи вложений этого аккаунта, которые уже лежат в localStorage. Имена, не
+    // значения: перечисление дешёвое, чтение мегабайт — нет.
+    attachmentStoredKeys() {
+        if (this._attStored) return this._attStored;
+        const prefix = this.attachmentStoragePrefix();
+        this._attStored = new Set();
+        try {
+            for (let i = 0; i < localStorage.length; i += 1) {
+                const key = localStorage.key(i);
+                if (key && key.startsWith(prefix)) this._attStored.add(key);
+            }
+        } catch (e) { /* без хранилища нечего перечислять */ }
+        return this._attStored;
+    }
+
+    // Записывает байты, если их ещё нет. Неудача запоминается: повтор того же
+    // мегабайтного setItem на каждом сохранении — та самая «буря повторов», которую
+    // уже закрывал прежний путь записи. До перезагрузки такой ключ не пробуем.
+    storeAttachmentBytes(key, dataUrl) {
+        const stored = this.attachmentStoredKeys();
+        if (stored.has(key)) return true;
+        if (!this._attFailedKeys) this._attFailedKeys = new Set();
+        if (this._attFailedKeys.has(key)) return false;
+        try {
+            localStorage.setItem(key, dataUrl);
+            stored.add(key);
+            return true;
+        } catch (e) {
+            this._attFailedKeys.add(key);
+            if (!this._attStoreWarned) {
+                this._attStoreWarned = true;
+                this.trace(`storeAttachmentBytes localStorage full reason=${e?.name || e?.message || e}`);
+                this.warnStorageFallback('message_cache', 'Вложения не помещаются в локальный кеш — сохраняются только тексты сообщений.');
+            }
+            return false;
+        }
+    }
+
+    dropStoredAttachment(key) {
+        const stored = this._attStored;
+        if (!stored || !stored.has(key)) return;
+        try { localStorage.removeItem(key); } catch (e) { /* уже нет */ }
+        stored.delete(key);
+    }
+
+    // Пересобранный чат: записать новые байты и убрать ключи вложений, которых в чате
+    // больше нет. Ссылка — это идентичность вложения (id#позиция#имя), а НЕ наличие
+    // байтов в памяти: повторная загрузка истории без байтов не должна стереть уже
+    // сохранённые фото. Возвращает ключи, на которые ссылается чат.
+    syncChatAttachmentBytes(sanitized, previousKeys) {
+        const keys = new Set();
+        if (this.attachmentBytesStoredApart()) {
+            for (const msg of sanitized) {
+                (msg.attachments || []).forEach((att, index) => {
+                    const key = this.attachmentStorageKey(msg, att, index);
+                    if (!key) return;
+                    keys.add(key);
+                    const payload = att?.dataUrl || att?.data_url || '';
+                    if (payload && String(payload).startsWith('data:')) this.storeAttachmentBytes(key, payload);
+                });
+            }
+        }
+        for (const key of previousKeys || []) {
+            if (!keys.has(key)) this.dropStoredAttachment(key);
+        }
+        return keys;
+    }
+
+    // Загрузка: байты из своих ключей — только там, где в архиве их нет (архив
+    // теперь текстовый). Вызывается после чтения архива, до восстановления из нативного кеша.
+    restoreStoredAttachmentBytes(cache) {
+        if (!this.attachmentBytesStoredApart()) return cache;
+        for (const store of [cache.chats, cache.serverChats]) {
+            for (const msgs of Object.values(store || {})) {
+                for (const msg of msgs || []) {
+                    const attachments = msg?.attachments || [];
+                    attachments.forEach((att, index) => {
+                        if (!att || att.dataUrl || att.data_url) return;
+                        const key = this.attachmentStorageKey(msg, att, index);
+                        if (!key) return;
+                        let raw = null;
+                        try { raw = localStorage.getItem(key); } catch (e) { raw = null; }
+                        if (raw && raw.startsWith('data:')) att.dataUrl = raw;
+                    });
+                }
+            }
+        }
+        return cache;
     }
 
     // Однократная чистка локальной истории, которой нет в текущем аккаунте на
@@ -359,114 +478,147 @@ ZaliMixin(ZaliInterface, class {
         return removed;
     }
 
-    saveStoredMessageCache() {
-        const sanitizeMessages = (store) => Object.fromEntries(Object.entries(store || {}).map(([key, msgs]) => [
-            key,
-            Array.isArray(msgs) ? msgs.map(msg => ({
-                ...msg,
-                attachments: this.normalizeAttachments(msg.attachments).map(att => this.persistableAttachment(att)),
-            })) : [],
-        ]));
-        const payload = {
-            chats: sanitizeMessages(this.S.chats),
-            serverChats: sanitizeMessages(this.S.serverChats),
-        };
+    // Writes the message cache. `dirty` is the Set of chats the caller changed (see
+    // scheduleSaveStoredMessageCache); null means a full pass over every chat.
+    //
+    // Before this was per chat, every save rebuilt, copied and serialised the WHOLE
+    // archive of every conversation — the cost grew with total history, not with what
+    // changed, and on macOS the whole object (attachment base64 included) crossed the
+    // bridge on every save. Now each chat keeps a memo entry:
+    //   { msgs, sanitized, frag, fragFull }
+    //     msgs      — the array it was built from (a replaced array rebuilds itself);
+    //     sanitized — the persisted shape, attachments with payloads;
+    //     frag      — its JSON with the payloads stripped: the change detector and the
+    //                 localStorage copy on platforms that keep payloads elsewhere;
+    //     fragFull  — its JSON with the payloads, built lazily when something needs it.
+    // Only dirty or new chats are rebuilt; the documents are assembled from the fragments.
+    //
+    // The change detector stays the PAYLOAD-FREE serialisation: attachment bytes are
+    // immutable once received, and a message whose attachments change is a different
+    // message with different ids and sizes, which the stripped string does contain.
+    saveStoredMessageCache(dirty = null) {
         const storageKey = this.messageCacheStorageKey();
+        if (!this._cacheMemo || this._cacheMemo.key !== storageKey) {
+            // First save, or the account changed: nothing in memory is trustworthy for
+            // the new key, so this one is a full pass.
+            this._cacheMemo = { key: storageKey, chats: new Map(), serverChats: new Map() };
+            this._attStored = null;
+            this._attFailedKeys = null;
+            dirty = null;
+        }
+        const memo = this._cacheMemo;
+        const full = !dirty;
+        const sources = { chats: this.S.chats || {}, serverChats: this.S.serverChats || {} };
+        let changed = full;
 
-        // The change detector is the PAYLOAD-FREE serialisation, not the full one.
-        //
-        // This used to be JSON.stringify() of the entire store, attachment base64
-        // and all: ~9 ms of main-thread work on a modest conversation with photos,
-        // paid on every save including the many that change nothing (a status flip
-        // that normalises away, a re-merge of already-known history). Attachment
-        // bytes are immutable once received — a message whose attachments change
-        // is a different message, with different ids and sizes, and those ARE in
-        // this string — so the payload adds nothing a change detector can use.
-        const json = JSON.stringify(this.stripMessageCachePayloads(payload));
-        const unchanged = this._lastSavedMessageCacheJson === json
-            && this._lastSavedMessageCacheKey === storageKey;
-        // Вложения уезжают в постоянный кеш (interface/cache.js), а не в
-        // localStorage: там они перестают помещаться задолго до того, как
-        // переписка станет большой, и клиент переходит на копию без байтов
-        // (см. writeMessageCacheToStorage). Раньше на Windows/iOS/Android это
-        // значило «фотографии в истории навсегда превращаются в имена файлов».
-        // Проверка «уже лежит» идёт по индексу сводок в памяти, поэтому цена
-        // прохода пропорциональна новым вложениям, а не всему архиву.
-        if (!unchanged) {
-            for (const store of [payload.chats, payload.serverChats]) {
-                for (const msgs of Object.values(store || {})) {
-                    for (const msg of msgs || []) this.cacheStoreMessageAttachments(msg);
+        for (const store of ['chats', 'serverChats']) {
+            const entries = memo[store];
+            const live = new Set();
+            for (const [key, msgs] of Object.entries(sources[store])) {
+                live.add(key);
+                const hit = entries.get(key);
+                if (!full && hit && hit.msgs === msgs && !dirty.has(`${store}\u0001${key}`)) continue;
+                const sanitized = Array.isArray(msgs) ? msgs.map(msg => ({
+                    ...msg,
+                    attachments: this.normalizeAttachments(msg.attachments).map(att => this.persistableAttachment(att)),
+                })) : [];
+                // Вложения уезжают в постоянный кеш (interface/cache.js), а не в
+                // localStorage (см. attachmentStorageKey). Проверка «уже лежит»
+                // идёт по индексу сводок в памяти; здесь — только пересобранные чаты.
+                for (const msg of sanitized) this.cacheStoreMessageAttachments(msg);
+                const attKeys = this.syncChatAttachmentBytes(sanitized, hit ? hit.attKeys : null);
+                entries.set(key, {
+                    msgs,
+                    sanitized,
+                    frag: JSON.stringify(this.stripChatPayloads(sanitized)),
+                    fragFull: null,
+                    attKeys,
+                });
+                changed = true;
+            }
+            for (const key of [...entries.keys()]) {
+                if (!live.has(key)) {
+                    for (const attKey of entries.get(key).attKeys) this.dropStoredAttachment(attKey);
+                    entries.delete(key);
+                    changed = true;
                 }
             }
         }
-        // The object, not a string: loadInjectedMessageCache() accepts either, and
-        // handing it the object skips a second full serialisation of the archive.
-        this.saveInjectedMessageCache(payload);
+        // Полный проход знает все чаты, поэтому может честно убрать ключи вложений,
+        // на которые больше никто не ссылается (удалённые сообщения прошлых сеансов).
+        // Пустой набор чатов не трогаем: тогда архив мог просто не загрузиться.
+        if (full && this.attachmentBytesStoredApart() && memo.chats.size + memo.serverChats.size > 0) {
+            const referenced = new Set();
+            for (const store of ['chats', 'serverChats']) {
+                for (const entry of memo[store].values()) for (const attKey of entry.attKeys) referenced.add(attKey);
+            }
+            for (const attKey of [...this.attachmentStoredKeys()]) {
+                if (!referenced.has(attKey)) this.dropStoredAttachment(attKey);
+            }
+        }
+        // Nothing rebuilt and nothing removed: the stored copy and the injected object
+        // are both still right.
+        if (!changed) return;
+
+        const compose = (store, pick) => `{${Object.keys(sources[store])
+            .map(key => `${JSON.stringify(key)}:${pick(this._cacheMemo[store].get(key))}`)
+            .join(',')}}`;
+        const lite = `{"chats":${compose('chats', e => e.frag)},"serverChats":${compose('serverChats', e => e.frag)}}`;
+        const fullOf = (e) => {
+            if (e.fragFull === null) e.fragFull = JSON.stringify(e.sanitized);
+            return e.fragFull;
+        };
+        let fullJson = null;
+        const getFullJson = () => {
+            if (fullJson === null) {
+                fullJson = `{"chats":${compose('chats', fullOf)},"serverChats":${compose('serverChats', fullOf)}}`;
+            }
+            return fullJson;
+        };
+
+        // The object, not a string: loadInjectedMessageCache() accepts either, and the
+        // object is assembled from the memo in O(chats), not O(messages).
+        this.saveInjectedMessageCache({
+            chats: Object.fromEntries([...memo.chats].map(([key, e]) => [key, e.sanitized])),
+            serverChats: Object.fromEntries([...memo.serverChats].map(([key, e]) => [key, e.sanitized])),
+        });
+        const unchanged = this._lastSavedMessageCacheJson === lite
+            && this._lastSavedMessageCacheKey === storageKey;
         if (unchanged) return;
 
-        this.writeMessageCacheToStorage(storageKey, json, payload);
+        this.writeMessageCacheToStorage(storageKey, lite);
         if (this.nativeSupports('saveMessageCache')) {
+            // A string, not the object: the bridge copies one string instead of walking
+            // the whole archive graph on the main thread (see WebView.swift).
             this.postNativeMessage({
                 type: NativeMessageTypes.SAVE_MESSAGE_CACHE,
-                cache: payload,
+                cache: getFullJson(),
             });
         }
     }
 
-    // Writes the cache, and — this is the point — never gets stuck retrying a
-    // write that cannot succeed.
-    //
-    // An archive with photos in it passes the localStorage quota (5–10 MB
-    // everywhere) long before the account gets big. The write then throws, and
-    // the old code answered that by clearing the "already saved" latch, so the
-    // very next message rebuilt the entire archive, threw again, and copied the
-    // whole thing over the native bridge again. Measured: ten consecutive
-    // messages cost 80 MB of bridge traffic, ~8 MB each, permanently, for the
-    // rest of the session. That is the shape of "it gets slower the longer you
-    // use it".
-    //
-    // Two changes. Once a full write fails the client switches to a payload-free
-    // copy for localStorage (text and history survive a reload; the attachment
-    // bytes live on in the native cache file, and loadStoredMessageCache() folds
-    // them back in). And a failed attempt is still recorded against the JSON it
-    // failed on, so an unchanged store is not retried — a genuinely new message
-    // produces different JSON and is always attempted.
-    writeMessageCacheToStorage(storageKey, liteJson, payload) {
-        // Platforms that keep the payloads elsewhere write the payload-free copy
-        // outright — nothing is lost, and the write stays proportional to the
-        // text of the conversation instead of to the photos in it.
-        if (this._messageCacheLiteMode || this.messageCachePayloadsHeldElsewhere()) {
-            try {
-                localStorage.setItem(storageKey, liteJson);
-            } catch (e) {
-                this.trace(`saveStoredMessageCache localStorage failed reason=${e?.name || e?.message || e}`);
-            }
-            this._lastSavedMessageCacheJson = liteJson;
-            this._lastSavedMessageCacheKey = storageKey;
-            return;
-        }
+    // The payload-free copy of one chat's sanitized messages.
+    stripChatPayloads(messages) {
+        return messages.map(msg => (
+            (msg.attachments || []).length
+                ? { ...msg, attachments: msg.attachments.map(att => ({ ...att, dataUrl: '' })) }
+                : msg
+        ));
+    }
 
-        // Windows, iOS and Android have no native cache file, so localStorage is
-        // the only copy of an attachment there is — keep the payloads for as long
-        // as they fit, then stop trying.
+    // Writes the archive's text. Attachment bytes never go in here: on platforms that
+    // keep them in localStorage they live under their own keys (attachmentStorageKey),
+    // and macOS keeps them in its native cache file. So the write stays proportional to
+    // the text of the conversations, not to the photos in them.
+    //
+    // A failed write is recorded against the JSON it failed on, so an unchanged store is
+    // not retried — a genuinely new message produces different JSON and is always tried.
+    writeMessageCacheToStorage(storageKey, liteJson) {
         try {
-            localStorage.setItem(storageKey, JSON.stringify(payload));
+            localStorage.setItem(storageKey, liteJson);
         } catch (e) {
-            this._messageCacheLiteMode = true;
-            this.trace(`saveStoredMessageCache localStorage full, dropping attachment payloads reason=${e?.name || e?.message || e}`);
-            this.warnStorageFallback('message_cache', 'Вложения не помещаются в локальный кеш — сохраняются только тексты сообщений.');
-            try {
-                localStorage.setItem(storageKey, liteJson);
-            } catch (inner) {
-                this.trace(`saveStoredMessageCache localStorage failed even without payloads reason=${inner?.name || inner?.message || inner}`);
-            }
+            this.trace(`saveStoredMessageCache localStorage failed reason=${e?.name || e?.message || e}`);
         }
-        // Recorded whatever happened. The old code cleared this latch on failure
-        // so the "retry" would not be skipped — but the retry was byte-identical
-        // and failed identically, so every subsequent message re-serialised and
-        // re-copied the entire archive for nothing: measured at 80 MB of bridge
-        // traffic across ten messages, permanently, for the rest of the session.
-        // A genuinely new message produces a different string and is always tried.
         this._lastSavedMessageCacheJson = liteJson;
         this._lastSavedMessageCacheKey = storageKey;
     }

@@ -13,6 +13,8 @@ final class NativeNotificationService {
         let serverId: String?
         let channelId: String?
         let silent: Bool
+        let conversation: String?
+        let unreadCount: Int
     }
 
     private var authorizationKnown = false
@@ -44,7 +46,10 @@ final class NativeNotificationService {
 
     /// `silent` — режим «в игре» получателя: уведомление показывается, но без звука
     /// и не пробивает фокус (web/src/interface/game_focus.js).
-    func showMessageNotification(sender: String, text: String, attachmentCount: Int, serverId: String?, channelId: String?, silent: Bool = false) {
+    /// `conversation` — ключ переписки (`dm:<собеседник>` / `<сервер>:<канал>`), `unreadCount` —
+    /// сколько непрочитанного в ней накопилось. Одно уведомление на переписку: каждое новое
+    /// сообщение заменяет предыдущее, а не стоит отдельной строкой в центре уведомлений.
+    func showMessageNotification(sender: String, text: String, attachmentCount: Int, serverId: String?, channelId: String?, silent: Bool = false, conversation: String? = nil, unreadCount: Int = 1) {
         refreshAuthorizationStatusIfNeeded()
         if !authorizationKnown {
             pendingNotifications.append(PendingNotification(
@@ -53,7 +58,9 @@ final class NativeNotificationService {
                 attachmentCount: attachmentCount,
                 serverId: serverId,
                 channelId: channelId,
-                silent: silent
+                silent: silent,
+                conversation: conversation,
+                unreadCount: unreadCount
             ))
             requestAuthorization()
             return
@@ -69,7 +76,9 @@ final class NativeNotificationService {
             attachmentCount: attachmentCount,
             serverId: serverId,
             channelId: channelId,
-            silent: silent
+            silent: silent,
+            conversation: conversation,
+            unreadCount: unreadCount
         )
     }
 
@@ -84,12 +93,14 @@ final class NativeNotificationService {
                 attachmentCount: notification.attachmentCount,
                 serverId: notification.serverId,
                 channelId: notification.channelId,
-                silent: notification.silent
+                silent: notification.silent,
+                conversation: notification.conversation,
+                unreadCount: notification.unreadCount
             )
         }
     }
 
-    private func deliverMessageNotification(sender: String, text: String, attachmentCount: Int, serverId: String?, channelId: String?, silent: Bool) {
+    private func deliverMessageNotification(sender: String, text: String, attachmentCount: Int, serverId: String?, channelId: String?, silent: Bool, conversation: String?, unreadCount: Int) {
         let cleanSender = sender.trimmingCharacters(in: .whitespacesAndNewlines)
         let titleSender = cleanSender.isEmpty ? "Zali Messenger" : cleanSender
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -103,11 +114,26 @@ final class NativeNotificationService {
             body = "Новое сообщение"
         }
 
+        // Ключ переписки: тот же, что у web (`dm:<собеседник>` / `<сервер>:<канал>`). Без него
+        // (старый клиент) — тот же ключ, собранный из полей сообщения.
+        let key: String
+        if let conversation, !conversation.isEmpty {
+            key = conversation
+        } else if let serverId, let channelId, !serverId.isEmpty, !channelId.isEmpty {
+            key = "\(serverId):\(channelId)"
+        } else {
+            key = "dm:\(titleSender)"
+        }
+
         let content = UNMutableNotificationContent()
         content.title = serverId == nil && channelId == nil ? titleSender : "\(titleSender) в канале"
         content.body = body
+        if unreadCount > 1 {
+            content.subtitle = "Новых сообщений: \(unreadCount)"
+        }
         content.sound = silent ? nil : .default
-        content.threadIdentifier = serverId ?? "dm"
+        // Стопка в центре уведомлений — по переписке, а не одна на всех «dm».
+        content.threadIdentifier = key
         content.categoryIdentifier = "zali-message"
         if #available(macOS 12.0, *) {
             // Тихое уведомление не должно пробивать «Не беспокоить» и игру на весь экран.
@@ -115,8 +141,10 @@ final class NativeNotificationService {
             content.relevanceScore = silent ? 0.2 : 1.0
         }
 
+        // Тот же идентификатор у переписки: UNUserNotificationCenter заменяет уже показанное
+        // уведомление, а не добавляет строку. Звук у новой записи всё равно играет.
         let request = UNNotificationRequest(
-            identifier: "zali-message-\(UUID().uuidString)",
+            identifier: "zali-conversation-\(key)",
             content: content,
             trigger: nil
         )

@@ -966,10 +966,10 @@ ZaliMixin(ZaliInterface, class {
         // только предупреждение, когда ключа нет.
         // Пока ключ в порядке, строка свободна — в ней показывается «Играет в …»
         // собеседника (game_activity.js).
-        // Нет игры — «в сети» / «неактивен 20 мин» (presence.js).
+        // Нет игры — «печатает…» (typing.js), иначе «в сети» / «неактивен 20 мин» (presence.js).
         this.updateChatHeaderPresence?.();
         chatHdrSub.innerHTML = key
-            ? (peer ? (this.gameActivityLineHTML(peer) || this.chatHeaderPresenceHTML(peer)) : '')
+            ? (peer ? (this.gameActivityLineHTML(peer) || this.typingHeaderHTML(peer) || this.chatHeaderPresenceHTML(peer)) : '')
             : `<span class="chat-hdr-key is-missing">Ключ не задан: сообщения не расшифруются</span>`;
     }
 

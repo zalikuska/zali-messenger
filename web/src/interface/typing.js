@@ -3,10 +3,10 @@
 //
 // Отправка: пока в поле ввода лички есть текст, раз в TYPING_REPORT_MS уходит
 // `client_typing {to, typing:true}`; опустело поле или сообщение ушло — `typing:false`.
-// Приём: сервер присылает `user_typing {from, typing}`; облачко над полем ввода
-// горит, пока идут кадры, и гаснет само через TYPING_EXPIRE_MS — если «перестал»
-// потерялось (закрыли вкладку, пропал сокет). Приход сообщения от этого человека
-// гасит облачко сразу (receiveMessage → clearRemoteTyping).
+// Приём: сервер присылает `user_typing {from, typing}`; в шапке лички вместо «в сети»
+// горит «печатает…», пока идут кадры, и гаснет само через TYPING_EXPIRE_MS — если
+// «перестал» потерялось (закрыли вкладку, пропал сокет). Приход сообщения от этого
+// человека гасит статус сразу (receiveMessage → clearRemoteTyping).
 //
 // Только личка: у каналов серверов получателей десятки, а у лички — один.
 // Старый сервер тип `client_typing` не знает и молча игнорирует — облачка просто нет.
@@ -76,17 +76,26 @@ ZaliMixin(ZaliInterface, class {
         return !!until && until > Date.now();
     }
 
+    /** Строка под именем в шапке лички, пока собеседник печатает: вместо «в сети». */
+    typingHeaderHTML(peer) {
+        if (!peer || !this.isPeerTyping()) return '';
+        return '<span class="chat-hdr-presence is-typing">печатает<span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span></span>';
+    }
+
     syncTypingCloud() {
         const map = this.typingMap();
         const now = Date.now();
         for (const name of Object.keys(map)) if (map[name] <= now) delete map[name];
-        const cloud = document.getElementById('typingCloud');
-        if (cloud) {
-            const show = this.isPeerTyping();
-            if (show !== !cloud.hidden) cloud.hidden = !show;
-            cloud.classList.toggle('is-visible', show);
+        // Печатает ли собеседник, показываем в строке под именем в шапке (вместо «в сети»).
+        // Шапку перерисовываем только при смене состояния, а не на каждом тике таймера.
+        const show = this.isPeerTyping();
+        if (show !== !!this._typingHeaderShown) {
+            this._typingHeaderShown = show;
+            if (this.S.navMode !== 'servers' && this.S.current) {
+                this.updateChatHeaderCryptoKey({ peer: this.S.current });
+            }
         }
-        // Таймер нужен, только пока кто-то печатает: гасит облачко по сроку и
+        // Таймер нужен, только пока кто-то печатает: гасит статус по сроку и
         // подхватывает смену чата (switchChat его не вызывает).
         if (Object.keys(map).length) {
             if (!this._typingTimer) this._typingTimer = setInterval(() => this.syncTypingCloud(), 500);

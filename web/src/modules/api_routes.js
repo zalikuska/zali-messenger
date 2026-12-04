@@ -41,6 +41,7 @@
             me: apiRoute('/auth/me'),
             register: apiRoute('/auth/register'),
             login: apiRoute('/auth/login'),
+            refresh: apiRoute('/auth/refresh'),
             wsTicket: apiRoute('/auth/ws-ticket'),
             password: apiRoute('/auth/password'),
             // Почта аккаунта и сброс пароля по ней (server/src/account_email.rs).

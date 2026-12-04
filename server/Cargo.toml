@@ -18,6 +18,14 @@ name = "auth_and_devices"
 path = "../tests/auth_and_devices.rs"
 
 [[test]]
+name = "session_refresh"
+path = "../tests/session_refresh.rs"
+
+[[test]]
+name = "login_spray"
+path = "../tests/login_spray.rs"
+
+[[test]]
 name = "messages_and_realtime"
 path = "../tests/messages_and_realtime.rs"
 

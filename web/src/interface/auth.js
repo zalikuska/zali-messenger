@@ -148,7 +148,9 @@ ZaliMixin(ZaliInterface, class {
                 if (!stillCurrent()) return;
                 if (result?.ok) {
                     const username = result.username || candidate.username || '';
-                    this.applySession({ username, token: candidate.token, guest: false }, { persist: true, syncNative: true });
+                    // Токен мог быть продлён в verifyRecentAccountSession — берём актуальный.
+                    const liveToken = result.token || candidate.token;
+                    this.applySession({ username, token: liveToken, guest: false }, { persist: true, syncNative: true });
                     if (typeof result.cloudVaultSyncEnabled !== 'undefined') {
                         this.applyVaultCloudSyncEnabled(!!result.cloudVaultSyncEnabled, { persistLocal: true });
                     }
@@ -225,12 +227,15 @@ ZaliMixin(ZaliInterface, class {
                 return { ok: false, invalidate: false };
             }
             const data = await res.json();
+            // Если токен на ходу продлили (apiFetch → refreshSessionToken), дальше работаем с новым.
+            const usedToken = this.followRefreshedToken(token);
             this.trace(`restoreSession success username=${data.username || session.username || ''}`);
             this.applySession({
                 username: data.username || session.username || '',
-                token,
+                token: usedToken,
                 guest: false,
             }, { persist: true, syncNative: true });
+            if (this.sessionTokenNeedsRefresh(usedToken)) void this.refreshSessionToken(usedToken);
             if (typeof data.cloudVaultSyncEnabled !== 'undefined') {
                 this.applyVaultCloudSyncEnabled(!!data.cloudVaultSyncEnabled, { persistLocal: true });
             }
@@ -238,7 +243,7 @@ ZaliMixin(ZaliInterface, class {
                 ok: true,
                 invalidate: false,
                 username: data.username || session.username || '',
-                token,
+                token: usedToken,
             };
         } catch (e) {
             this.trace(`restoreSession failed error=${e?.message || e}`);

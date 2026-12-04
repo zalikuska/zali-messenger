@@ -15,7 +15,7 @@ description: Игровой статус «Играет в …» и режим �
 |---|---|---|
 | Оболочка macOS | `apps/macos/.../Services/GameDetector.swift` | видит процессы, шлёт `native_game_activity` |
 | Оболочка Windows | `apps/windows/src/native/game_detector.rs` | то же + `RunningAppID` Steam |
-| Веб | `web/src/interface/game_activity.js` | **единственное** место политики: переключатель, ручной статус, «это не игра», `since`, отправка |
+| Веб | `web/src/interface/game_activity.js` | **единственное** место политики: переключатель, «это не игра», `since`, отправка (ручного статуса нет — удалён 2026-12-01) |
 | Сервер | `server/src/activity.rs` | хранит в памяти на соединение, рассылает друзьям и соседям по серверам |
 
 Оболочка ничего не знает о настройках и ничего не шлёт на сервер сама. Веб
@@ -70,7 +70,7 @@ description: Игровой статус «Играет в …» и режим �
   опрашивает (`gameActivity` там не объявляется).
 - **Android не реализован:** нужен `UsageStatsManager` + специальное разрешение.
   Чужие статусы Android показывает (общий веб), `GAME_DETECTOR_CONFIG` ему не
-  шлётся, пока `supports.gameActivity` нет; ручной статус работает.
+  шлётся, пока `supports.gameActivity` нет; статуса нет вовсе.
 - Сервер: правка `activity.rs`/`realtime.rs`/`push.rs` нужна и в `zali-server`
   (пуш + деплой — скилл `zali-ops-deploy`); сервер выкатывается раньше клиента.
   Старый сервер просто молча игнорирует `client_activity` (тип неизвестен).

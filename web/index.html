@@ -42,7 +42,7 @@
     <link rel="manifest" href="manifest.json">
     <link rel="icon" href="icon.svg" type="image/svg+xml">
     <link rel="apple-touch-icon" href="apple-touch-icon.png">
-    <link rel="stylesheet" href="style.css?v=20261130-pwa9">
+    <link rel="stylesheet" href="style.css?v=20261204-bubbletail">
     <title>ZaliMessenger</title>
 </head>
 <body data-design-mode="focus">
@@ -353,12 +353,6 @@
                         <!-- «К последним сообщениям». Внутри .input-area, чтобы стоять над
                              полем ввода при любой его высоте (ответ, вложения, много строк).
                              Показывает syncJumpToBottom() в viewport.js. -->
-                        <!-- «Печатает…» собеседника лички: облачко над полем ввода.
-                             Показывает syncTypingCloud() в typing.js. -->
-                        <div class="typing-cloud" id="typingCloud" role="status" aria-live="polite" hidden>
-                            <span class="typing-cloud-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-                            <span class="typing-cloud-text">Печатает…</span>
-                        </div>
                         <button class="msgs-jump-btn" id="msgsJumpBtn" type="button" tabindex="-1" title="К последним сообщениям" aria-label="К последним сообщениям">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m6 9.5 6 6 6-6"/></svg>
                         </button>
@@ -499,8 +493,10 @@
                 <!-- ZALICOIN VIEW -->
                 <div id="viewZaliCoin" class="view">
                     <div class="hub-view zc-view">
-                        <!-- Кошелёк — крупная плитка-значение (docs/UI_GUIDELINES.md §4): знак
-                             монеты, баланс 40/800, одно главное действие. -->
+                        <!-- Кошелёк — герой экрана на всю ширину (docs/UI_GUIDELINES.md §4,
+                             «Крупная плитка-значение»): знак монеты, баланс, доля, главное
+                             действие под цифрой; справа — иллюстрация экрана (только «Фокус»,
+                             гасится тумблером «Иллюстрации», на телефоне скрыта). -->
                         <section class="zc-wallet" aria-labelledby="zaliCoinBalanceLabel">
                             <span class="zc-wallet-coin" data-zali-sign="coin" aria-hidden="true"></span>
                             <div class="zc-wallet-copy">
@@ -513,50 +509,68 @@
                                     <span class="zc-balance-share" id="zaliCoinBalanceShare">0% от эмиссии</span>
                                     <span class="zc-balance-held" id="zaliCoinHeldValue" hidden></span>
                                 </div>
+                                <div class="zc-wallet-actions">
+                                    <button class="auth-btn primary zc-send-btn" id="zaliCoinSendBtn" type="button">Отправить</button>
+                                </div>
                             </div>
-                            <button class="auth-btn primary zc-send-btn" id="zaliCoinSendBtn" type="button">Отправить</button>
+                            <span class="zc-wallet-art" aria-hidden="true"></span>
                         </section>
 
-                        <!-- Как устроено — три плитки со знаками вместо абзаца мелким текстом. -->
-                        <ul class="zc-facts" aria-label="Как устроен ZaliCoin">
-                            <li class="zc-fact">
-                                <span class="zc-tile-sign" data-zali-sign="stack" aria-hidden="true"></span>
-                                <span class="zc-fact-copy"><strong><span id="zaliCoinSupplyHint">1 000 000</span> ZC навсегда</strong><span>Эмиссия фиксирована, новых монет не будет</span></span>
-                            </li>
-                            <li class="zc-fact">
-                                <span class="zc-tile-sign" data-zali-sign="transfer" aria-hidden="true"></span>
-                                <span class="zc-fact-copy"><strong>Личный чат</strong><span>Перевод приходит сразу</span></span>
-                            </li>
-                            <li class="zc-fact">
-                                <span class="zc-tile-sign" data-zali-sign="gift" aria-hidden="true"></span>
-                                <span class="zc-fact-copy"><strong>Канал</strong><span>Карточка: каждому по заряду</span></span>
-                            </li>
-                        </ul>
-
-                        <section class="zc-group zc-group--list" id="zaliCoinGiftsCard" aria-labelledby="zaliCoinGiftsTitle" hidden>
-                            <div class="zc-group-head">
-                                <h3 class="zc-group-title" id="zaliCoinGiftsTitle">Ваши активные карточки</h3>
-                                <span class="zc-count" id="zaliCoinGiftsCount"></span>
+                        <!-- Широкий экран: слева распределение (данных больше всего), справа
+                             колонка того, что требует внимания (карточки, выплаты), и «Как
+                             устроено». На узком обёртки растворяются (display: contents) и
+                             порядок блоков задаёт order: внимание — над распределением. -->
+                        <div class="zc-layout">
+                            <div class="zc-main">
+                                <section class="zc-group zc-distribution-card" aria-labelledby="zaliCoinDistributionTitle">
+                                    <div class="zc-group-head">
+                                        <h3 class="zc-group-title" id="zaliCoinDistributionTitle">Распределение</h3>
+                                        <span class="zc-group-meta">Кто делит <span id="zaliCoinSupplyTitle">1 000 000</span> ZC</span>
+                                    </div>
+                                    <div class="zc-bar" id="zaliCoinBar" role="img" aria-label="Распределение ZaliCoin между пользователями"></div>
+                                    <div class="zc-legend" id="zaliCoinLegend"></div>
+                                </section>
                             </div>
-                            <div class="zc-list" id="zaliCoinGiftsList"></div>
-                        </section>
 
-                        <section class="zc-group zc-group--list zc-payouts-card" id="zaliCoinPayoutsCard" aria-labelledby="zaliCoinPayoutsTitle">
-                            <div class="zc-group-head">
-                                <h3 class="zc-group-title" id="zaliCoinPayoutsTitle">Выплаты от серверов</h3>
-                                <span class="zc-payouts-total" id="zaliCoinPayoutsTotal"></span>
-                            </div>
-                            <div class="zc-list" id="zaliCoinPayoutsList"></div>
-                        </section>
+                            <div class="zc-side">
+                                <section class="zc-group zc-group--list zc-gifts-card" id="zaliCoinGiftsCard" aria-labelledby="zaliCoinGiftsTitle" hidden>
+                                    <div class="zc-group-head">
+                                        <h3 class="zc-group-title" id="zaliCoinGiftsTitle">Ваши активные карточки</h3>
+                                        <span class="zc-count" id="zaliCoinGiftsCount"></span>
+                                    </div>
+                                    <div class="zc-list" id="zaliCoinGiftsList"></div>
+                                </section>
 
-                        <section class="zc-group zc-distribution-card" aria-labelledby="zaliCoinDistributionTitle">
-                            <div class="zc-group-head">
-                                <h3 class="zc-group-title" id="zaliCoinDistributionTitle">Распределение</h3>
-                                <span class="zc-group-meta">Кто делит <span id="zaliCoinSupplyTitle">1 000 000</span> ZC</span>
+                                <section class="zc-group zc-group--list zc-payouts-card" id="zaliCoinPayoutsCard" aria-labelledby="zaliCoinPayoutsTitle">
+                                    <div class="zc-group-head">
+                                        <h3 class="zc-group-title" id="zaliCoinPayoutsTitle">Выплаты от серверов</h3>
+                                        <span class="zc-payouts-total" id="zaliCoinPayoutsTotal"></span>
+                                    </div>
+                                    <div class="zc-list" id="zaliCoinPayoutsList"></div>
+                                </section>
+
+                                <!-- Как устроено — плитки со знаками вместо абзаца мелким текстом. -->
+                                <section class="zc-group zc-group--list zc-facts-card" aria-labelledby="zaliCoinFactsTitle">
+                                    <div class="zc-group-head">
+                                        <h3 class="zc-group-title" id="zaliCoinFactsTitle">Как устроено</h3>
+                                    </div>
+                                    <ul class="zc-facts">
+                                        <li class="zc-fact">
+                                            <span class="zc-tile-sign" data-zali-sign="stack" aria-hidden="true"></span>
+                                            <span class="zc-fact-copy"><strong><span id="zaliCoinSupplyHint">1 000 000</span> ZC навсегда</strong><span>Эмиссия фиксирована, новых монет не будет</span></span>
+                                        </li>
+                                        <li class="zc-fact">
+                                            <span class="zc-tile-sign" data-zali-sign="transfer" aria-hidden="true"></span>
+                                            <span class="zc-fact-copy"><strong>Личный чат</strong><span>Перевод приходит сразу</span></span>
+                                        </li>
+                                        <li class="zc-fact">
+                                            <span class="zc-tile-sign" data-zali-sign="gift" aria-hidden="true"></span>
+                                            <span class="zc-fact-copy"><strong>Канал</strong><span>Карточка: каждому по заряду</span></span>
+                                        </li>
+                                    </ul>
+                                </section>
                             </div>
-                            <div class="zc-bar" id="zaliCoinBar" role="img" aria-label="Распределение ZaliCoin между пользователями"></div>
-                            <div class="zc-legend" id="zaliCoinLegend"></div>
-                        </section>
+                        </div>
                     </div>
                 </div>
 
@@ -931,10 +945,6 @@
                                             <strong>Показывать, во что я играю</strong>
                                             <small>Друзья, участники ваших серверов и те, с кем вы переписываетесь, увидят «Играет в …». Показывается только название игры, список программ никуда не отправляется</small>
                                         </span>
-                                    </label>
-                                    <label class="settings-field">
-                                        <span class="settings-label">Игра вручную</span>
-                                        <input id="inputGameActivityManual" class="settings-input" type="text" maxlength="64" placeholder="Например, Minecraft — вместо автоопределения" autocomplete="off">
                                     </label>
                                     <p class="settings-help" id="gameActivityStatusText"></p>
                                     <div class="settings-inline-actions">
@@ -2099,7 +2109,7 @@
         <button class="a2hs-banner-close" id="a2hsBannerClose" type="button" aria-label="Закрыть">&times;</button>
     </div>
 
-    <script src="app.js?v=20261130-pwa9"></script>
+    <script src="app.js?v=20261204-b99"></script>
 
 
 </body>

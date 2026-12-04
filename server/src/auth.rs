@@ -370,6 +370,76 @@ pub(crate) async fn update_me(
     }
 }
 
+/// Сколько после истечения токен ещё можно продлить (`refresh_session`). Человек, не
+/// заходивший неделю, не должен терять сессию на первом же запросе.
+const REFRESH_GRACE_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// `POST /api/auth/refresh` — новый токен взамен действующего или истёкшего не
+/// дольше `REFRESH_GRACE_SECS` назад. Подпись, issuer/audience и `token_version`
+/// проверяются как обычно, поэтому выход и смена пароля по-прежнему отзывают сессию:
+/// продление не обходит отзыв. Только Bearer, без cookie: ответ с токеном не должен
+/// уходить со страниц чужого происхождения.
+pub(crate) async fn refresh_session(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(token) = headers
+        .get("Authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let mut validation = jwt_validation();
+    // Истечение проверяем сами: истёкший токен продлевается только в пределах grace.
+    validation.validate_exp = false;
+    let claims = match decode::<Claims>(
+        token,
+        &DecodingKey::from_secret(&state.config.jwt_secret),
+        &validation,
+    ) {
+        Ok(data) => data.claims,
+        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    if (claims.exp as i64).saturating_add(REFRESH_GRACE_SECS) < Utc::now().timestamp() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !rate_allow(&state, format!("auth-refresh:{}", claims.sub), 30) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let current_version: Option<i64> =
+        match sqlx::query_scalar("SELECT token_version FROM users WHERE username = ?")
+            .bind(&claims.sub)
+            .fetch_optional(&state.db)
+            .await
+        {
+            Ok(version) => version,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+    if current_version != Some(claims.token_version) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let cloud_vault_sync_enabled = match load_cloud_vault_sync_enabled(&state.db, &claims.sub).await
+    {
+        Ok(enabled) => enabled,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    match issue_auth_response(
+        claims.sub.clone(),
+        claims.token_version,
+        cloud_vault_sync_enabled,
+        &state.config.jwt_secret,
+    ) {
+        Ok(auth) => {
+            auth_response_with_cookie_and_secure(StatusCode::OK, auth, state.config.auth_cookie_secure)
+        }
+        Err(e) => {
+            error!("Ошибка генерации JWT при продлении: {}", e);
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 pub(crate) async fn logout(
     AuthenticatedUser(auth_user): AuthenticatedUser,
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,

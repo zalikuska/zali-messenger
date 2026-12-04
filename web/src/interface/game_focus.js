@@ -150,9 +150,9 @@ ZaliMixin(ZaliInterface, class {
                 except: `от всех, кроме выбранных (${s.people.length})`,
                 nobody: '',
             })[s.audience];
-            const needs = this.gameActivityDetectionSupported?.() || this.gameActivityPrefs?.().manual
+            const needs = this.gameActivityDetectionSupported?.()
                 ? ''
-                : ' Игру в браузере не определить — укажите её вручную в карточке «Игровой статус».';
+                : ' Игру в браузере не определить — режим работает в приложении для macOS и Windows.';
             el.textContent = s.audience === 'nobody'
                 ? 'Аудитория «Никому» — режим фактически выключен.'
                 : `Когда вы в игре, ${how} ${who}.${needs}`;

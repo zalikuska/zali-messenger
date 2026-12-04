@@ -1689,11 +1689,15 @@ struct WebView {
                 }
 
                 case .saveMessageCache: do {
-                    // Hand the raw object over and let NetworkService encode it on its
-                    // own queue — this handler runs on the main thread, and the message
-                    // cache is the largest payload that crosses the bridge.
+                    // The web layer sends the cache as one JSON string: a single string
+                    // copy across the bridge instead of walking the whole archive graph
+                    // on the main thread. The object form stays accepted for older bundles.
                     let cache = dict["cache"] ?? dict["messageCache"] ?? [:]
-                    NetworkService.shared.saveMessageCacheObject(cache)
+                    if let json = cache as? String {
+                        if !json.isEmpty { NetworkService.shared.saveMessageCacheJSON(json) }
+                    } else {
+                        NetworkService.shared.saveMessageCacheObject(cache)
+                    }
                 }
 
                 case .authRequest: do {
@@ -2242,13 +2246,17 @@ struct WebView {
                     let serverId = dict["serverId"] as? String
                     let channelId = dict["channelId"] as? String
                     let silent = (dict["silent"] as? Bool) ?? false
+                    let conversation = dict["conversation"] as? String
+                    let unreadCount = (dict["count"] as? NSNumber)?.intValue ?? 1
                     NativeNotificationService.shared.showMessageNotification(
                         sender: sender,
                         text: text,
                         attachmentCount: attachmentCount,
                         serverId: serverId,
                         channelId: channelId,
-                        silent: silent
+                        silent: silent,
+                        conversation: conversation,
+                        unreadCount: unreadCount
                     )
                     // Входящий звонок (notifyIncomingCall в voice_call.js): иконка в доке
                     // прыгает, пока приложение не активируют, — звонок не теряется за
@@ -2834,11 +2842,15 @@ struct WebView {
         GameDetector.shared.onChange = { detection in
             var event: [String: Any] = ["type": "native_game_activity"]
             if let detection {
-                event["activity"] = [
+                var activity: [String: Any] = [
                     "name": detection.name,
                     "id": detection.id,
                     "source": detection.source,
                 ]
+                if let startedAt = detection.startedAt {
+                    activity["startedAt"] = Int64(startedAt.timeIntervalSince1970 * 1000)
+                }
+                event["activity"] = activity
             }
             coordinator.receiveRealtimeEvent(event)
         }

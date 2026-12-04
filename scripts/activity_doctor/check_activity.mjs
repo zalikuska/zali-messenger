@@ -100,19 +100,18 @@ console.log('\n──────── включено — уходит наз
     check('игра закрыта — уходит activity: null', last?.activity === null, JSON.stringify(last));
 }
 
-console.log('\n──────── «это не игра» и ручной статус');
+console.log('\n──────── «это не игра» и отсутствие ручного статуса');
 {
     const { api, frames } = makeClient();
     api.saveGameActivityPrefs({ enabled: true, ignored: ['Chrome Remote'] });
     detect(api, 'Chrome Remote');
     check('игра из списка исключений не отправляется', frames().length === 0);
     api.saveGameActivityPrefs({ manual: 'Свой пасьянс' });
-    const manual = frames().at(-1)?.activity;
-    check('ручная игра отправляется как manual', manual?.name === 'Свой пасьянс' && manual.source === 'manual', JSON.stringify(manual));
+    check('ручной статус не принимается: поле `manual` игнорируется', api.effectiveGameActivity() === null && frames().at(-1)?.activity == null, JSON.stringify(frames().at(-1)));
     detect(api, 'Dota 2');
-    check('ручной статус сильнее автоопределения', api.effectiveGameActivity().name === 'Свой пасьянс');
+    check('автоопределение работает и без ручного статуса', api.effectiveGameActivity()?.name === 'Dota 2');
     api.saveGameActivityPrefs({ enabled: false });
-    check('выключатель гасит и ручной статус', api.effectiveGameActivity() === null && frames().at(-1)?.activity === null);
+    check('выключатель гасит статус', api.effectiveGameActivity() === null && frames().at(-1)?.activity === null);
 }
 
 console.log('\n──────── без поддержки оболочки');
@@ -120,7 +119,7 @@ console.log('\n──────── без поддержки оболочк
     const { api, detectorConfigs } = makeClient({ supports: { voice: true } });
     api.saveGameActivityPrefs({ enabled: true });
     check('GAME_DETECTOR_CONFIG не шлётся, если оболочка не умеет', detectorConfigs().length === 0);
-    check('но ручной статус работает', (api.saveGameActivityPrefs({ manual: 'Chess' }), api.effectiveGameActivity()?.name === 'Chess'));
+    check('без оболочки статуса нет (ручного тоже)', (api.saveGameActivityPrefs({ manual: 'Chess' }), api.effectiveGameActivity() === null));
 }
 
 // ── чужие статусы ──────────────────────────────────────────────────────────

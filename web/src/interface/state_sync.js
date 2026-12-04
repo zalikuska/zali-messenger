@@ -889,7 +889,7 @@ ZaliMixin(ZaliInterface, class {
         const list = found.serverKey ? this.S.serverChats[found.serverKey] : this.S.chats[found.peer];
         if (!Array.isArray(list)) return false;
         list.splice(found.index, 1);
-        this.scheduleSaveStoredMessageCache();
+        this.scheduleSaveStoredMessageCache(undefined, found.serverKey ? [['serverChats', found.serverKey]] : [['chats', found.peer]]);
         this.hideReactionMenu();
         const shouldRender = found.serverKey
             ? found.serverKey === this.currentServerChatKey()

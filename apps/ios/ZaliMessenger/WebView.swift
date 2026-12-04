@@ -135,7 +135,8 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
             tenor: true,
             voice: false,
             windowDrag: false,
-            mobileNav: true
+            mobileNav: true,
+            callService: true
           };
           window.__zaliSelectTab = function (name) {
             var map = { chats: 'mobileChatsBtn', servers: 'mobileServersBtn',
@@ -317,9 +318,24 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
             let progress = (dict["progress"] as? NSNumber)?.doubleValue ?? 0
             mobileNavAnimated = (dict["animate"] as? NSNumber)?.boolValue ?? true
             mobileNavProgress = min(max(progress, 0), 1)
+        case "CALL_STATE":
+            handleCallState(dict)
         default:
             break
         }
+    }
+
+    // MARK: - Идущий звонок (CALL_STATE)
+    //
+    // Гашение экрана у уха: пока идёт голосовой звонок, датчик приближения гасит экран,
+    // когда телефон у лица, и включает, когда его убрали. С камерой не гасим — собеседник
+    // на экране. Флаг держится только на время звонка; смена состояния приходит из
+    // `syncNativeCallState` (web/src/interface/voice_ui.js). Для iPad и устройств без датчика
+    // монитор просто не даёт состояния — экран не гаснет.
+    private func handleCallState(_ dict: [String: Any]) {
+        let active = (dict["active"] as? NSNumber)?.boolValue ?? false
+        let camera = (dict["camera"] as? NSNumber)?.boolValue ?? false
+        UIDevice.current.isProximityMonitoringEnabled = active && !camera
     }
 
     // MARK: - Attachment download (DOWNLOAD_ATTACHMENT)

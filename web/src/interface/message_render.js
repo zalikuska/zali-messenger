@@ -1110,7 +1110,7 @@ ZaliMixin(ZaliInterface, class {
             // Очередь уже выбросила запись (кончились попытки): собираем заново.
             this.enqueuePendingOutbox({ ...msg, clientId: pendingId, key: '', ...patch });
         }
-        this.scheduleSaveStoredMessageCache();
+        this.scheduleSaveStoredMessageCache(undefined, found.serverKey ? [['serverChats', found.serverKey]] : [['chats', found.peer]]);
         this.scheduleRenderMessages();
         this.scheduleFlushPendingOutbox(0);
         return true;

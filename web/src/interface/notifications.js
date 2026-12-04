@@ -937,6 +937,12 @@ ZaliMixin(ZaliInterface, class {
         // of native notification permission state, including when the window is
         // minimized or not frontmost (see playMessageChime, interface/sounds.js).
         if (!silent) this.playMessageChime();
+        // Одно уведомление на переписку: новое сообщение заменяет предыдущее, а счётчик —
+        // сколько непрочитанного накопилось в этой переписке (S.unread — единственный источник).
+        const isChannelMessage = !!(serverId && channelId);
+        const conversation = isChannelMessage ? `${serverId}:${channelId}` : `dm:${from}`;
+        const unreadNow = isChannelMessage ? (this.S.channelUnread || {})[conversation] : (this.S.unread || {})[from];
+        const count = Math.max(1, Number(unreadNow) || 0);
         this.postNativeMessage({
             type: NativeMessageTypes.SHOW_NOTIFICATION,
             sender: from,
@@ -944,6 +950,8 @@ ZaliMixin(ZaliInterface, class {
             attachmentCount,
             serverId: serverId || null,
             channelId: channelId || null,
+            conversation,
+            count,
             // Android выводит из него id уведомления: живая доставка и FCM-пуш об одном
             // сообщении дают одно уведомление, а не два (MessageNotifier.kt).
             messageId: String(messageId || ''),
@@ -963,6 +971,7 @@ ZaliMixin(ZaliInterface, class {
             messageId,
             silent,
             force,
+            count,
         });
     }
 
@@ -991,7 +1000,7 @@ ZaliMixin(ZaliInterface, class {
     // in service-worker.js by re-showing silently. Tagged per conversation with
     // renotify, so a long-backgrounded tab alerts on each message without piling up
     // one entry per message in the OS notification centre.
-    showBrowserNotification({ sender, text, attachmentCount = 0, serverId = null, channelId = null, messageId = '', silent = false, force = false }) {
+    showBrowserNotification({ sender, text, attachmentCount = 0, serverId = null, channelId = null, messageId = '', silent = false, force = false, count = 1 }) {
         if (this.hasNativeBridge()) return;
         if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
         if (this.isAppAttended()) return;
@@ -1000,8 +1009,9 @@ ZaliMixin(ZaliInterface, class {
         if (!from) return;
         const isChannel = !!(serverId && channelId);
         const title = isChannel ? `${from} в канале` : from;
+        const preview = this.notificationBodyFor(text, attachmentCount);
         const options = {
-            body: this.notificationBodyFor(text, attachmentCount),
+            body: count > 1 ? `Новых сообщений: ${count} · ${preview}` : preview,
             icon: './icon-192.png',
             badge: './icon-192.png',
             tag: isChannel ? `zali:${serverId}:${channelId}` : `zali:dm:${from}`,

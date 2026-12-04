@@ -330,6 +330,19 @@ ZaliMixin(ZaliInterface, class {
             });
             if (!res.ok) {
                 const status = Number(res.status || 0);
+                if (status === 401) {
+                    // Истёкший, но ещё продлеваемый токен: обновляем, а не выкидываем человека.
+                    const refreshed = await this.refreshSessionToken(token);
+                    if (refreshed?.token) {
+                        return {
+                            ok: true,
+                            invalidate: false,
+                            username: refreshed.username || String(session?.username || '').trim(),
+                            token: refreshed.token,
+                            cloudVaultSyncEnabled: refreshed.cloudVaultSyncEnabled,
+                        };
+                    }
+                }
                 return {
                     ok: false,
                     invalidate: status === 401 || status === 403,

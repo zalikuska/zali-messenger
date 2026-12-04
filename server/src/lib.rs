@@ -2542,6 +2542,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/auth/register", post(register))
         .route("/api/auth/login", post(login))
+        .route("/api/auth/refresh", post(refresh_session))
         .route("/api/auth/ws-ticket", post(create_ws_ticket))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/password", post(change_password))

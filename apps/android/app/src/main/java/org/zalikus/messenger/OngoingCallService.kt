@@ -33,7 +33,11 @@ import androidx.core.content.ContextCompat
  *   процесс не замораживается, камера и микрофон работают за экраном;
  * - Wi‑Fi lock LOW_LATENCY (API 29+, иначе HIGH_PERF) — без него Wi‑Fi в энергосбережении
  *   копит пакеты между маяками: RTT по ЛВС прыгал до 440 мс, джиттер видео 154 мс;
- * - частичный wake lock — процессор не засыпает при погасшем экране.
+ * - частичный wake lock — процессор не засыпает при погасшем экране;
+ * - на голосовом звонке (без камеры) — `PROXIMITY_SCREEN_OFF_WAKE_LOCK`: экран гаснет,
+ *   когда телефон у уха, и включается, когда его убрали. Системный механизм, как у
+ *   звонилки; устройство без датчика приближения (`isWakeLockLevelSupported`) — экран
+ *   просто не гаснет. С камерой не гасим: собеседник на экране.
  *
  * Сервисы этих типов разрешено запускать только из видимого приложения: веб шлёт
  * CALL_STATE при начале звонка, когда пользователь в приложении. Отказ ОС — запись в
@@ -43,6 +47,7 @@ class OngoingCallService : Service() {
 
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var proximityLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -69,6 +74,8 @@ class OngoingCallService : Service() {
             }
         }
         acquireLocks()
+        // Каждый CALL_STATE приходит сюда же: камеру могли включить или выключить на ходу.
+        syncProximityLock(wanted = !camera)
         return START_NOT_STICKY
     }
 
@@ -115,8 +122,35 @@ class OngoingCallService : Service() {
     private fun releaseLocks() {
         try { wifiLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) {}
         try { wakeLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) {}
+        releaseProximityLock()
         wifiLock = null
         wakeLock = null
+    }
+
+    /** Гашение экрана у уха: лок берём на голосовой звонок, на звонок с камерой — отпускаем. */
+    private fun syncProximityLock(wanted: Boolean) {
+        if (!wanted) {
+            releaseProximityLock()
+            return
+        }
+        if (proximityLock != null) return
+        val power = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        if (!power.isWakeLockLevelSupported(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK)) {
+            Log.i(TAG, "no proximity sensor — screen stays on during the call")
+            return
+        }
+        proximityLock = try {
+            // Тот же срок, что у частичного лока: страховка, если CALL_STATE active=false потерян.
+            power.newWakeLock(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK, "zali:call-proximity")
+                .apply { setReferenceCounted(false); acquire(4 * 60 * 60 * 1000L) }
+        } catch (e: Exception) {
+            Log.w(TAG, "proximity lock failed: ${e.message}"); null
+        }
+    }
+
+    private fun releaseProximityLock() {
+        try { proximityLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) {}
+        proximityLock = null
     }
 
     private fun buildNotification(): android.app.Notification {

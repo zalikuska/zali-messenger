@@ -12,10 +12,18 @@ ZaliMixin(ZaliInterface, class {
     // полупрозрачном цвете места наложения выходили ярче, а тонкие линии слипались.
     voiceIcon(kind) {
         const phone = '<path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92Z"/>';
-        const mic = '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/>';
-        const micOff = '<path d="M3 3l18 18"/><path d="M15 9.3V5a3 3 0 0 0-5.7-1.3"/><path d="M9 9v3a3 3 0 0 0 5.1 2.1"/><path d="M19 10v2a7 7 0 0 1-.9 3.4"/><path d="M5 10v2a7 7 0 0 0 11.5 5.4"/><path d="M12 19v3"/>';
-        const cam = '<path d="M16 10.5 21 7.4a.5.5 0 0 1 .8.4v8.4a.5.5 0 0 1-.8.4L16 13.5"/><rect x="2" y="6" width="14" height="12" rx="2.5"/>';
-        const camOff = '<path d="M3 3l18 18"/><path d="M7 6h7a2 2 0 0 1 2 2v2.5l5-3.1a.5.5 0 0 1 .8.4v8.4"/><path d="M16 14v2a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 1-1.7"/>';
+        // Перечёркнутые значки — тот же рисунок, что и целый, но вокруг черты (y = x)
+        // вырезан зазор ±3,1 по вертикали (2,2 по нормали): обрывки посчитаны по
+        // геометрии целого значка, а не нарисованы на глаз, поэтому черта не сливается
+        // с контуром в комок. Маску не берём: id в разметке повторялся бы в скрытых
+        // копиях (титлбар, полоса на телефоне), а маска из display:none не рисуется.
+        const mic = '<rect x="9" y="2.5" width="6" height="11.5" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0"/><path d="M12 18v3.5"/>';
+        const micOff = '<path d="M3 3l18 18"/><path d="M9 5.5a3 3 0 0 1 6 0v6"/><path d="M18.5 11.5a6.5 6.5 0 0 1-.79 3.1"/><path d="M14.41 17.54A6.5 6.5 0 0 1 5.5 11.5"/><path d="M12 18v3.5"/>';
+        const cam = '<rect x="2.5" y="6" width="13" height="12" rx="3"/><path d="m15.5 10.5 4.4-2.6a1 1 0 0 1 1.6.8v6.6a1 1 0 0 1-1.6.8l-4.4-2.6"/>';
+        const camOff = '<path d="M3 3l18 18"/><path d="M9.11 6h3.39a3 3 0 0 1 3 3v3.39"/><path d="m15.5 10.5 4.4-2.6a1 1 0 0 1 1.6.8v6.6a1 1 0 0 1-1.6.8l-1.69-1"/><path d="M3.52 6.75A3 3 0 0 0 2.5 9v6a3 3 0 0 0 3 3h7a3 3 0 0 0 1.66-.5"/>';
+        // «Показать экран» — монитор со стрелкой вверх: кнопка в покое не перечёркнута
+        // (показ экрана выключен — это норма, а не проблема), «в эфире» — акцент.
+        const screenShare = '<rect x="2.5" y="3.5" width="19" height="13" rx="2.5"/><path d="M8.5 20.5h7"/><path d="M12 16.5v4"/><path d="M12 13V7.5"/><path d="m9.5 10 2.5-2.5 2.5 2.5"/>';
         const screen = '<rect x="2" y="3" width="20" height="14" rx="2.5"/><path d="M8 21h8"/><path d="M12 17v4"/>';
         const screenOff = '<path d="M3 3l18 18"/><path d="M20 6.5V6a3 3 0 0 0-3-3H7"/><path d="M2 8v6a3 3 0 0 0 3 3h12"/><path d="M8 21h8"/><path d="M12 17v4"/>';
         const headphones = '<path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/>';
@@ -44,6 +52,7 @@ ZaliMixin(ZaliInterface, class {
             'cam-off': camOff,
             screen,
             'screen-off': screenOff,
+            'screen-share': screenShare,
             video: cam,
             headphones,
             'headphones-off': headphonesOff,
@@ -59,10 +68,29 @@ ZaliMixin(ZaliInterface, class {
     // short — короткая подпись под кнопкой («Микрофон», «Камера»): label
     // меняется вместе с состоянием («Выключить микрофон») и годится только
     // для подсказки, а подпись должна называть кнопку, а не действие.
-    callCtrlBtn({ id, kind, label, short = '', active = false, danger = false }) {
-        const cls = ['call-ctrl-btn', active ? 'active' : '', danger ? 'danger' : ''].filter(Boolean).join(' ');
+    // active — «в эфире» (камера, экран, браузер): сплошной акцент. off — выключенный
+    // микрофон/звук: проблема видна мягким красным, а включённые — нейтральные, как
+    // в любом современном звонке. danger — «Покинуть»: сплошной красный.
+    callCtrlBtn({ id, kind, label, short = '', active = false, danger = false, off = false }) {
+        const cls = ['call-ctrl-btn', active ? 'active' : '', danger ? 'danger' : '', off ? 'is-off' : ''].filter(Boolean).join(' ');
         const shortAttr = short ? ` data-short="${this.esc(short)}"` : '';
         return `<button class="${cls}" type="button" id="${id}" title="${this.esc(label)}" aria-label="${this.esc(label)}"${shortAttr}>${this.voiceIcon(kind)}</button>`;
+    }
+
+    // Панель идущего звонка: сначала то, чем пользуются по ходу разговора, а
+    // «Покинуть/Завершить» — последней, отдельно (CSS отодвигает её зазором): так её
+    // не задевают, промахнувшись мимо микрофона, и находят не глядя — справа.
+    voiceCallControlButtons(leaveLabel) {
+        const v = this.voice;
+        const out = [
+            this.callCtrlBtn({ id: 'voiceMuteBtn', kind: v.muted ? 'mic-off' : 'mic', label: v.muted ? 'Включить микрофон' : 'Выключить микрофон', short: 'Микрофон', off: !!v.muted }),
+            this.callCtrlBtn({ id: 'voiceDeafenBtn', kind: v.deafened ? 'headphones-off' : 'headphones', label: v.deafened ? 'Включить звук' : 'Выключить звук', short: 'Звук', off: !!v.deafened }),
+            this.cameraCtrlSplit({ id: 'voiceCameraBtn', kind: v.cameraOn ? 'cam' : 'cam-off', label: v.cameraOn ? 'Выключить камеру' : 'Включить камеру', short: 'Камера', active: !!v.cameraOn }),
+            this.callCtrlBtn({ id: 'voiceScreenShareBtn', kind: 'screen-share', label: v.screenSharing ? 'Остановить показ экрана' : 'Показать экран', short: 'Экран', active: !!v.screenSharing }),
+        ];
+        if (this.sharedBrowserButtonHtml) out.push(this.sharedBrowserButtonHtml());
+        out.push(this.callCtrlBtn({ id: 'voiceLeaveBtn', kind: 'phone-down', label: leaveLabel, short: leaveLabel, danger: true }));
+        return out;
     }
 
     // Кнопка камеры + «хвостик» выбора устройства (#voiceCameraPickBtn).
@@ -530,7 +558,8 @@ ZaliMixin(ZaliInterface, class {
             const tw = (width - (c - 1) * gap) / c;
             const th = (height - (r - 1) * gap) / r;
             tiles.style.setProperty('--vt-cols', String(c));
-            tiles.style.setProperty('--vt-av', `${Math.max(32, Math.min(120, Math.round(Math.min(tw, th) * 0.4)))}px`);
+            // Без карточки вокруг аватар и есть «человек на экране»: крупнее, до 180 px.
+            tiles.style.setProperty('--vt-av', `${Math.max(40, Math.min(180, Math.round(Math.min(tw, th) * 0.5)))}px`);
             if (typeof ResizeObserver === 'function' && this._voiceTilesObserved !== tiles) {
                 this._voiceTilesObserver?.disconnect();
                 this._voiceTilesObserver = new ResizeObserver(() => this.fitVoiceTiles());
@@ -630,25 +659,20 @@ ZaliMixin(ZaliInterface, class {
     // there already, so there is nothing to collapse back to.
     renderVoiceCallExpanded({ title, actionButtons, embedded = false, preview = null }) {
         if (preview) {
-            const count = preview.names.length;
-            const countLabel = count ? `${count} в канале` : 'Никого в канале';
+            // Своей шапки у канала нет: название и тип уже в шапке чата над ним, кто
+            // внутри — на плитках и под строкой канала слева.
             return `
                 <div class="voice-call-expanded embedded is-preview" id="voiceCallExpanded">
-                    <div class="voice-call-expanded-header">
-                        <div class="voice-call-expanded-title">${this.esc(title)}</div>
-                        <div class="voice-preview-count${count ? ' has-people' : ''}">${this.esc(countLabel)}</div>
-                    </div>
                     <div class="voice-stage" id="voiceStage"></div>
                     <div class="voice-call-expanded-grid">${this.renderVoiceTiles(preview.names, preview.states)}</div>
                     <div class="voice-join-bar">${actionButtons.join('')}</div>
                 </div>
             `;
         }
+        // В голосовом канале шапки нет: название — в шапке чата, таймер — в строке
+        // канала слева и в титлбаре; третий заголовок и третий таймер были шумом.
         const header = embedded
-            ? `<div class="voice-call-expanded-header">
-                    <div class="voice-call-expanded-title">${this.esc(title)}</div>
-                    <div class="voice-call-expanded-timer" id="voiceCallExpandedTimer" data-voice-timer></div>
-                </div>`
+            ? ''
             : `<div class="voice-call-expanded-header" id="voiceCollapseBar" role="button" tabindex="0" aria-label="Свернуть звонок">
                     <button class="voice-call-collapse-btn" type="button" id="voiceCollapseBtn" title="Свернуть" aria-label="Свернуть">${this.voiceIcon('chevron-down')}</button>
                     <div class="voice-call-expanded-title">${this.esc(title)}</div>
@@ -711,23 +735,13 @@ ZaliMixin(ZaliInterface, class {
         const actionButtons = [];
         if (isVoice) {
             if (activeRoom) {
-                actionButtons.push(this.callCtrlBtn({ id: 'voiceLeaveBtn', kind: 'phone-down', label: 'Покинуть', short: 'Покинуть', danger: true }));
-                actionButtons.push(this.callCtrlBtn({ id: 'voiceMuteBtn', kind: this.voice.muted ? 'mic-off' : 'mic', label: this.voice.muted ? 'Включить микрофон' : 'Выключить микрофон', short: 'Микрофон', active: !this.voice.muted }));
-                actionButtons.push(this.callCtrlBtn({ id: 'voiceDeafenBtn', kind: this.voice.deafened ? 'headphones-off' : 'headphones', label: this.voice.deafened ? 'Включить звук' : 'Выключить звук', short: 'Звук', active: !this.voice.deafened, danger: this.voice.deafened }));
-                actionButtons.push(this.cameraCtrlSplit({ id: 'voiceCameraBtn', kind: this.voice.cameraOn ? 'cam' : 'cam-off', label: this.voice.cameraOn ? 'Выключить камеру' : 'Включить камеру', short: 'Камера', active: this.voice.cameraOn }));
-                actionButtons.push(this.callCtrlBtn({ id: 'voiceScreenShareBtn', kind: this.voice.screenSharing ? 'screen' : 'screen-off', label: this.voice.screenSharing ? 'Остановить показ экрана' : 'Показать экран', short: 'Экран', active: this.voice.screenSharing }));
-                if (this.sharedBrowserButtonHtml) actionButtons.push(this.sharedBrowserButtonHtml());
+                actionButtons.push(...this.voiceCallControlButtons('Покинуть'));
             } else {
                 actionButtons.push(`<button class="voice-btn voice-join-big" type="button" id="voiceJoinBtn">${this.voiceIcon('phone')}<span>Зайти в канал</span></button>`);
             }
         } else if (this.S.navMode === 'dm' && this.S.current) {
             if (activeRoom) {
-                actionButtons.push(this.callCtrlBtn({ id: 'voiceLeaveBtn', kind: 'phone-down', label: 'Завершить', short: 'Завершить', danger: true }));
-                actionButtons.push(this.callCtrlBtn({ id: 'voiceMuteBtn', kind: this.voice.muted ? 'mic-off' : 'mic', label: this.voice.muted ? 'Включить микрофон' : 'Выключить микрофон', short: 'Микрофон', active: !this.voice.muted }));
-                actionButtons.push(this.callCtrlBtn({ id: 'voiceDeafenBtn', kind: this.voice.deafened ? 'headphones-off' : 'headphones', label: this.voice.deafened ? 'Включить звук' : 'Выключить звук', short: 'Звук', active: !this.voice.deafened, danger: this.voice.deafened }));
-                actionButtons.push(this.cameraCtrlSplit({ id: 'voiceCameraBtn', kind: this.voice.cameraOn ? 'cam' : 'cam-off', label: this.voice.cameraOn ? 'Выключить камеру' : 'Включить камеру', short: 'Камера', active: this.voice.cameraOn }));
-                actionButtons.push(this.callCtrlBtn({ id: 'voiceScreenShareBtn', kind: this.voice.screenSharing ? 'screen' : 'screen-off', label: this.voice.screenSharing ? 'Остановить показ экрана' : 'Показать экран', short: 'Экран', active: this.voice.screenSharing }));
-                if (this.sharedBrowserButtonHtml) actionButtons.push(this.sharedBrowserButtonHtml());
+                actionButtons.push(...this.voiceCallControlButtons('Завершить'));
             } else if (this.voice.status === 'incoming' && this.voice.incomingInvite?.from) {
                 actionButtons.push(`<button class="voice-btn" type="button" id="voiceAcceptBtn">${this.voiceIcon('phone')}<span>Принять</span></button>`);
                 actionButtons.push(`<button class="voice-btn danger" type="button" id="voiceRejectBtn">${this.voiceIcon('phone-down')}<span>Отклонить</span></button>`);

@@ -8,7 +8,7 @@
 //    realtime-событие `native_game_activity` — тот же проброс, что у кадров
 //    сервера, поэтому новых каналов в мосте нет.
 //  - КАК это применить — решает только этот файл: переключатель приватности,
-//    ручной статус, список «это не игра», время начала, отправка на сервер.
+//    список «это не игра», время начала, отправка на сервер (ручного статуса нет).
 //    Оболочка ничего не знает о настройках и ничего не шлёт на сервер сама.
 //  - Каталог известных игр лежит здесь, в одном месте, и уходит оболочке в
 //    GAME_DETECTOR_CONFIG при включении. Поэтому правка каталога — это правка
@@ -16,7 +16,7 @@
 //  - Сервер (server/src/activity.rs) хранит статус только в памяти, привязанным
 //    к сокету, и рассылает друзьям и соседям по серверам.
 //
-// Браузер/PWA процессов не видит: там работает только ручной статус.
+// Браузер/PWA процессов не видит: там статус не определяется.
 ZaliMixin(ZaliInterface, class {
 
     // ------------------------------------------------------------
@@ -164,7 +164,7 @@ ZaliMixin(ZaliInterface, class {
             // По умолчанию включено (решение владельца, 2026-11-28): выключает
             // только явный `false` из настроек.
             enabled: stored.enabled !== false,
-            manual: String(stored.manual || '').trim().slice(0, 64),
+            // Ручного статуса нет: поле `manual` из старых настроек игнорируется.
             ignored: Array.isArray(stored.ignored)
                 ? stored.ignored.map(item => String(item || '').trim()).filter(Boolean).slice(0, 100)
                 : [],
@@ -174,7 +174,6 @@ ZaliMixin(ZaliInterface, class {
 
     saveGameActivityPrefs(patch = {}) {
         const next = { ...this.gameActivityPrefs(), ...patch };
-        next.manual = String(next.manual || '').trim().slice(0, 64);
         this._gameActivityPrefs = next;
         try {
             localStorage.setItem(this.gameActivityStorageKey(), JSON.stringify(next));
@@ -206,13 +205,6 @@ ZaliMixin(ZaliInterface, class {
         const share = prefs.enabled;
         const focus = !!this.gameFocusEnabled?.();
         if ((!share && !focus) || !this.S.session?.token) return null;
-        if (prefs.manual) {
-            if (!this._manualGameSince || this._manualGameName !== prefs.manual) {
-                this._manualGameName = prefs.manual;
-                this._manualGameSince = Date.now();
-            }
-            return { name: prefs.manual, id: '', source: 'manual', since: this._manualGameSince, share };
-        }
         const detected = this._detectedGame;
         if (!detected || this.isGameIgnored(detected.name)) return null;
         return { ...detected, share };
@@ -230,13 +222,18 @@ ZaliMixin(ZaliInterface, class {
         } else {
             const previous = this._detectedGame;
             const same = previous && previous.name === name && previous.id === String(raw.id || '');
+            // «Играет N ч» — от старта процесса игры, а не от момента, когда мы её заметили:
+            // иначе перезапуск приложения обнулял бы время. Если оболочка не знает старта
+            // (Windows), берём момент обнаружения, как и раньше.
+            const startedAt = Number(raw.startedAt) || 0;
+            const now = Date.now();
             this._detectedGame = {
                 name: name.slice(0, 64),
                 id: String(raw.id || '').slice(0, 64),
                 source: String(raw.source || 'process'),
                 // Оболочка присылает событие при каждой смене, а не по таймеру, но
                 // повтор того же — не повод сдвигать «играет с …».
-                since: same ? previous.since : Date.now(),
+                since: same ? previous.since : (startedAt > 0 && startedAt <= now ? startedAt : now),
             };
         }
         this.publishGameActivity();
@@ -484,8 +481,6 @@ ZaliMixin(ZaliInterface, class {
         const prefs = this.gameActivityPrefs();
         const toggle = document.getElementById('inputGameActivity');
         if (toggle) toggle.checked = prefs.enabled;
-        const manual = document.getElementById('inputGameActivityManual');
-        if (manual && document.activeElement !== manual) manual.value = prefs.manual;
         const status = document.getElementById('gameActivityStatusText');
         const ignoredBox = document.getElementById('gameActivityIgnored');
         if (status) {
@@ -494,10 +489,8 @@ ZaliMixin(ZaliInterface, class {
             let text;
             if (!prefs.enabled) {
                 text = 'Выключено: никто не видит, во что вы играете.';
-            } else if (prefs.manual) {
-                text = `Показываем вручную заданную игру: ${prefs.manual}.`;
             } else if (!supported) {
-                text = 'В браузере процессы не видны — укажите игру вручную ниже. Автоопределение работает в приложении для macOS и Windows.';
+                text = 'В браузере процессы не видны, поэтому игра не определяется. Статус работает в приложении для macOS и Windows.';
             } else if (detected && this.isGameIgnored(detected.name)) {
                 text = `Найдено «${detected.name}», но оно в списке «это не игра» — не показываем.`;
             } else if (detected) {
@@ -510,7 +503,7 @@ ZaliMixin(ZaliInterface, class {
         const hideBtn = document.getElementById('gameActivityNotGameBtn');
         if (hideBtn) {
             const detected = this._detectedGame;
-            hideBtn.hidden = !(prefs.enabled && !prefs.manual && detected && !this.isGameIgnored(detected.name));
+            hideBtn.hidden = !(prefs.enabled && detected && !this.isGameIgnored(detected.name));
         }
         if (ignoredBox) {
             ignoredBox.innerHTML = prefs.ignored.length
@@ -524,10 +517,6 @@ ZaliMixin(ZaliInterface, class {
         const toggle = document.getElementById('inputGameActivity');
         if (toggle) {
             toggle.addEventListener('change', () => this.saveGameActivityPrefs({ enabled: !!toggle.checked }));
-        }
-        const manual = document.getElementById('inputGameActivityManual');
-        if (manual) {
-            manual.addEventListener('change', () => this.saveGameActivityPrefs({ manual: manual.value }));
         }
         const hideBtn = document.getElementById('gameActivityNotGameBtn');
         if (hideBtn) {

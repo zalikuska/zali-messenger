@@ -177,7 +177,7 @@ ZaliMixin(ZaliInterface, class {
                 this.initChat(this.S.current);
                 this.S.chats[this.S.current].push(outgoingMessage);
             }
-            this.scheduleSaveStoredMessageCache();
+            this.scheduleSaveStoredMessageCache(undefined, isServers ? [['serverChats', conversationKey]] : [['chats', this.S.current]]);
             this.scheduleRenderMessages();
             this.renderContacts();
             this.renderServerInterface();
@@ -235,7 +235,7 @@ ZaliMixin(ZaliInterface, class {
             this.initChat(this.S.current);
             this.S.chats[this.S.current].push(outgoingMessage);
         }
-        this.scheduleSaveStoredMessageCache();
+        this.scheduleSaveStoredMessageCache(undefined, isServers ? [['serverChats', conversationKey]] : [['chats', this.S.current]]);
 
         this.scheduleRenderMessages();
         this.renderContacts();
@@ -891,8 +891,10 @@ ZaliMixin(ZaliInterface, class {
                 });
                 // ...and an edit — see adoptEditedContent().
                 const edited = this.adoptEditedContent(store, { msgId: id, text, reply });
-                if (edited) {
-                    this.scheduleSaveStoredMessageCache();
+                if (edited || adopted) {
+                    this.scheduleSaveStoredMessageCache(undefined, (serverId && channelId)
+                        ? [['serverChats', `${serverId}:${channelId}`]]
+                        : [['chats', peer]]);
                 }
                 // Повторная доставка уже подтверждённого сообщения без правки и без
                 // новых вложений ничего не меняет — ни ленту, ни список, ни журнал.
@@ -968,7 +970,7 @@ ZaliMixin(ZaliInterface, class {
                     this.markConversationRead(true, key);
                 }
             }
-            this.scheduleSaveStoredMessageCache();
+            this.scheduleSaveStoredMessageCache(undefined, [['serverChats', key]]);
             // Only render the channel's message list when it is actually the visible view.
             // currentServerChatKey() still returns the selected channel while the user is
             // in the DM view, so rendering on that alone painted channel messages into the
@@ -1045,7 +1047,7 @@ ZaliMixin(ZaliInterface, class {
                 this.markConversationRead(false, peer);
             }
         }
-        this.scheduleSaveStoredMessageCache();
+        this.scheduleSaveStoredMessageCache(undefined, [['chats', peer]]);
         if (!this.S.current) {
             this.switchChat(peer);
         }

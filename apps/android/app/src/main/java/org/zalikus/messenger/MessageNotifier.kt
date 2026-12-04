@@ -8,18 +8,20 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 
 /**
- * Уведомление о сообщении — одно на оба пути доставки: живой (веб → SHOW_NOTIFICATION в
- * NativeBridge) и фоновый (FCM → PushMessagingService).
+ * Уведомление о сообщении — одно на переписку, на оба пути доставки: живой (веб →
+ * SHOW_NOTIFICATION в NativeBridge) и фоновый (FCM → PushMessagingService).
  *
- * id уведомления выводится из id сообщения. Приложение, ушедшее в фон с ещё живым
- * WebSocket, получает сообщение дважды — по сокету и пушем, — и без общего id показало
- * бы два уведомления. С ним второе заменяет первое без повторного звука
- * (`setOnlyAlertOnce`), а пуш, пришедший к уже показанному, не показывается вовсе.
+ * Новое сообщение заменяет уведомление своей переписки и увеличивает счётчик
+ * («Новых сообщений: N»), а не добавляет строку в шторку. Счётчик и id уже учтённых
+ * сообщений лежат в extras самого уведомления, поэтому переживают перезапуск процесса.
+ * Приложение, ушедшее в фон с ещё живым WebSocket, получает одно сообщение дважды — по
+ * сокету и пушем: id сообщения уже в списке — второй раз не показываем.
  */
 object MessageNotifier {
     private const val CHANNEL_ID = "zali-message"
@@ -40,6 +42,11 @@ object MessageNotifier {
     const val EXTRA_SENDER = "org.zalikus.messenger.extra.SENDER"
     const val EXTRA_SERVER_ID = "org.zalikus.messenger.extra.SERVER_ID"
     const val EXTRA_CHANNEL_ID = "org.zalikus.messenger.extra.CHANNEL_ID"
+    // Сколько сообщений стоит в уведомлении переписки и их id (через запятую, последние N) —
+    // для счётчика и для того, чтобы второй приход того же сообщения не звучал.
+    private const val EXTRA_COUNT = "org.zalikus.messenger.extra.COUNT"
+    private const val EXTRA_MESSAGE_IDS = "org.zalikus.messenger.extra.MESSAGE_IDS"
+    private const val MAX_BUNDLED_IDS = 50
 
     fun hasPermission(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
@@ -143,15 +150,30 @@ object MessageNotifier {
         }
     }
 
-    private fun notificationId(messageId: String): Int =
-        if (messageId.isBlank()) java.util.UUID.randomUUID().hashCode() else "zali-msg:$messageId".hashCode()
+    private fun conversationNotificationId(conversation: String): Int =
+        "zali-conv:${conversation.lowercase()}".hashCode()
 
+    /** Уведомление переписки, если оно уже стоит в шторке. */
+    private fun activeConversation(context: Context, id: Int): StatusBarNotification? {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return null
+        return try {
+            manager.activeNotifications.firstOrNull { it.id == id && it.tag == NOTIFICATION_TAG }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun bundledIds(extras: android.os.Bundle?): List<String> =
+        extras?.getString(EXTRA_MESSAGE_IDS)?.split(',')?.filter { it.isNotEmpty() } ?: emptyList()
+
+    /** Это сообщение уже учтено в каком-либо уведомлении переписки (живой путь или FCM). */
     fun isShowing(context: Context, messageId: String): Boolean {
         if (messageId.isBlank()) return false
         val manager = context.getSystemService(NotificationManager::class.java) ?: return false
-        val id = notificationId(messageId)
         return try {
-            manager.activeNotifications.any { it.id == id && it.tag == NOTIFICATION_TAG }
+            manager.activeNotifications.any { active ->
+                active.tag == NOTIFICATION_TAG && bundledIds(active.notification.extras).contains(messageId)
+            }
         } catch (e: Exception) {
             false
         }
@@ -185,8 +207,8 @@ object MessageNotifier {
         channelId: String?,
         messageId: String,
         // Режим «в игре» получателя (game_focus.js, server/src/focus.rs): показать, но
-        // без звука. `alertAgain` — «Всё равно оповестить»: заменить уже стоящее
-        // уведомление этого сообщения и зазвучать (иначе setOnlyAlertOnce промолчит).
+        // без звука. `alertAgain` — «Всё равно оповестить»: учесть сообщение, даже если оно
+        // уже учтено, и зазвучать.
         silent: Boolean = false,
         alertAgain: Boolean = false,
         // Фоновый приём FCM уже на рабочем потоке и живёт считанные секунды: аватарку
@@ -198,45 +220,55 @@ object MessageNotifier {
         val appContext = context.applicationContext
         ensureChannel(appContext)
 
-        val id = notificationId(messageId)
+        val conversation = conversationKey(sender, serverId, channelId)
+        val id = conversationNotificationId(conversation)
+        val prior = activeConversation(appContext, id)?.notification?.extras
+        val priorIds = bundledIds(prior)
+        val priorCount = prior?.getInt(EXTRA_COUNT, 0) ?: 0
+        val already = messageId.isNotBlank() && priorIds.contains(messageId)
+        if (already && !alertAgain) return
+        val count = if (already) priorCount else priorCount + 1
+        val ids = if (messageId.isBlank() || already) priorIds
+            else (priorIds + messageId).takeLast(MAX_BUNDLED_IDS)
+
         var avatar = if (sender.isEmpty()) null else NotificationAvatar.cached(appContext, sender)
         if (sender.isNotEmpty() && avatar == null && waitForAvatar) {
             avatar = NotificationAvatar.fetch(appContext, sender)
         }
-        post(appContext, id, sender, text, attachmentCount, serverId, channelId, silent, alertAgain, avatar)
+        post(appContext, id, conversation, sender, text, attachmentCount, serverId, channelId, silent, true, avatar, count, ids)
 
         if (sender.isEmpty()) return
         if (avatar != null && !NotificationAvatar.isStale(appContext, sender)) return
         // Нет аватарки или она устарела: скачиваем в фоне. Если картинки не было совсем —
-        // перерисовываем то же уведомление (тот же id, без повторного звука).
+        // перерисовываем то же уведомление (тот же id, без повторного звука). Перерисовка
+        // только пока это сообщение всё ещё последнее в переписке: иначе откатила бы текст.
         val hadAvatar = avatar != null
         NotificationAvatar.refreshAsync(appContext, sender) { fresh ->
-            if (!hadAvatar && isActive(appContext, id)) {
-                post(appContext, id, sender, text, attachmentCount, serverId, channelId, silent, false, fresh)
-            }
-        }
-    }
-
-    private fun isActive(context: Context, id: Int): Boolean {
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return false
-        return try {
-            manager.activeNotifications.any { it.id == id && it.tag == NOTIFICATION_TAG }
-        } catch (e: Exception) {
-            false
+            if (hadAvatar) return@refreshAsync
+            val now = activeConversation(appContext, id)?.notification?.extras ?: return@refreshAsync
+            if (bundledIds(now).lastOrNull() != messageId) return@refreshAsync
+            post(
+                appContext, id, conversation, sender, text, attachmentCount, serverId, channelId,
+                silent, false, fresh, now.getInt(EXTRA_COUNT, count), bundledIds(now),
+            )
         }
     }
 
     private fun post(
         appContext: Context,
         id: Int,
+        conversation: String,
         sender: String,
         text: String,
         attachmentCount: Int,
         serverId: String?,
         channelId: String?,
         silent: Boolean,
-        alertAgain: Boolean,
+        // Новое сообщение — звучит; перерисовка того же сообщения (аватарка) — молча.
+        alert: Boolean,
         avatar: android.graphics.Bitmap?,
+        count: Int,
+        ids: List<String>,
     ) {
         // Заголовок — только отправитель: пометка «в канале» была неясна пользователю.
         val title = sender.ifEmpty { "Zali Messenger" }
@@ -260,15 +292,19 @@ object MessageNotifier {
             }
             .setContentTitle(title)
             .setContentText(bodyFor(text, attachmentCount))
+            .apply { if (count > 1) setSubText("Новых сообщений: $count") }
+            .setNumber(count)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setAutoCancel(true)
-            .setOnlyAlertOnce(!alertAgain)
+            .setOnlyAlertOnce(!alert)
             .setSilent(silent)
             .setContentIntent(pendingIntent)
             .setTimeoutAfter(MESSAGE_TTL_MS)
             .addExtras(android.os.Bundle().apply {
-                putString(EXTRA_CONVERSATION, conversationKey(sender, serverId, channelId))
+                putString(EXTRA_CONVERSATION, conversation)
+                putString(EXTRA_MESSAGE_IDS, ids.joinToString(","))
+                putInt(EXTRA_COUNT, count)
             })
             .setGroup(serverId ?: "dm")
             .build()

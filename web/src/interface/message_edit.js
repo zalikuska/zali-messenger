@@ -237,7 +237,7 @@ ZaliMixin(ZaliInterface, class {
             editRev: Number(list[found.index].editRev || 0) + 1,
             editedAt: new Date().toISOString(),
         };
-        this.scheduleSaveStoredMessageCache();
+        this.scheduleSaveStoredMessageCache(undefined, found.serverKey ? [['serverChats', found.serverKey]] : [['chats', found.peer]]);
         const shouldRender = found.serverKey
             ? found.serverKey === this.currentServerChatKey()
             : found.peer === this.S.current;

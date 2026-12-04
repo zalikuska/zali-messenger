@@ -91,6 +91,10 @@ pub(crate) struct ConnectionPresence {
     /// лежит здесь, потому что это единственная запись «что известно о живом сокете»
     /// и она уже создаётся и удаляется вместе с ним.
     pub(crate) activity: Option<crate::activity::ConnectionActivity>,
+    /// Последний кадр `client_activity`, который троттлинг (activity.rs) пока не принял.
+    /// Применяется, когда окно истечёт, — иначе сброс «игра кончилась» потерялся бы,
+    /// а клиент повторяет статус только пока игра запущена.
+    pub(crate) activity_pending: Option<serde_json::Value>,
     /// Переписка, открытая сейчас на экране этого соединения перед глазами человека
     /// (`client_view`): `dm:<собеседник>` или `<сервер>:<канал>` — то же, что `tag`
     /// уведомления без `zali:`. По ней не звенит ни одно устройство (device_activity.rs).
@@ -109,6 +113,7 @@ pub(crate) fn register_connection_presence(state: &AppState, username: &str) -> 
             attended: false,
             last_inbound: Instant::now(),
             activity: None,
+            activity_pending: None,
             viewing: None,
         },
     );

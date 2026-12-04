@@ -181,6 +181,7 @@ const DefaultApiRoutes = Object.freeze({
         me: apiRoute('/auth/me'),
         register: apiRoute('/auth/register'),
         login: apiRoute('/auth/login'),
+        refresh: apiRoute('/auth/refresh'),
         wsTicket: apiRoute('/auth/ws-ticket'),
         password: apiRoute('/auth/password'),
         emailConfig: apiRoute('/auth/email/config'),

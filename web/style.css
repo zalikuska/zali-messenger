@@ -77,7 +77,6 @@
     --msg-gap: 2;
     --titlebar-h: 40px;
     --control-h: 40px;
-    --control-h-sm: 40px;
     --footer-dock-h: 68px;
     --footer-dock-gap: 12px;
     --footer-line-size: 1px;
@@ -8644,10 +8643,6 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
         display: flex;
     }
 
-    .sidebar-brand-stack {
-        width: 100%;
-    }
-
     .search-wrap {
         width: calc(100% - 24px);
         align-self: stretch;
@@ -8889,21 +8884,74 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
 .zc-view {
     --zc-surface: var(--f-surface, rgba(var(--ink-rgb),.04));
     --zc-fill: var(--f-fill, rgba(var(--ink-rgb),.065));
-    --zc-fill-hover: var(--f-fill-hover, rgba(var(--ink-rgb),.095));
     --zc-fill-strong: var(--f-fill-strong, rgba(var(--ink-rgb),.11));
+    /* На всю ширину панели: экран — сводка с двумя колонками, а не узкая лента.
+       Раскладка зависит от ширины самой панели (сайдбар съедает разное место),
+       поэтому — container query, а не @media по окну. */
+    container: zc-view / inline-size;
     width: 100%;
-    max-width: 880px;
     margin: 0 auto;
 }
 
 .hub-view.zc-view {
-    gap: 12px;
+    gap: 20px;
 }
 
 /* Колонка ограниченной высоты: без flex:none блоки сжимались под соседей и
-   обрезали содержимое (кнопку «Отправить», строки карточек). Лишнее — в скролл. */
-.zc-view > * {
+   обрезали содержимое (кнопку «Отправить», строки карточек). Лишнее — в скролл.
+   На узкой панели обёртки колонок растворяются (display: contents), и flex-
+   элементами становятся сами группы — им тоже flex:none. */
+.zc-view > *,
+.zc-main > *,
+.zc-side > * {
     flex: none;
+}
+
+/* ── Колонки: слева распределение, справа внимание + «как устроено» ── */
+.zc-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(320px, 32%, 440px);
+    align-items: start;
+    gap: 20px 24px;
+}
+
+.zc-main,
+.zc-side {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    min-width: 0;
+}
+
+/* Заголовки боковых списков — на одной линии с «Распределением», у которого
+   внутренний отступ группы (16). На узкой панели обёртка растворяется и
+   отступ не действует. */
+.zc-side {
+    padding-top: 15px;
+}
+
+.zc-gifts-card { order: 0; }
+.zc-payouts-card { order: 1; }
+.zc-facts-card { order: 2; }
+
+/* Пустой раздел не стоит над «как устроено»: он ничего не требует. */
+.zc-payouts-card.is-empty { order: 3; }
+
+@container zc-view (max-width: 899px) {
+    .zc-layout,
+    .zc-main,
+    .zc-side {
+        display: contents;
+    }
+
+    /* Одна колонка: сначала то, что требует внимания, потом распределение,
+       справка и пустые разделы — в конце. */
+    .zc-wallet { order: 0; }
+    .zc-gifts-card { order: 1; }
+    .zc-payouts-card { order: 2; }
+    .zc-distribution-card { order: 3; }
+    .zc-facts-card { order: 4; }
+    .zc-payouts-card.is-empty { order: 5; }
 }
 
 /* Знак на плитке — общий для фактов, строк и пустых состояний. */
@@ -8923,24 +8971,30 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
     height: 22px;
 }
 
-/* ── Кошелёк ── */
+/* ── Кошелёк: герой экрана ──
+   Знак монеты | баланс, доля, действие | иллюстрация. Иллюстрация — справа в
+   плитке, как у баланса казны (§4): раньше она висела под карточками в конце
+   колонки и на высоком окне терялась внизу, а на коротком уезжала за скролл. */
 .zc-wallet {
+    position: relative;
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-columns: auto minmax(0, 1fr);
     align-items: center;
-    gap: 18px;
-    min-height: 132px;
-    padding: 22px;
+    gap: 24px;
+    min-height: 208px;
+    padding: 28px 32px;
     border-radius: var(--f-radius-l, 16px);
     background: var(--zc-fill);
+    overflow: hidden;
 }
 
 .zc-wallet-coin {
     display: grid;
     place-items: center;
-    width: 64px;
-    height: 64px;
-    border-radius: 16px;
+    align-self: start;
+    width: 72px;
+    height: 72px;
+    border-radius: 18px;
     background: var(--zc-fill-strong);
     color: rgba(var(--accent-fg-rgb));
 }
@@ -8952,8 +9006,21 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
 
 .zc-wallet-copy {
     display: grid;
-    gap: 6px;
+    gap: 8px;
     min-width: 0;
+}
+
+.zc-wallet-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 10px;
+}
+
+/* Рисунок есть только в «Фокусе» (блок «ИЛЛЮСТРАЦИИ» ниже): там же плитка
+   получает третью колонку. Без него колонок две, пустой не остаётся. */
+.zc-wallet-art {
+    display: none;
 }
 
 .zc-balance-label,
@@ -8978,10 +9045,10 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
 .zc-balance-value {
     overflow: hidden;
     color: var(--text);
-    font-size: 40px;
+    font-size: 52px;
     font-weight: 800;
     line-height: 1;
-    letter-spacing: -.02em;
+    letter-spacing: -.025em;
     font-variant-numeric: tabular-nums;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -8989,7 +9056,7 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
 
 .zc-balance-unit {
     color: rgba(var(--accent-fg-rgb));
-    font-size: 16px;
+    font-size: 20px;
     font-weight: 800;
 }
 
@@ -9012,8 +9079,10 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
 }
 
 .zc-wallet .zc-send-btn {
+    min-width: 168px;
     min-height: 44px;
-    padding: 0 24px;
+    margin: 0;
+    padding: 0 28px;
     border: 0;
     border-radius: 12px;
     background: rgb(var(--accent-rgb));
@@ -9026,11 +9095,18 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
 /* ── Как устроено ── */
 .zc-facts {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 12px;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
     margin: 0;
     padding: 0;
     list-style: none;
+}
+
+/* Одна колонка, но панель ещё широкая — факты в ряд, как раньше. */
+@container zc-view (min-width: 620px) and (max-width: 899px) {
+    .zc-facts {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
 }
 
 .zc-fact {
@@ -9142,11 +9218,6 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
 .zc-list {
     display: grid;
     gap: 8px;
-}
-
-/* Пустой раздел не стоит над распределением: он ничего не требует. */
-.zc-payouts-card.is-empty {
-    order: 1;
 }
 
 .zc-payouts-card .zc-list {
@@ -9275,8 +9346,9 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
 .zc-bar {
     display: flex;
     align-items: stretch;
-    gap: 1px;
-    height: 20px;
+    gap: 2px;
+    height: 24px;
+    margin: 2px 0 6px;
 }
 
 /* Доли делят ширину пропорционально (flex-grow в процентах из JS), а не
@@ -9309,7 +9381,7 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
 
 .zc-legend {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
     gap: 4px 16px;
 }
 
@@ -9390,31 +9462,51 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
     text-align: right;
 }
 
-@media (max-width: 760px) {
+/* Узкая панель (телефон, узкое окно): знак монеты слева от цифры, кнопка —
+   на всю ширину внизу плитки (§4: главная кнопка на телефоне — внизу).
+   .zc-wallet-copy растворяется, чтобы ряд с кнопкой встал под знаком тоже. */
+@container zc-view (max-width: 619px) {
     .zc-wallet {
         grid-template-columns: auto minmax(0, 1fr);
-        gap: 14px 16px;
-        padding: 18px 16px;
+        gap: 4px 16px;
+        min-height: 0;
+        padding: 18px 16px 16px;
+    }
+
+    .zc-wallet-copy {
+        display: contents;
     }
 
     .zc-wallet-coin {
+        grid-row: 1 / span 3;
+        align-self: center;
         width: 52px;
         height: 52px;
         border-radius: 14px;
     }
 
+    .zc-balance-label,
+    .zc-balance-main,
+    .zc-balance-meta {
+        grid-column: 2;
+    }
+
     .zc-balance-value {
-        font-size: 32px;
+        font-size: 34px;
+    }
+
+    .zc-balance-unit {
+        font-size: 16px;
+    }
+
+    .zc-wallet-actions {
+        grid-column: 1 / -1;
+        margin-top: 12px;
     }
 
     .zc-wallet .zc-send-btn {
-        grid-column: 1 / -1;
+        flex: 1;
         width: 100%;
-    }
-
-    .zc-facts {
-        grid-template-columns: minmax(0, 1fr);
-        gap: 8px;
     }
 
     .zc-fact {
@@ -9433,7 +9525,6 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
         grid-template-columns: minmax(0, 1fr);
     }
 }
-
 
 .coin-transfer-modal {
     /* Внутри .main, как и остальные модальные слои — см. .profile-overlay. */
@@ -10257,11 +10348,9 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
         /* --m-safe-top / --m-safe-bottom are defined at the top of this file
            (and may be overridden inline by a native shell) — redefining them
            here would clobber that override. */
-        --m-appbar-h: 54px;
         --m-dock-h: 64px;
         --m-net-h: 26px;
         --m-spring: cubic-bezier(.22, .9, .24, 1);
-        --m-surface: #0c0f14;
         --m-surface-2: #12161d;
         --m-hairline: rgba(var(--ink-rgb),.07);
         /* The frosted material behind the sticky app-bar and the docked input.
@@ -10523,9 +10612,24 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
        bar (the web dock, or a native shell's own bar) floats over their content
        — so they reserve both insets themselves. Without this the Settings
        heading rendered under the clock and its last card under the bar. */
-    #viewSettings,
+    #viewSettings {
+        padding-top: calc(var(--m-safe-top) + 12px);
+        padding-bottom: calc(var(--m-dock-h) + var(--m-safe-bottom) + 16px);
+    }
+
+    /* Хаб и ZaliCoin прокручивают вложенную .hub-view — отступы стоят в ней,
+       чтобы карточки уезжали под часы и под док, а не обрывались жёстким краем
+       над ними («ПРОКРУТКА ДО КРАЁВ ПАНЕЛИ» ниже). */
     #viewHub,
     #viewZaliCoin {
+        padding-top: 0;
+        padding-bottom: 0;
+    }
+
+    #viewHub > .hub-view,
+    #viewZaliCoin > .hub-view {
+        --edge-fade-top: calc(var(--m-safe-top) + 12px);
+        --edge-fade-bottom: calc(var(--m-safe-bottom) + 28px);
         padding-top: calc(var(--m-safe-top) + 12px);
         padding-bottom: calc(var(--m-dock-h) + var(--m-safe-bottom) + 16px);
     }
@@ -13062,13 +13166,14 @@ body[data-design-mode="focus"] .out .bubble.media-card {
     color: var(--text);
 }
 
-/* Сгруппированные углы: пузыри одной реплики читаются как один блок. */
-body[data-design-mode="focus"] .msg.in.group-start .bubble { border-bottom-left-radius: 6px; }
-body[data-design-mode="focus"] .msg.in.group-mid .bubble { border-top-left-radius: 6px; border-bottom-left-radius: 6px; }
-body[data-design-mode="focus"] .msg.in.group-end .bubble { border-top-left-radius: 6px; }
-body[data-design-mode="focus"] .msg.out.group-start .bubble { border-bottom-right-radius: 6px; }
-body[data-design-mode="focus"] .msg.out.group-mid .bubble { border-top-right-radius: 6px; border-bottom-right-radius: 6px; }
-body[data-design-mode="focus"] .msg.out.group-end .bubble { border-top-right-radius: 6px; }
+/* Сгруппированные углы: пузыри одной реплики читаются как один блок.
+   Стык 8 px (было 6): при основном радиусе 18 стык 6 читался острым углом. */
+body[data-design-mode="focus"] .msg.in.group-start .bubble { border-bottom-left-radius: 8px; }
+body[data-design-mode="focus"] .msg.in.group-mid .bubble { border-top-left-radius: 8px; border-bottom-left-radius: 8px; }
+body[data-design-mode="focus"] .msg.in.group-end .bubble { border-top-left-radius: 8px; }
+body[data-design-mode="focus"] .msg.out.group-start .bubble { border-bottom-right-radius: 8px; }
+body[data-design-mode="focus"] .msg.out.group-mid .bubble { border-top-right-radius: 8px; border-bottom-right-radius: 8px; }
+body[data-design-mode="focus"] .msg.out.group-end .bubble { border-top-right-radius: 8px; }
 
 /* В личном диалоге собеседник один, и его имя над каждой группой — повтор
    шапки; аватар у последнего пузыря группы и так говорит, чья реплика. */
@@ -13761,9 +13866,37 @@ body[data-design-mode="focus"] #viewZaliCoin {
 @media (min-width: 761px) {
     body[data-design-mode="focus"] #viewHub,
     body[data-design-mode="focus"] #viewZaliCoin {
+        padding-top: 0;
+        padding-bottom: 0;
+    }
+
+    body[data-design-mode="focus"] #viewHub > .hub-view,
+    body[data-design-mode="focus"] #viewZaliCoin > .hub-view {
+        --edge-fade-top: 20px;
+        --edge-fade-bottom: 20px;
         padding-top: 20px;
         padding-bottom: 20px;
     }
+}
+
+/* ── ПРОКРУТКА ДО КРАЁВ ПАНЕЛИ ──
+   Вертикальные отступы Хаба и ZaliCoin живут внутри прокручиваемой .hub-view, а
+   края прокрутки гаснут маской на ту же ширину. В покое (начало и конец списка)
+   под маской только пустой отступ — карточки не тускнеют; при прокрутке они
+   уходят за край плавно, а не обрываются линией в 20 px от края панели (на
+   телефоне — над доком и под часами). Ширину задают правила выше: --edge-fade-*. */
+#viewHub > .hub-view,
+#viewZaliCoin > .hub-view {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 var(--edge-fade-top, 0px), #000 calc(100% - var(--edge-fade-bottom, 0px)), transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0, #000 var(--edge-fade-top, 0px), #000 calc(100% - var(--edge-fade-bottom, 0px)), transparent 100%);
+}
+
+/* На переходе между экранами телефона маска — лишний слой на каждом кадре
+   (стекло дока снимается там же, по той же причине). */
+body.mobile-nav-animating #viewHub > .hub-view,
+body.mobile-nav-animating #viewZaliCoin > .hub-view {
+    -webkit-mask-image: none;
+    mask-image: none;
 }
 
 body[data-design-mode="focus"] .hub-view {
@@ -14111,8 +14244,8 @@ body[data-design-mode="focus"] .voice-room-alert {
 /* Плитки участников — плоские; буква аватара лаймовая, как везде. */
 body[data-design-mode="focus"] .voice-tile {
     border: 0;
-    border-radius: 14px;
-    background: rgba(var(--ink-rgb),.05);
+    border-radius: var(--f-radius-l, 16px);
+    background: var(--f-fill);
     box-shadow: none;
 }
 
@@ -14277,7 +14410,12 @@ body[data-design-mode="focus"] .voice-stage-tile {
     box-shadow: none;
 }
 
-/* Панель управления — одна «капсула» по центру, а не россыпь кружков. */
+/* Панель управления — одна «капсула» по центру, а не россыпь кружков.
+   Состояние — цветом, и только когда оно что-то сообщает: включённые микрофон
+   и звук нейтральные (это норма), выключенные — мягкий красный (`.is-off`),
+   «в эфире» (камера, экран, браузер) — сплошной акцент, «Покинуть» — красная
+   пилюля справа, отодвинутая зазором. Подписей под кнопками нет: их называет
+   подсказка, а капсула остаётся одной строкой. */
 body[data-design-mode="focus"] .call-ctrl-bar {
     gap: 8px;
 }
@@ -14285,24 +14423,36 @@ body[data-design-mode="focus"] .call-ctrl-bar {
 body[data-design-mode="focus"] .voice-call-expanded-actions {
     align-self: center;
     flex-wrap: nowrap;
+    gap: 8px;
     padding: 8px;
     border-radius: 999px;
-    background: rgba(var(--ink-rgb),.06);
+    background: var(--f-fill);
 }
 
 body[data-design-mode="focus"] .call-ctrl-btn {
-    width: 48px;
-    height: 48px;
+    width: 56px;
+    height: 56px;
     border: 0;
-    background: rgba(var(--ink-rgb),.08);
+    background: var(--f-fill);
     color: var(--text);
     box-shadow: none;
+    transition: background-color .15s var(--ease-out), color .15s var(--ease-out), transform .16s var(--ease-out);
 }
 
 body[data-design-mode="focus"] .call-ctrl-btn:hover {
     transform: none;
-    background: rgba(var(--ink-rgb),.14);
+    background: var(--f-fill-hover);
     box-shadow: none;
+}
+
+body[data-design-mode="focus"] .call-ctrl-btn:active {
+    transform: scale(.94);
+}
+
+body[data-design-mode="focus"] .call-ctrl-btn.is-off,
+body[data-design-mode="focus"] .call-ctrl-btn.is-off:hover {
+    background: rgba(255,77,109,.16);
+    color: var(--danger-fg);
 }
 
 body[data-design-mode="focus"] .call-ctrl-btn.active,
@@ -14319,9 +14469,12 @@ body[data-design-mode="focus"] .call-ctrl-btn.danger:hover {
     box-shadow: none;
 }
 
-/* «Завершить» — шире остальных: самую важную кнопку находят не глядя. */
+/* «Покинуть» — шире остальных и стоит особняком справа: самую важную кнопку
+   находят не глядя и не задевают, целясь в соседнюю. */
 body[data-design-mode="focus"] #voiceLeaveBtn.call-ctrl-btn {
-    width: 64px;
+    width: 72px;
+    border-radius: 999px;
+    margin-left: 8px;
 }
 
 body[data-design-mode="focus"] .call-ctrl-btn.active:hover,
@@ -14343,12 +14496,13 @@ body[data-design-mode="focus"] .call-ctrl-btn.danger:hover {
     }
 
     body[data-design-mode="focus"] .call-ctrl-btn {
-        width: 44px;
-        height: 44px;
+        width: 54px;
+        height: 54px;
     }
 
     body[data-design-mode="focus"] #voiceLeaveBtn.call-ctrl-btn {
-        width: 56px;
+        width: 66px;
+        margin-left: 4px;
     }
 }
 
@@ -14859,30 +15013,6 @@ body[data-design-mode="focus"] .voice-call-expanded.embedded .voice-tiles {
     margin: 0 auto;
 }
 
-/* Подписи под кнопками звонка — называют кнопку («Микрофон», «Камера»),
-   состояние показывает цвет: лайм — включено, красный — завершить/без звука. */
-body[data-design-mode="focus"] .voice-call-expanded-actions {
-    gap: 14px;
-    padding: 10px 16px 28px;
-    border-radius: 24px;
-}
-
-body[data-design-mode="focus"] .voice-call-expanded-actions .call-ctrl-btn {
-    position: relative;
-}
-
-body[data-design-mode="focus"] .voice-call-expanded-actions .call-ctrl-btn[data-short]::after {
-    content: attr(data-short);
-    position: absolute;
-    top: calc(100% + 6px);
-    left: 50%;
-    transform: translateX(-50%);
-    color: var(--text2);
-    font-size: 12px;
-    font-weight: 600;
-    white-space: nowrap;
-    pointer-events: none;
-}
 
 body[data-design-mode="focus"] .voice-panel.has-stage .voice-call-expanded-grid .voice-tiles,
 body[data-design-mode="focus"] .voice-panel.has-stage .voice-call-expanded.embedded .voice-tiles {
@@ -14891,7 +15021,7 @@ body[data-design-mode="focus"] .voice-panel.has-stage .voice-call-expanded.embed
 }
 
 body[data-design-mode="focus"] .voice-tile.mine:not(.has-video) {
-    background: rgba(var(--ink-rgb),.035);
+    background: var(--f-fill);
 }
 
 body[data-design-mode="focus"] .voice-tile-mic {
@@ -14921,14 +15051,6 @@ body[data-design-mode="focus"] .voice-tile-mic {
         font-size: 28px;
     }
 
-    body[data-design-mode="focus"] .voice-call-expanded-actions {
-        gap: 8px;
-        padding: 8px 12px 26px;
-    }
-
-    body[data-design-mode="focus"] .voice-call-expanded-actions .call-ctrl-btn[data-short]::after {
-        font-size: 12px;
-    }
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -14973,7 +15095,7 @@ body[data-design-mode="focus"] .voice-tile-mic {
     text-align: center;
 }
 
-body[data-design-mode="focus"] #viewZaliCoin .zc-view::after,
+body[data-design-mode="focus"] #viewZaliCoin .zc-wallet-art,
 body[data-design-mode="focus"] #viewHub .hub-hero::after,
 body[data-design-mode="focus"] .empty-art,
 body[data-design-mode="focus"] .contacts-empty-art {
@@ -14985,24 +15107,35 @@ body[data-design-mode="focus"] .contacts-empty-art {
     mask: var(--decor) center / contain no-repeat;
 }
 
-/* ZaliCoin: под карточками — экран короткий, и низ панели пустует.
-   margin-top: auto прижимает рисунок к низу свободного места; если
-   карточек много, он просто идёт после них. */
-/* .zc-view — flex-колонка ограниченной высоты: с рисунком в конце карточки
-   начинали сжиматься под него (обрезались кнопка баланса и полоса
-   распределения). Не сжимаются — колонка прокручивается. */
-body[data-design-mode="focus"] #viewZaliCoin .zc-view > * {
-    flex-shrink: 0;
+/* ZaliCoin: справа в плитке кошелька, как у баланса казны (§4). Раньше рисунок
+   стоял ::after в конце колонки, под всеми группами: на высоком окне терялся
+   внизу пустой панели, на коротком уезжал за скролл. В плитке он всегда на
+   первом экране и не сжимает соседей (колонка прокручивается). */
+/* Цифре и кнопке — не меньше 280 px: колонка рисунка растёт раньше 1fr и без
+   нижней границы у соседа забирала себе всё место на средней ширине. */
+body[data-design-mode="focus"] #viewZaliCoin .zc-wallet {
+    grid-template-columns: auto minmax(280px, 1fr) minmax(0, 380px);
 }
 
-body[data-design-mode="focus"] #viewZaliCoin .zc-view::after {
+body[data-design-mode="focus"] #viewZaliCoin .zc-wallet-art {
     --decor: var(--decor-zalicoin);
-    order: 2;
-    flex: 0 0 auto;
-    align-self: center;
-    width: min(440px, 92%);
-    aspect-ratio: 380 / 220;
-    margin: auto 0 8px;
+    --decor-opacity: .26;
+    justify-self: end;
+    width: 100%;
+    max-height: 196px;
+    aspect-ratio: 400 / 260;
+    margin: -10px -8px -14px 0;
+}
+
+/* Узкая панель: цифре и кнопке место нужнее, рисунок убираем. */
+@container zc-view (max-width: 619px) {
+    body[data-design-mode="focus"] #viewZaliCoin .zc-wallet {
+        grid-template-columns: auto minmax(0, 1fr);
+    }
+
+    body[data-design-mode="focus"] #viewZaliCoin .zc-wallet-art {
+        display: none;
+    }
 }
 
 /* Хаб: справа от заголовка, на месте скрытого «шара». */
@@ -15054,10 +15187,14 @@ body[data-design-mode="focus"] .contacts-empty-art {
    слой (will-change) давал только 32%. По умолчанию на Android-оболочке выключено,
    на остальных включено — пользователь переключает сам. */
 body[data-decor-art="off"] #viewHub .hub-hero::after,
-body[data-decor-art="off"] #viewZaliCoin .zc-view::after,
+body[data-decor-art="off"] #viewZaliCoin .zc-wallet-art,
 body[data-decor-art="off"] .empty-art,
 body[data-decor-art="off"] .contacts-empty-art {
     display: none !important;
+}
+
+body[data-decor-art="off"] #viewZaliCoin .zc-wallet {
+    grid-template-columns: auto minmax(0, 1fr);
 }
 
 /* Настройки: рисунок — последний элемент сетки групп, под ними и по центру.
@@ -20610,9 +20747,7 @@ body .voice-panel.has-stage .voice-call-expanded-grid .voice-tiles {
     --vp-fill: var(--f-fill, rgba(var(--ink-rgb),.065));
     --vp-fill-hover: var(--f-fill-hover, rgba(var(--ink-rgb),.095));
     --vp-fill-strong: var(--f-fill-strong, rgba(var(--ink-rgb),.11));
-    --vp-radius: var(--f-radius, 10px);
     --vp-radius-l: var(--f-radius-l, 16px);
-    --vp-ctl: var(--f-ctl, 36px);
     position: fixed;
     inset: 0;
     z-index: 10000;
@@ -20623,18 +20758,21 @@ body .voice-panel.has-stage .voice-call-expanded-grid .voice-tiles {
     background: rgba(var(--scrim-rgb),calc(.6 * var(--scrim-k)));
 }
 
+/* Окно по рецепту «Диалог по центру» (UI_GUIDELINES §4): плавающий слой — подложка
+   и тень меню, r24 и кромка 5 % кольцом в тени, поля 24, кнопки 44. Раньше это
+   была плитка r16 цвета холста без тени — на затемнении она читалась как дыра,
+   а не как окно, и была мельче соседних диалогов (перевод, правила). */
 .voice-picker {
-    width: min(460px, 100%);
+    width: min(520px, 100%);
     max-height: calc(100vh - 32px);
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 16px;
-    padding: 20px;
-    border-radius: var(--vp-radius-l);
-    background:
-        linear-gradient(var(--vp-surface), var(--vp-surface)),
-        var(--bg);
+    gap: 20px;
+    padding: 24px;
+    border-radius: 24px;
+    background: var(--menu-bg, var(--bg));
+    box-shadow: var(--menu-shadow), 0 0 0 1px rgba(var(--ink-rgb), .05);
     color: var(--text);
 }
 
@@ -20772,30 +20910,34 @@ body .voice-panel.has-stage .voice-call-expanded-grid .voice-tiles {
 }
 
 .voice-picker-title {
-    font-size: 16px;
+    font-size: 17px;
     font-weight: 700;
+    letter-spacing: -.005em;
 }
 
 .voice-picker-close {
     flex: 0 0 auto;
     display: grid;
     place-items: center;
-    width: 32px;
-    height: 32px;
+    width: 40px;
+    height: 40px;
+    margin: -4px -4px -4px 0;
     border: 0;
-    border-radius: var(--vp-radius);
+    border-radius: 12px;
     background: var(--vp-fill);
-    color: var(--text);
+    color: var(--text2);
     cursor: pointer;
+    transition: background-color .15s var(--ease-out), color .15s var(--ease-out);
 }
 
 .voice-picker-close:hover {
     background: var(--vp-fill-hover);
+    color: var(--text);
 }
 
 .voice-picker-close svg {
-    width: 14px;
-    height: 14px;
+    width: 16px;
+    height: 16px;
 }
 
 .voice-picker-body {
@@ -20808,19 +20950,26 @@ body .voice-panel.has-stage .voice-call-expanded-grid .voice-tiles {
     display: flex;
     justify-content: flex-end;
     gap: 8px;
+    padding-top: 4px;
 }
 
 .voice-picker-btn {
-    min-height: var(--vp-ctl);
-    padding: 0 16px;
+    min-width: 104px;
+    min-height: 44px;
+    padding: 0 18px;
     border: 0;
-    border-radius: var(--vp-radius);
+    border-radius: 12px;
     background: var(--vp-fill);
     color: var(--text);
     font: inherit;
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 600;
     cursor: pointer;
+    transition: background-color .15s var(--ease-out), filter .15s var(--ease-out), transform .16s var(--ease-out);
+}
+
+.voice-picker-btn:active:not(:disabled) {
+    transform: scale(.98);
 }
 
 .voice-picker-btn:hover {
@@ -20830,6 +20979,7 @@ body .voice-panel.has-stage .voice-call-expanded-grid .voice-tiles {
 .voice-picker-btn.is-primary {
     background: rgb(var(--accent-rgb));
     color: var(--on-accent);
+    font-weight: 700;
 }
 
 .voice-picker-btn.is-primary:hover {
@@ -20854,9 +21004,9 @@ body .voice-panel.has-stage .voice-call-expanded-grid .voice-tiles {
 .voice-picker-preview {
     position: relative;
     aspect-ratio: 16 / 9;
-    border-radius: 12px;
+    border-radius: 16px;
     overflow: hidden;
-    background: #000;
+    background: #0c0d10;
     display: grid;
     place-items: center;
 }
@@ -20870,13 +21020,36 @@ body .voice-panel.has-stage .voice-call-expanded-grid .voice-tiles {
     transform: scaleX(-1);
 }
 
+/* Подсказка лежит на чёрном превью (видео), поэтому она светлая литералом в любой
+   теме: прежний `--text` в светлой теме давал тёмный текст на чёрном — нечитаемо. */
 .voice-picker-hint {
     position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    max-width: 36ch;
     padding: 0 20px;
     text-align: center;
     font-size: 13px;
-    color: var(--text);
-    opacity: .6;
+    font-weight: 500;
+    line-height: 1.45;
+    color: rgba(255,255,255,.72);
+}
+
+.voice-picker-hint::before {
+    content: "";
+    width: 32px;
+    height: 32px;
+    background: currentColor;
+    opacity: .7;
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='2.5' y='6' width='13' height='12' rx='3'/%3E%3Cpath d='m15.5 10.5 4.4-2.6a1 1 0 0 1 1.6.8v6.6a1 1 0 0 1-1.6.8l-4.4-2.6'/%3E%3C/svg%3E") center / contain no-repeat;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='2.5' y='6' width='13' height='12' rx='3'/%3E%3Cpath d='m15.5 10.5 4.4-2.6a1 1 0 0 1 1.6.8v6.6a1 1 0 0 1-1.6.8l-4.4-2.6'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+.voice-picker-hint:empty,
+.voice-picker-hint[hidden] {
+    display: none;
 }
 
 .voice-picker-list {
@@ -20898,11 +21071,11 @@ body .voice-panel.has-stage .voice-call-expanded-grid .voice-tiles {
     align-items: center;
     gap: 12px;
     width: 100%;
-    min-height: 44px;
+    min-height: 48px;
     padding: 0 14px;
     border: 0;
-    border-radius: var(--vp-radius);
-    background: var(--vp-surface);
+    border-radius: 12px;
+    background: var(--vp-fill);
     color: var(--text);
     font: inherit;
     font-size: 14px;
@@ -20911,7 +21084,7 @@ body .voice-panel.has-stage .voice-call-expanded-grid .voice-tiles {
 }
 
 .voice-picker-row:hover {
-    background: var(--vp-fill);
+    background: var(--vp-fill-hover);
 }
 
 .voice-picker-row.is-selected {
@@ -20921,15 +21094,16 @@ body .voice-panel.has-stage .voice-call-expanded-grid .voice-tiles {
 
 .voice-picker-radio {
     flex: 0 0 auto;
-    width: 16px;
-    height: 16px;
+    width: 20px;
+    height: 20px;
     border-radius: 50%;
     box-shadow: inset 0 0 0 2px rgba(var(--ink-rgb),.28);
 }
 
+/* Сплошной акцент с тёмной точкой — как у выбора из списка (.f-choice). */
 .voice-picker-row.is-selected .voice-picker-radio {
-    background: rgb(var(--accent-rgb));
-    box-shadow: inset 0 0 0 4px var(--vp-fill-strong), 0 0 0 2px rgb(var(--accent-rgb));
+    background: radial-gradient(circle, var(--on-accent) 0 3.5px, transparent 4px), rgb(var(--accent-rgb));
+    box-shadow: none;
 }
 
 .voice-picker-row-label {
@@ -20950,21 +21124,28 @@ body .voice-panel.has-stage .voice-call-expanded-grid .voice-tiles {
     flex-direction: column;
     align-items: center;
     gap: 8px;
-    padding: 18px 10px 14px;
+    padding: 20px 12px 16px;
     border: 0;
     border-radius: var(--vp-radius-l);
-    background: var(--vp-surface);
+    background: var(--vp-fill);
     color: var(--text);
     font: inherit;
     cursor: pointer;
 }
 
 .voice-picker-cat:hover {
-    background: var(--vp-fill);
+    background: var(--vp-fill-hover);
 }
 
+/* Выбранная плитка — приподнята, как бегунок сегментов: один язык выбора в окне. */
 .voice-picker-cat.is-selected {
-    background: var(--vp-fill-strong);
+    background: rgba(var(--ink-rgb), .14);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, calc(.35 * var(--shadow-k)));
+}
+
+html[data-appearance="light"] .voice-picker-cat.is-selected {
+    background: rgb(var(--surface-rgb));
+    box-shadow: 0 1px 2px rgba(var(--ink-rgb), .12), 0 4px 12px -4px rgba(var(--ink-rgb), .16);
 }
 
 .voice-picker-cat-icon {
@@ -20973,13 +21154,15 @@ body .voice-panel.has-stage .voice-call-expanded-grid .voice-tiles {
     width: 48px;
     height: 48px;
     border-radius: 14px;
-    background: var(--vp-fill);
+    background: var(--vp-fill-strong);
     color: var(--text);
 }
 
+/* Выбранная категория — сплошной акцент на знаке (единственное акцентное пятно
+   кроме главной кнопки), сама плитка — на ступень темнее. */
 .voice-picker-cat.is-selected .voice-picker-cat-icon {
-    background: var(--vp-fill-strong);
-    color: rgba(var(--accent-fg-rgb));
+    background: rgb(var(--accent-rgb));
+    color: var(--on-accent);
 }
 
 .voice-picker-cat-icon .call-ctrl-icon {
@@ -20999,48 +21182,70 @@ body .voice-panel.has-stage .voice-call-expanded-grid .voice-tiles {
     opacity: var(--meta-55, .55);
 }
 
+/* Подпись — колонка фиксированной ширины, переключатель — во всю оставшуюся:
+   у всех строк окна один левый край и одна ширина, а не три переключателя
+   разной длины, прижатые вправо с рваным краем. */
 .voice-picker-field {
-    display: flex;
+    display: grid;
+    grid-template-columns: 112px minmax(0, 1fr);
     align-items: center;
-    justify-content: space-between;
-    gap: 12px;
+    gap: 16px;
 }
 
 .voice-picker-label {
     font-size: 13px;
-    color: var(--text);
-    opacity: .6;
+    font-weight: 600;
+    color: var(--text2);
 }
 
+/* Сегменты по рецепту: контейнер `fill` r12 padding 3, кнопка 34 r9 13/600
+   `--text2`, выбранная — `fill-strong` + `--text`. */
+/* Сегменты — «дорожка» и «бегунок»: доли равной ширины, выбранная — не темнее
+   соседних, а приподнята над дорожкой (светлее и с мягкой тенью), как переключатель
+   в системных настройках. Радиусы концентричны: 12 у дорожки, 12 − 3 = 9 у бегунка. */
 .voice-picker-seg {
-    display: inline-flex;
+    display: grid;
+    grid-auto-flow: column;
+    /* Доля не уже своего текста, остаток делится поровну: «Оригинал» не вылезает. */
+    grid-auto-columns: minmax(max-content, 1fr);
     gap: 2px;
     padding: 3px;
     border-radius: 12px;
-    background: var(--vp-surface);
+    background: var(--vp-fill);
 }
 
 .voice-picker-seg-btn {
-    min-width: 52px;
-    padding: 6px 12px;
+    min-width: 0;
+    height: 34px;
+    padding: 0 10px;
     border: 0;
     border-radius: 9px;
     background: transparent;
-    color: var(--text);
-    opacity: .6;
+    color: var(--text2);
     font: inherit;
     font-size: 13px;
     font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
     cursor: pointer;
+    transition: background-color .15s var(--ease-out), color .15s var(--ease-out), box-shadow .15s var(--ease-out);
 }
 
-.voice-picker-seg-btn:hover {
-    opacity: .9;
+.voice-picker-seg-btn:hover:not(.is-selected) {
+    color: var(--text);
+    background: rgba(var(--ink-rgb), .04);
 }
 
 .voice-picker-seg-btn.is-selected {
-    background: var(--vp-fill-strong);
-    opacity: 1;
+    background: rgba(var(--ink-rgb), .14);
+    color: var(--text);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, calc(.35 * var(--shadow-k)));
+}
+
+/* Светлая: бегунок — лист окна (светлее дорожки) с тёплой тенью. */
+html[data-appearance="light"] .voice-picker-seg-btn.is-selected {
+    background: rgb(var(--surface-rgb));
+    box-shadow: 0 1px 2px rgba(var(--ink-rgb), .12), 0 2px 6px -2px rgba(var(--ink-rgb), .14);
 }
 
 .voice-picker-note {
@@ -21051,6 +21256,11 @@ body .voice-panel.has-stage .voice-call-expanded-grid .voice-tiles {
 }
 
 @media (max-width: 560px) {
+    .voice-picker-field {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 6px;
+    }
+
     .voice-picker-overlay {
         align-items: flex-end;
         padding: 0;
@@ -21064,38 +21274,51 @@ body .voice-panel.has-stage .voice-call-expanded-grid .voice-tiles {
     }
 }
 
-/* Выбор камеры — маленький «хвостик» на самой кнопке камеры, а не отдельный
-   кружок в ряду: ряд кнопок остаётся ровным. */
+/* Выбор камеры — вторая половина той же пилюли [камера ⌃], а не значок,
+   налезающий на кнопку: ряд остаётся ровным, а у «хвостика» нормальная цель
+   нажатия во всю высоту кнопки. Включённая камера — акцентный круг внутри. */
 .call-ctrl-split {
     position: relative;
     display: inline-flex;
     flex: 0 0 auto;
+    align-items: center;
+    border-radius: 999px;
+    background: var(--f-fill, rgba(var(--ink-rgb),.065));
+}
+
+body[data-design-mode] .call-ctrl-split > .call-ctrl-btn:not(.active):not(:hover) {
+    background: transparent;
 }
 
 .call-ctrl-caret {
-    position: absolute;
-    right: -4px;
-    top: -4px;
-    z-index: 1;
     display: grid;
     place-items: center;
-    width: 20px;
-    height: 20px;
-    padding: 0;
+    width: 28px;
+    height: 56px;
+    margin-left: -2px;
+    padding: 0 4px 0 0;
     border: 0;
-    border-radius: 50%;
-    background: var(--f-fill-strong, rgba(var(--ink-rgb),.14));
-    color: var(--text);
+    border-radius: 0 999px 999px 0;
+    background: transparent;
+    color: var(--text2);
     cursor: pointer;
+    transition: color .15s var(--ease-out);
 }
 
 .call-ctrl-caret:hover {
-    background: var(--f-fill-hover, rgba(var(--ink-rgb),.2));
+    color: var(--text);
 }
 
 .call-ctrl-caret .call-ctrl-icon {
-    width: 12px;
-    height: 12px;
+    width: 14px;
+    height: 14px;
+}
+
+@media (max-width: 760px) {
+    .call-ctrl-caret {
+        width: 24px;
+        height: 54px;
+    }
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -21425,10 +21648,8 @@ body[data-design-mode="focus"] .auth-fail-server {
    ════════════════════════════════════════════════════════════════════════ */
 
 .hub-actions {
-    --ha-surface: var(--f-surface, rgba(var(--ink-rgb),.04));
     --ha-fill: var(--f-fill, rgba(var(--ink-rgb),.065));
     --ha-fill-hover: var(--f-fill-hover, rgba(var(--ink-rgb),.095));
-    --ha-fill-strong: var(--f-fill-strong, rgba(var(--ink-rgb),.11));
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: 12px;
@@ -22869,17 +23090,6 @@ body[data-design-mode="focus"] .contact-actions .contact-more {
    Экран тот же, что у идущего звонка (.voice-call-expanded.embedded): сетка
    плиток тех, кто сейчас в канале, а на месте панели управления — одна
    широкая кнопка входа. */
-.voice-preview-count {
-    flex: none;
-    color: var(--text2);
-    font-size: 13px;
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-}
-.voice-preview-count.has-people {
-    color: var(--accent-fg);
-}
-
 .voice-call-expanded.is-preview .voice-tile {
     opacity: .92;
 }
@@ -23214,6 +23424,12 @@ body[data-design-mode="focus"] .voice-btn .call-ctrl-icon,
     height: 24px;
     stroke-width: 1.8;
 }
+/* Кнопки панели звонка — 54–56 px: значок 26 px, обводка та же по весу. */
+.voice-call-expanded-actions .call-ctrl-btn .call-ctrl-icon {
+    width: 26px;
+    height: 26px;
+    stroke-width: 1.75;
+}
 .voice-tile-mic .call-ctrl-icon {
     width: 12px;
     height: 12px;
@@ -23374,9 +23590,9 @@ body[data-msg-side="one"] .msg.out.group-single .bubble {
     border-top-right-radius: var(--r-msg);
     border-bottom-right-radius: var(--r-msg);
 }
-body[data-msg-side="one"] .msg.out.group-start .bubble { border-bottom-left-radius: 6px; }
-body[data-msg-side="one"] .msg.out.group-mid .bubble { border-top-left-radius: 6px; border-bottom-left-radius: 6px; }
-body[data-msg-side="one"] .msg.out.group-end .bubble { border-top-left-radius: 6px; }
+body[data-msg-side="one"] .msg.out.group-start .bubble { border-bottom-left-radius: 8px; }
+body[data-msg-side="one"] .msg.out.group-mid .bubble { border-top-left-radius: 8px; border-bottom-left-radius: 8px; }
+body[data-msg-side="one"] .msg.out.group-end .bubble { border-top-left-radius: 8px; }
 
 @media (max-width: 760px) {
     html body[data-design-mode][data-msg-side="one"] #viewChat .msg.out.group-start .bubble,
@@ -23386,9 +23602,9 @@ body[data-msg-side="one"] .msg.out.group-end .bubble { border-top-left-radius: 6
         border-top-right-radius: var(--m-bubble-r, 20px);
         border-bottom-right-radius: var(--m-bubble-r, 20px);
     }
-    html body[data-design-mode][data-msg-side="one"] #viewChat .msg.out.group-start .bubble { border-bottom-left-radius: var(--m-bubble-join, 6px); }
-    html body[data-design-mode][data-msg-side="one"] #viewChat .msg.out.group-mid .bubble { border-top-left-radius: var(--m-bubble-join, 6px); border-bottom-left-radius: var(--m-bubble-join, 6px); }
-    html body[data-design-mode][data-msg-side="one"] #viewChat .msg.out.group-end .bubble { border-top-left-radius: var(--m-bubble-join, 6px); }
+    html body[data-design-mode][data-msg-side="one"] #viewChat .msg.out.group-start .bubble { border-bottom-left-radius: var(--m-bubble-join, 8px); }
+    html body[data-design-mode][data-msg-side="one"] #viewChat .msg.out.group-mid .bubble { border-top-left-radius: var(--m-bubble-join, 8px); border-bottom-left-radius: var(--m-bubble-join, 8px); }
+    html body[data-design-mode][data-msg-side="one"] #viewChat .msg.out.group-end .bubble { border-top-left-radius: var(--m-bubble-join, 8px); }
 }
 
 /* Заглушка аватара (не последний пузырь группы) держит только ширину колонки.
@@ -23565,9 +23781,10 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
         --m-r-sm: 12px;
         --m-r-md: 16px;
         --m-r-lg: 22px;
-        --m-r-pill: 999px;
         --m-bubble-r: 20px;
-        --m-bubble-join: 6px;
+        --m-bubble-join: 8px;
+        /* Левый нижний угол входящего пузыря: острый, как «хвостик». */
+        --m-bubble-tip: 8px;
         --m-gutter: 12px;
         --m-tap: 44px;
     }
@@ -23624,8 +23841,8 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
         padding-bottom: 12px;
     }
     html body.kbd-open #viewSettings,
-    html body.kbd-open #viewHub,
-    html body.kbd-open #viewZaliCoin {
+    html body.kbd-open #viewHub > .hub-view,
+    html body.kbd-open #viewZaliCoin > .hub-view {
         padding-bottom: 12px;
     }
 
@@ -23722,8 +23939,9 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
     }
     /* Стык с соседним пузырём — малый радиус; последний пузырь группы (end/single)
        снизу слева круглый: раньше там был «хвостик» 6 px, и угол то скруглялся, то нет. */
-    html body[data-design-mode] #viewChat .msg.in.group-start  .bubble { border-bottom-left-radius: var(--m-bubble-join); }
-    html body[data-design-mode] #viewChat .msg.in.group-mid    .bubble { border-top-left-radius: var(--m-bubble-join); border-bottom-left-radius: var(--m-bubble-join); }
+    html body[data-design-mode] #viewChat .msg.in .bubble { border-bottom-left-radius: var(--m-bubble-tip); }
+    html body[data-design-mode] #viewChat .msg.in.group-start  .bubble { border-bottom-left-radius: var(--m-bubble-tip); }
+    html body[data-design-mode] #viewChat .msg.in.group-mid    .bubble { border-top-left-radius: var(--m-bubble-join); border-bottom-left-radius: var(--m-bubble-tip); }
     html body[data-design-mode] #viewChat .msg.in.group-end    .bubble { border-top-left-radius: var(--m-bubble-join); }
     html body[data-design-mode] #viewChat .msg.out.group-start  .bubble,
     html body[data-design-mode] #viewChat .msg.out.group-single .bubble { border-bottom-right-radius: var(--m-bubble-join); }
@@ -24013,14 +24231,15 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
     html body[data-design-mode] #viewChat .discord-media-shell > .media {
         border-radius: var(--m-r-md);
     }
+    /* Подпись приклеена к фото: без зазора и со стыком в ноль, иначе это две карточки. */
     html body[data-design-mode] #viewChat .image-caption-media .discord-media-shell,
     html body[data-design-mode] #viewChat .image-caption-media .discord-media-shell > .media {
-        border-radius: var(--m-bubble-r) var(--m-bubble-r) var(--m-bubble-join) var(--m-bubble-join);
+        border-radius: var(--m-bubble-r) var(--m-bubble-r) 0 0;
     }
     html body[data-design-mode] #viewChat .msg.image-caption .bubble.image-caption-text {
-        border-top-left-radius: var(--m-bubble-join);
-        border-top-right-radius: var(--m-bubble-join);
-        margin-top: 3px;
+        border-top-left-radius: 0;
+        border-top-right-radius: 0;
+        margin-top: 0;
     }
 }
 
@@ -25713,27 +25932,33 @@ html body[data-design-mode] .voice-call-expanded-grid .voice-overflow {
 }
 
 @media (max-width: 760px) {
-    /* Подписи под кнопками шире самих кнопок: «Микрофон» ~60 px под кнопкой 44 px,
-       «Завершить» ~63 px под 56 px, — и при зазоре 6–8 px наезжали друг на друга.
-       Зазор 12 px, шрифт 11 px и лишние 6 px по бокам кнопки микрофона (её подпись
-       самая широкая относительно кнопки): 56 + 4×44 + 4×12 + 12 + поля = 316 px —
-       влезает в 332 px экрана в 360. */
+    /* Телефон: капсула во всю ширину, кнопки разнесены поровну (space-between),
+       без своих полей у отдельных кнопок — раньше лишние 6 px у микрофона и
+       отступ у «Покинуть» (наследие подписей под кнопками) делали зазоры разными. */
     html body[data-design-mode] .voice-call-expanded-actions {
+        align-self: stretch;
         flex-wrap: nowrap;
-        gap: 12px;
-        padding-left: 12px;
-        padding-right: 12px;
+        justify-content: space-between;
+        gap: 4px;
+        padding: 6px;
         max-width: 100%;
         box-sizing: border-box;
     }
 
-    html body[data-design-mode] .voice-call-expanded-actions .call-ctrl-btn[data-short]::after {
-        font-size: 11px;
+    html body[data-design-mode] .voice-call-expanded-actions #voiceLeaveBtn.call-ctrl-btn {
+        margin-left: 0;
     }
 
-    html body[data-design-mode] .voice-call-expanded-actions #voiceMuteBtn {
-        margin-left: 6px;
-        margin-right: 6px;
+    /* Без камеры человек — это сам аватар на весь экран, без карточки вокруг:
+       на узком экране плашка только отъедала поля и дробила экран на рамки. */
+    html body[data-design-mode] .voice-panel:not(.has-stage) .voice-call-expanded-grid .voice-tile:not(.has-video) {
+        background: transparent;
+        border-radius: 0;
+    }
+
+    html body[data-design-mode] .voice-panel:not(.has-stage) .voice-call-expanded-grid .voice-tile:not(.has-video) .voice-tile-name {
+        font-size: 16px;
+        font-weight: 600;
     }
 
     /* Ничего в звонке не шире экрана: дочерние блоки колонки не растягивают её
@@ -25746,13 +25971,21 @@ html body[data-design-mode] .voice-call-expanded-grid .voice-overflow {
 
 @media (max-width: 340px) {
     html body[data-design-mode] .voice-call-expanded-actions {
-        gap: 8px;
-        padding-left: 6px;
-        padding-right: 6px;
+        padding: 4px;
     }
 
-    html body[data-design-mode] .voice-call-expanded-actions .call-ctrl-btn[data-short]::after {
-        font-size: 10px;
+    html body[data-design-mode] .voice-call-expanded-actions .call-ctrl-btn {
+        width: 50px;
+        height: 50px;
+    }
+
+    html body[data-design-mode] .voice-call-expanded-actions #voiceLeaveBtn.call-ctrl-btn {
+        width: 60px;
+    }
+
+    html body[data-design-mode] .voice-call-expanded-actions .call-ctrl-caret {
+        width: 22px;
+        height: 50px;
     }
 }
 
@@ -26133,7 +26366,6 @@ html body #viewChat .msg.sticker-only.time-visible .msg-time,
     --meta-45: .62;
     --meta-50: .66;
     --meta-55: .7;
-    --m-surface: rgb(var(--surface-rgb));
     --m-surface-2: rgb(var(--bg-rgb));
 }
 
@@ -26219,6 +26451,21 @@ html[data-appearance="light"] .bubble.media-card,
 html[data-appearance="light"] .out .bubble.media-card {
     background: rgb(var(--bg-rgb));
     color: var(--text);
+}
+
+/* Вложение в пузыре (фото, файл) на телефоне: холст и был фоном карточки, и на
+   светлой теме облачко пропадало — остаётся одно содержимое. Берём тот же лист
+   и ту же пастель, что у текстовых пузырей. */
+@media (max-width: 760px) {
+    html[data-appearance="light"] body .msg.in .bubble.media-card {
+        background: rgb(var(--surface-rgb));
+        box-shadow: var(--l-shadow-1);
+    }
+    html[data-appearance="light"] body .out .bubble.media-card {
+        background: var(--bubble-out);
+        color: var(--bubble-out-on);
+        box-shadow: inset 0 0 0 1px rgba(var(--ink-rgb),.03);
+    }
 }
 
 /* Еле заметная кромка сплошных акцентных пятен. Лайм на светлой бумаге почти той
@@ -31375,6 +31622,16 @@ body[data-design-mode="focus"] .raffle-modal {
     }
 }
 
+/* Пока ни у кого нет камеры, плитка — карточка человека, а не экран: шире 480 px
+   ей нечего показывать, и один участник превращался в серое поле во всю ширину.
+   С первой камерой ограничение снимается и плитки снова занимают всю область. */
+@media (min-width: 761px) {
+    body .voice-panel:not(.has-stage) .voice-call-expanded-grid .voice-tiles:not(:has(.voice-tile.has-video)) > .voice-tile {
+        flex-basis: min(var(--vt-w, 260px), 480px);
+        width: min(var(--vt-w, 260px), 480px);
+    }
+}
+
 /* Заглушка чужой демонстрации: данных нет, только размытый снимок (screen_thumb.js). */
 .voice-screen-ph {
     width: 100%;
@@ -31672,57 +31929,31 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
 }
 
 /* ── «Печатает…» собеседника лички (typing.js) ──────────────────────────────
-   Облачко над полем ввода, поверх ленты (как .msgs-jump-btn — внутри
-   .input-area, чтобы стоять над полем при любой его высоте). Вид — входящее
-   сообщение: те же поверхность, граница и радиус; три точки скачут по очереди. */
-.typing-cloud {
-    position: absolute;
-    left: 18px;
-    bottom: calc(100% + 8px);
-    z-index: 3;
+   Не облачко, а строка под именем в шапке — на месте «в сети» (typingHeaderHTML).
+   Три точки скачут по очереди. */
+.chat-hdr-presence.is-typing {
+    color: var(--accent-fg, var(--text2));
     display: inline-flex;
     align-items: center;
-    gap: 9px;
-    max-width: calc(100% - 36px);
-    padding: 8px 14px 8px 12px;
-    border: 1px solid var(--border);
-    border-radius: var(--r-msg) var(--r-msg) var(--r-msg) 6px;
-    background: var(--menu-bg);
-    -webkit-backdrop-filter: blur(12px);
-    backdrop-filter: blur(12px);
-    color: rgba(var(--ink-rgb),.66);
-    font-size: 13px;
-    line-height: 1.2;
-    box-shadow: 0 8px 20px rgba(0,0,0,calc(.14 * var(--shadow-k)));
-    opacity: 0;
-    transform: translateY(6px) scale(.96);
-    transform-origin: left bottom;
-    pointer-events: none;
-    transition: opacity .16s ease, transform .2s ease;
+    gap: 5px;
 }
-.typing-cloud[hidden] { display: none; }
-.typing-cloud.is-visible { opacity: 1; transform: none; }
-.typing-cloud-dots { display: inline-flex; align-items: center; gap: 3px; }
-.typing-cloud-dots i {
-    width: 6px;
-    height: 6px;
+.typing-dots { display: inline-flex; align-items: center; gap: 2px; }
+.typing-dots i {
+    width: 4px;
+    height: 4px;
     border-radius: 50%;
     background: currentColor;
     opacity: .45;
-    animation: typing-cloud-dot 1.2s ease-in-out infinite;
+    animation: typing-dot 1.2s ease-in-out infinite;
 }
-.typing-cloud-dots i:nth-child(2) { animation-delay: .16s; }
-.typing-cloud-dots i:nth-child(3) { animation-delay: .32s; }
-@keyframes typing-cloud-dot {
+.typing-dots i:nth-child(2) { animation-delay: .16s; }
+.typing-dots i:nth-child(3) { animation-delay: .32s; }
+@keyframes typing-dot {
     0%, 60%, 100% { transform: translateY(0); opacity: .35; }
-    30% { transform: translateY(-3px); opacity: 1; }
-}
-@media (max-width: 760px) {
-    .typing-cloud { left: var(--m-gutter, 12px); }
+    30% { transform: translateY(-2px); opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
-    .typing-cloud-dots i { animation: none; opacity: .7; }
-    .typing-cloud { transition: none; }
+    .typing-dots i { animation: none; opacity: .7; }
 }
 
 /* ── Профиль человека колонкой справа (profile_side.js) ─────────────────────
@@ -32392,3 +32623,167 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
         }
     }
 }
+
+
+/* Хвостик входящих — левый нижний угол; исходящих (справа) — правый нижний угол
+   последнего пузыря группы. Раньше левый нижний угол острил и свои пузыри справа
+   (жалоба 2026-12-04: острый угол не там). В режиме «все с одной стороны» свои
+   стоят у левого края, и хвостик у них остаётся слева.
+   Запасное значение обязательно: `--m-bubble-tip` задан только в мобильном
+   @media, и на компьютере угол без него падал в 0 — острый, «некрасивый»
+   (жалоба 2026-12-03). Хвостик и стык группы — одна ступень, 8 px. */
+html body[data-design-mode] #viewChat .msg.in .bubble,
+html body[data-design-mode][data-msg-side="one"] #viewChat .msg.out .bubble {
+    border-bottom-left-radius: var(--m-bubble-tip, 8px);
+}
+html body[data-design-mode]:not([data-msg-side="one"]) #viewChat .msg.out.group-end .bubble,
+html body[data-design-mode]:not([data-msg-side="one"]) #viewChat .msg.out.group-single .bubble {
+    border-bottom-right-radius: var(--m-bubble-tip, 8px);
+}
+/* !important: групповые правила `.msg.out.group-end` / `data-msg-side="one"` выше
+   по специфичности и возвращали верхние углы подписи к 6 px. */
+html body[data-design-mode] #viewChat .msg.image-caption .bubble.image-caption-text {
+    border-top-left-radius: 0 !important;
+    border-top-right-radius: 0 !important;
+    border-bottom-left-radius: var(--m-bubble-tip, 8px);
+    margin-top: 0;
+}
+
+/* ════════════════════════════════════════════════════════════════════════
+   ФОРМА И ПОВЕРХНОСТЬ КНОПОК (2026-12-03). Пользователь: прямоугольные кнопки
+   с маленьким скруглением делают интерфейс «простым и дешёвым» — но выход не
+   в том, чтобы сделать всё кругами, а в том, чтобы квадратные кнопки были
+   вписаны и сделаны лучше:
+   • скругление соразмерно высоте (≈ ⅓): 44 → 14, 40 → 13, 36 → 12; вложенное
+     концентрично контейнеру (сегмент r14 с полем 3 → кнопка внутри r11);
+   • где движок умеет `corner-shape: squircle` (Chromium: Windows, Android),
+     угол — плавная суперэллипсная кривая, как у значков macOS/iOS, а не дуга,
+     приклеенная к прямой; в WebKit — та же форма обычной дугой;
+   • заливка ровная, без бликов и кромок (их пользователь отверг как «уродливые»);
+     нажатие — лёгкое сжатие.
+   Скругление кнопок задаётся только здесь (!important — под ним десятки
+   правил разных слоёв). Новая кнопка — добавь её класс в группу ниже.
+   ════════════════════════════════════════════════════════════════════════ */
+
+/* Кнопки с текстом, 40–48 px. */
+html body :is(
+    .auth-btn, .btn-flat, .voice-picker-btn, .rf-btn, .ps-btn, .wt-btn, .wt-skip,
+    .zs-btn, .zc-card-btn, .zc-send-btn, .scam-warning-btn, .email-btn, .email-link-btn,
+    .media-sheet-ask-btn, .media-sheet-attach, .media-sheet-link, .hub-addon-more,
+    .tb-addon-btn, .profile-audience-btn, .sm-role-add, .server-channel-kind-toggle
+) {
+    border-radius: 14px !important;
+}
+
+/* Кнопки-значки 40 px и «закрыть» в окнах. */
+html body :is(
+    .voice-picker-close, .server-modal-close, .tr-close, .ps-close, .media-sheet-close,
+    .avatar-crop-close, .profile-close, .rb-close, .addon-frame-close,
+    .mv-btn, .mv-zoom, .sp-icon-btn, .ps-icon-btn, .m-server-card-back, .m-server-card-menu,
+    .server-channel-row-delete, .server-member-remove, .profile-link-remove, .rf-del,
+    .zc-stepper-btn
+) {
+    border-radius: 13px !important;
+}
+
+/* Хром — значки 36 px вокруг ленты (шапка, композер, сайдбар). */
+html body :is(
+    .hdr-btn, .settings-btn, .server-settings-btn, .contact-add-btn, .attach-btn, .send-btn,
+    .chat-back-btn, .composer-mod-btn, .mobile-menu-btn, .voice-call-collapse-btn, .hub-back
+) {
+    border-radius: 12px !important;
+}
+
+/* Сегменты: радиус кнопки внутри = радиус контейнера − его поле (12 − 3 = 9),
+   тогда зазор между выбранной кнопкой и краем одинаков по всему контуру, в том
+   числе в углах. Обычная дуга, без squircle: у суперэллипса концентричность по
+   этой формуле не держится, и выбранная кнопка выглядела «каплей» в рамке. */
+html body :is(.voice-picker-seg, .sp-seg, .store-seg, .rb-seg, .tr-seg, .appearance-seg) {
+    border-radius: 12px !important;
+}
+html body :is(.voice-picker-seg-btn, .sp-seg-btn, .store-seg-btn, .rb-seg-btn),
+html body :is(.tr-seg, .appearance-seg) > button {
+    border-radius: 9px !important;
+}
+
+@supports (corner-shape: squircle) {
+    html body :is(
+        .auth-btn, .btn-flat, .voice-picker-btn, .rf-btn, .ps-btn, .wt-btn, .wt-skip,
+        .zs-btn, .zc-card-btn, .zc-send-btn, .scam-warning-btn, .email-btn, .email-link-btn,
+        .media-sheet-ask-btn, .media-sheet-attach, .media-sheet-link, .hub-addon-more,
+        .tb-addon-btn, .profile-audience-btn, .sm-role-add, .server-channel-kind-toggle
+    ) {
+        corner-shape: squircle;
+        border-radius: 20px !important;
+    }
+    html body :is(
+        .voice-picker-close, .server-modal-close, .tr-close, .ps-close, .media-sheet-close,
+        .avatar-crop-close, .profile-close, .rb-close, .addon-frame-close,
+        .mv-btn, .mv-zoom, .sp-icon-btn, .ps-icon-btn, .m-server-card-back, .m-server-card-menu,
+        .server-channel-row-delete, .server-member-remove, .profile-link-remove, .rf-del,
+        .zc-stepper-btn,
+        .hdr-btn, .settings-btn, .server-settings-btn, .contact-add-btn, .attach-btn, .send-btn,
+        .chat-back-btn, .composer-mod-btn, .mobile-menu-btn, .voice-call-collapse-btn, .hub-back
+    ) {
+        corner-shape: squircle;
+        border-radius: 17px !important;
+    }
+
+}
+
+/* Однострочные поля той же формы, что кнопки рядом: строка «поле + список +
+   кнопка» (одна высота 44) читается одним предметом. Многострочные — как были. */
+html body :is(.settings-input, .auth-input, .ps-input, .rb-input, .tr-input, .zc-input):is(input, select) {
+    border-radius: 14px !important;
+}
+@supports (corner-shape: squircle) {
+    html body :is(.settings-input, .auth-input, .ps-input, .rb-input, .tr-input, .zc-input):is(input, select) {
+        corner-shape: squircle;
+        border-radius: 20px !important;
+    }
+}
+
+/* Нажатие — лёгкое сжатие; бликов и кромок у кнопок нет: заливка ровная. */
+html body :is(
+    .auth-btn, .btn-flat, .voice-picker-btn, .rf-btn, .ps-btn, .wt-btn, .zc-card-btn,
+    .zs-btn, .scam-warning-btn, .email-btn, .zc-send-btn
+):active:not(:disabled) {
+    transform: translateY(.5px) scale(.985);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    html body :is(
+        .auth-btn, .btn-flat, .voice-picker-btn, .rf-btn, .ps-btn, .wt-btn, .zc-card-btn,
+        .zs-btn, .scam-warning-btn, .email-btn, .zc-send-btn
+    ):active:not(:disabled) {
+        transform: none;
+    }
+}
+
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   СЕГМЕНТЫ: ПЕРЕЕЗД И ПЕРЕТАСКИВАНИЕ (2026-12-03) — modules/segment_slider.js.
+   На время перехода в дорожке лежит временный ползунок .zseg-thumb с видом
+   выбранной кнопки, а сама кнопка — без фона (.zseg-ghost). Список дорожек —
+   KINDS в модуле; здесь только их общие классы.
+   ═══════════════════════════════════════════════════════════════════════════ */
+.zseg-host--rel { position: relative !important; }
+.zseg-host > :not(.zseg-thumb, .hub-segment-indicator) { position: relative !important; z-index: 1 !important; }
+.zseg-thumb {
+    position: absolute !important;
+    left: 0;
+    top: 0;
+    z-index: 0 !important;
+    margin: 0;
+    padding: 0;
+    pointer-events: none;
+    transition: none !important;
+    will-change: transform;
+}
+.zseg-ghost { background: transparent !important; box-shadow: none !important; }
+.zseg-dragging, .zseg-dragging * { cursor: grabbing !important; user-select: none; -webkit-user-select: none; }
+.zseg-over { color: var(--text) !important; }
+.zseg-away { color: var(--text2) !important; }
+#hubSegmentNav .zseg-over { color: var(--f-on-accent, var(--on-accent)) !important; }
+/* Палец, ведущий ползунок вбок, не должен уводить страницу; вертикальная прокрутка остаётся. */
+:is(.voice-picker-seg, .sp-seg, .store-seg, .rb-seg, .tr-seg, .appearance-seg, .gif-picker-tabs, #hubSegmentNav) { touch-action: pan-y; }

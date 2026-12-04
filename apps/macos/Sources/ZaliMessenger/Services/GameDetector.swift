@@ -29,6 +29,9 @@ final class GameDetector {
         let name: String
         let id: String
         let source: String
+        /// Когда запущен процесс игры: по нему веб считает «играет N ч», а не от момента
+        /// обнаружения (перезапуск приложения иначе обнулял бы время).
+        var startedAt: Date? = nil
     }
 
     /// Вызывается на главном потоке при смене результата; `nil` — игры нет.
@@ -118,14 +121,14 @@ final class GameDetector {
         for key in keys {
             let lowered = key.lowercased()
             if let name = Self.catalogName(catalog[lowered], path: executablePath) {
-                return Detection(name: name, id: "proc:\(lowered)", source: "process")
+                return Detection(name: name, id: "proc:\(lowered)", source: "process", startedAt: app.launchDate)
             }
         }
 
         // 2. Папка игры у лаунчера.
         for url in [executable, bundleURL].compactMap({ $0 }) {
             if let folder = Self.launcherGameFolder(in: url.path) {
-                return Detection(name: folder, id: "launcher:\(folder.lowercased())", source: "steam")
+                return Detection(name: folder, id: "launcher:\(folder.lowercased())", source: "steam", startedAt: app.launchDate)
             }
         }
 
