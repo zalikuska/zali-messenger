@@ -124,7 +124,16 @@ struct WebView {
         /// bridge callback for no additional safety.
         private let decryptCacheLock = NSLock()
         private static let decryptedCacheMaxEntries = 2048
-        private static let decryptedCacheMaxEntryBytes = 1024 * 1024
+        /// Потолок одной записи — больше любого сообщения (100 МиБ файлов × 4/3 base64).
+        /// Был 1 МБ: сообщение с фото/видео крупнее ~750 КБ (вложение едет внутри
+        /// data:-URL) не кешировалось никогда и заново скачивалось и расшифровывалось
+        /// (PBKDF2 210k) на каждом обновлении истории — на каждом переключении чата.
+        /// Память держит общий бюджет ниже, с вытеснением самых старых записей.
+        /// Зеркало Windows (native/cache.rs) и Android (NativeBridge.kt).
+        private static let decryptedCacheMaxEntryBytes = 160 * 1024 * 1024
+        private static let decryptedCacheMaxTotalBytes = 384 * 1024 * 1024
+        private var decryptedMessageCacheSizes: [String: Int] = [:]
+        private var decryptedMessageCacheBytes = 0
         /// Ceiling on the keys tried against one archive. See the fallback loop in
         /// renderHistoryRecord for why an unbounded sweep is not affordable.
         private static let maxDecryptCandidates = 12
@@ -553,6 +562,7 @@ struct WebView {
             defer { decryptCacheLock.unlock() }
             decryptedMessageCache.removeValue(forKey: messageId)
             decryptedMessageCacheOrder.removeAll { $0 == messageId }
+            decryptedMessageCacheBytes -= decryptedMessageCacheSizes.removeValue(forKey: messageId) ?? 0
             failedDecryptKeyFingerprint.removeValue(forKey: messageId)
         }
 
@@ -577,6 +587,8 @@ struct WebView {
             defer { decryptCacheLock.unlock() }
             decryptedMessageCache.removeAll()
             decryptedMessageCacheOrder.removeAll()
+            decryptedMessageCacheSizes.removeAll()
+            decryptedMessageCacheBytes = 0
             failedDecryptKeyFingerprint.removeAll()
             // Кэш снова холодный — следующая загрузка каждого разговора опять
             // просит архивы прямо в ответе истории.
@@ -585,24 +597,30 @@ struct WebView {
             historyInlineLock.unlock()
         }
 
-        /// Stores a decrypted message, evicting the oldest entries past the cap.
-        /// Oversized entries (an attachment inlined as a data URL) are not cached at
-        /// all: this exists to save CPU, and it must not become a memory sink.
+        /// Stores a decrypted message, evicting the oldest entries past the count cap
+        /// or the total byte budget (attachments are inlined as data URLs): this
+        /// exists to save CPU, and the budget keeps it from becoming a memory sink.
         private func cacheDecryptedMessage(_ messageId: String, _ entry: [String: Any]) {
             guard !messageId.isEmpty else { return }
             guard let data = zaliJSONData(entry) else { return }
-            if data.count > Coordinator.decryptedCacheMaxEntryBytes { return }
+            let size = data.count
+            if size > Coordinator.decryptedCacheMaxEntryBytes { return }
             decryptCacheLock.lock()
             defer { decryptCacheLock.unlock() }
             if decryptedMessageCache[messageId] == nil {
                 decryptedMessageCacheOrder.append(messageId)
             }
             decryptedMessageCache[messageId] = entry
+            decryptedMessageCacheBytes += size - (decryptedMessageCacheSizes[messageId] ?? 0)
+            decryptedMessageCacheSizes[messageId] = size
             // Succeeding voids any earlier "no key of ours opens this" verdict.
             failedDecryptKeyFingerprint.removeValue(forKey: messageId)
-            while decryptedMessageCacheOrder.count > Coordinator.decryptedCacheMaxEntries {
+            while decryptedMessageCacheOrder.count > 1
+                && (decryptedMessageCacheOrder.count > Coordinator.decryptedCacheMaxEntries
+                    || decryptedMessageCacheBytes > Coordinator.decryptedCacheMaxTotalBytes) {
                 let oldest = decryptedMessageCacheOrder.removeFirst()
                 decryptedMessageCache.removeValue(forKey: oldest)
+                decryptedMessageCacheBytes -= decryptedMessageCacheSizes.removeValue(forKey: oldest) ?? 0
             }
         }
 
@@ -1238,6 +1256,31 @@ struct WebView {
             }.value
         }
 
+        /// Расшифровки в полёте по id сообщения (под decryptCacheLock).
+        private var decryptInFlight: [String: Task<[String: Any]?, Never>] = [:]
+
+        /// Уже идущая расшифровка этого сообщения — или nil, и тогда `start` запускает
+        /// новую и записывает её. Синхронно: NSLock нельзя брать из async-кода.
+        private func joinOrStartDecrypt(_ messageId: String, start: () -> Task<[String: Any]?, Never>) -> (task: Task<[String: Any]?, Never>, owner: Bool) {
+            decryptCacheLock.lock()
+            defer { decryptCacheLock.unlock() }
+            if let running = decryptInFlight[messageId] { return (running, false) }
+            let task = start()
+            decryptInFlight[messageId] = task
+            return (task, true)
+        }
+
+        private func finishDecrypt(_ messageId: String) {
+            decryptCacheLock.lock()
+            defer { decryptCacheLock.unlock() }
+            decryptInFlight.removeValue(forKey: messageId)
+        }
+
+        /// Одно сообщение — одна расшифровка за раз. Переключение чата и refreshAfterKey
+        /// в пределах секунды запускают два обновления истории, а кэш наполняется только
+        /// по окончании: оба качали один архив (на проде Windows-клиент — 30 МБ трижды за
+        /// 14 с) и забивали канал так, что мелкие запросы ждали по 3–7 с. Второй ждёт
+        /// первого. Зеркало Windows (`MessageDecryptTurn`, native/cache.rs) и Android.
         private func renderHistoryRecord(
             record: NetworkService.RemoteMessageRecord,
             serverId: String?,
@@ -1246,7 +1289,23 @@ struct WebView {
         ) async -> [String: Any]? {
             let messageId = record.id.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !messageId.isEmpty else { return nil }
+            let (task, owner) = joinOrStartDecrypt(messageId) {
+                Task { [weak self] in
+                    await self?.renderHistoryRecordOnce(record: record, serverId: serverId, channelId: channelId, logPrefix: logPrefix, messageId: messageId)
+                }
+            }
+            let result = await task.value
+            if owner { finishDecrypt(messageId) }
+            return result
+        }
 
+        private func renderHistoryRecordOnce(
+            record: NetworkService.RemoteMessageRecord,
+            serverId: String?,
+            channelId: String?,
+            logPrefix: String,
+            messageId: String
+        ) async -> [String: Any]? {
             let verdict = decryptVerdict(for: messageId)
             if let cached = verdict.cached { return cached }
 

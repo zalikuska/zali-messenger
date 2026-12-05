@@ -292,6 +292,64 @@ function attachmentPersistCost() {
         'нет id — нет записи');
 }
 
+// Файл, который режим не пускает на диск (в «лёгком» — вложение > 2 МБ), не должен
+// раскодироваться вовсе. Раньше cachePutNow сначала гнал весь base64 через atob на
+// главном потоке и только потом спрашивал политику; отказ нигде не запоминался, а
+// saveStoredMessageCache() обходит все вложения на каждой загрузке истории — видео
+// и крупные файлы раскодировались заново при каждом переключении чата (фризы 1–2 с,
+// 0.2b100, Windows).
+async function rejectedNotDecoded() {
+    console.log('\n──────── файл, не пускаемый политикой, не раскодируется\n');
+    const api = makeClient();
+    api._cachePrefs = { mode: 'light', limitIndex: 2 };
+    let decodes = 0;
+    api.dataUrlToBlob = () => { decodes += 1; return new Blob([new Uint8Array(8)]); };
+    let opens = 0;
+    api.ensureCacheReady = async () => { opens += 1; return null; };
+    // 3 МБ полезной нагрузки base64 — больше порога «лёгкого» (2 МБ).
+    const big = `data:video/mp4;base64,${'A'.repeat(4 * MB)}`;
+    const msg = { id: 'vid-1', attachments: [{ name: 'clip.mp4', mimeType: 'video/mp4', dataUrl: big }] };
+    for (let i = 0; i < 5; i += 1) api.cacheStoreMessageAttachments(msg);
+    await api._cachePutChain;
+    await api.cachePutNow('attachment', 'direct', big);
+    check('крупное вложение в «лёгком» режиме не раскодируется',
+        decodes === 0, `раскодировано ${decodes} раз за 6 попыток`, '6 попыток → 0 раскодирований');
+    check('и не ставится в очередь записи',
+        !api._cachePutInFlight?.size && opens === 0, `в очереди=${api._cachePutInFlight?.size || 0} открытий базы=${opens}`, 'очередь пуста');
+
+    check('оценка размера data:-URL без раскодирования точна',
+        api.dataUrlByteEstimate('data:x;base64,AAAA') === 3
+            && api.dataUrlByteEstimate('data:x;base64,AAA=') === 2
+            && api.dataUrlByteEstimate('data:x;base64,AA==') === 1
+            && api.dataUrlByteEstimate(big) === 3 * MB,
+        'оценка расходится с настоящим размером', '3/2/1 байт и 3 МБ');
+
+    // Без базы (IndexedDB закрыта origin'ом) раскодировать тоже незачем.
+    const noDb = makeClient();
+    noDb._cachePrefs = { mode: 'all', limitIndex: 2 };
+    let noDbDecodes = 0;
+    noDb.dataUrlToBlob = () => { noDbDecodes += 1; return new Blob([new Uint8Array(8)]); };
+    noDb.ensureCacheReady = async () => null;
+    await noDb.cachePutNow('attachment', 'x', 'data:image/jpeg;base64,AAAA');
+    check('без базы байты не раскодируются',
+        noDbDecodes === 0, `раскодировано ${noDbDecodes}`, '0 раскодирований');
+}
+
+// Быстрый путь base64 (Uint8Array.fromBase64) обязан давать те же байты, что atob.
+function base64Decode() {
+    console.log('\n──────── раскодирование data:-URL\n');
+    const api = makeClient();
+    const bytes = new Uint8Array(1000).map((_, i) => (i * 37) & 0xff);
+    const b64 = Buffer.from(bytes).toString('base64');
+    const viaHelper = api.decodeBase64Bytes(b64);
+    check('decodeBase64Bytes совпадает с эталоном',
+        viaHelper && viaHelper.length === bytes.length && viaHelper.every((v, i) => v === bytes[i]),
+        'байты расходятся', `${bytes.length} байт`);
+    const blob = api.dataUrlToBlob(`data:application/octet-stream;base64,${b64}`);
+    check('dataUrlToBlob отдаёт файл нужного размера',
+        blob && blob.size === bytes.length, `size=${blob?.size}`, `${blob?.size} байт`);
+}
+
 // Счётчик показов стоит на пути отрисовки — там, где аватарка попадает в
 // разметку. Считать каждый вызов значило бы мерить число перерисовок списка,
 // а не полезность файла: одна прокрутка ленты дала бы аватарке больше
@@ -461,6 +519,8 @@ policy();
 await eviction();
 await toggling();
 attachmentPersistCost();
+await rejectedNotDecoded();
+base64Decode();
 await useWindow();
 hotPath();
 await concurrentBurst();

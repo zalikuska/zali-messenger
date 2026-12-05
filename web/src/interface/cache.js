@@ -606,6 +606,15 @@ ZaliMixin(ZaliInterface, class {
     }
 
     async cachePutNow(kind, id, source, { contentType = '' } = {}) {
+        // data:-URL: политика и база — ДО раскодирования. Раскодирование base64 идёт
+        // синхронно на главном потоке (atob), а отказ политики нигде не запоминается:
+        // saveStoredMessageCache() обходит все вложения на каждой загрузке истории, и
+        // видео > 2 МБ в режиме «лёгкое» раскодировалось заново на каждом переключении
+        // чата ради того, чтобы быть отвергнутым (фризы 1–2 с, 0.2b100).
+        if (typeof source === 'string' && source.startsWith('data:')) {
+            if (!this.cachePolicyAllows(kind, this.dataUrlByteEstimate(source))) return false;
+            if (!(await this.ensureCacheReady())) return false;
+        }
         const blob = await this.toCacheBlob(source, contentType);
         if (!blob || !blob.size) return false;
         if (!this.cachePolicyAllows(kind, blob.size)) return false;
@@ -1074,6 +1083,22 @@ ZaliMixin(ZaliInterface, class {
     // Преобразования
     // ============================================================
 
+    /**
+     * Размер файла в data:-URL без раскодирования: base64 — 3 байта на 4 символа
+     * минус «=» в хвосте. Длина строки — O(1), заголовок короткий.
+     */
+    dataUrlByteEstimate(value) {
+        const text = String(value || '');
+        const comma = text.indexOf(',');
+        if (comma < 0) return 0;
+        const bodyLength = text.length - comma - 1;
+        if (!/;base64$/i.test(text.slice(0, comma))) return bodyLength;
+        let pad = 0;
+        if (text.endsWith('==')) pad = 2;
+        else if (text.endsWith('=')) pad = 1;
+        return Math.max(0, Math.floor(bodyLength * 3 / 4) - pad);
+    }
+
     async toCacheBlob(source, contentType = '') {
         if (!source) return null;
         if (typeof Blob !== 'undefined' && source instanceof Blob) return source;
@@ -1290,6 +1315,9 @@ ZaliMixin(ZaliInterface, class {
             const id = this.attachmentCacheId(msg, att, index);
             if (!id) return;
             const kind = this.attachmentCacheKind(att);
+            // Режим не пускает файл такого размера — и в очередь его незачем: каждое
+            // сохранение кеша сообщений иначе ставило бы его туда снова (см. cachePutNow).
+            if (!this.cachePolicyAllows(kind, this.dataUrlByteEstimate(payload))) return;
             const key = this.cacheEntryKey(kind, id);
             if (this.cacheStats().has(key)) return;
             // Индекс узнаёт о записи только после её транзакции, а сохранение

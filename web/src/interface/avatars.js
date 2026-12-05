@@ -457,6 +457,22 @@ ZaliMixin(ZaliInterface, class {
         return URL.createObjectURL(blob);
     }
 
+    // base64 → байты. Uint8Array.fromBase64 (Chromium 140+, Safari 18.2+, то есть
+    // WebView2 и свежий WKWebView) — нативный проход в разы быстрее, чем atob и
+    // побайтовый цикл в JS: на видео в десятки МБ это сотни мс главного потока.
+    // Без него (или если строгий разбор отказал) — прежний путь через atob.
+    decodeBase64Bytes(payload) {
+        if (typeof Uint8Array.fromBase64 === 'function') {
+            try { return Uint8Array.fromBase64(payload); } catch (e) { /* ниже — atob */ }
+        }
+        const binary = atob(payload);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) {
+            bytes[i] = binary.charCodeAt(i);
+        }
+        return bytes;
+    }
+
     dataUrlToBlob(dataUrl, { onBytes = null } = {}) {
         const value = String(dataUrl || '').trim();
         if (!value.startsWith('data:')) return null;
@@ -472,11 +488,7 @@ ZaliMixin(ZaliInterface, class {
 
         try {
             if (isBase64) {
-                const binary = atob(payload);
-                const bytes = new Uint8Array(binary.length);
-                for (let i = 0; i < binary.length; i += 1) {
-                    bytes[i] = binary.charCodeAt(i);
-                }
+                const bytes = this.decodeBase64Bytes(payload);
                 // Байты уже раскодированы — тот, кому нужен заголовок файла (размер
                 // картинки, attachmentDisplayUrl), читает его отсюда, без второго atob.
                 if (typeof onBytes === 'function') {

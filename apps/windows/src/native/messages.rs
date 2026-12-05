@@ -14,7 +14,7 @@ use futures_util::{stream, StreamExt};
 use zali_messenger_core::{zali_bus_dispatch, zali_bus_free_string};
 
 use crate::native::{
-    cache_decrypted_message, cached_decrypted_message, candidate_keys_fingerprint,
+    cache_decrypted_message, cached_decrypted_message, candidate_keys_fingerprint, MessageDecryptTurn,
     candidate_message_keys, decrypt_known_to_fail, dispatch_ui_event, forget_decrypted_message,
     any_decrypt_failed, release_history_inline_archives, remember_decrypt_failure, http_client, json_string_literal,
     make_data_url, new_request_id, retry_with_backoff, sanitize_file_name,
@@ -737,6 +737,36 @@ pub(crate) async fn process_history_record(
     if message_id.is_empty() {
         return None;
     }
+    // Одно сообщение — одна расшифровка за раз. Переключение чата и `refreshAfterKey`
+    // в пределах секунды запускают два обновления истории, а кеш наполняется только
+    // по окончании: оба качали один и тот же архив (на проде — 30 МБ трижды за 14 с) и
+    // забивали канал так, что мелкие запросы ждали ответа по 3–7 с. Второй теперь ждёт
+    // первого и берёт результат из кеша.
+    let _turn = MessageDecryptTurn::acquire(&message_id).await;
+    process_history_record_once(
+        session,
+        keys,
+        record,
+        context_label,
+        server_id,
+        channel_id,
+        inline_archive,
+        message_id,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_history_record_once(
+    session: ApiSession,
+    keys: Vec<String>,
+    record: Value,
+    context_label: &str,
+    server_id: Option<String>,
+    channel_id: Option<String>,
+    inline_archive: Option<Vec<u8>>,
+    message_id: String,
+) -> Option<Value> {
 
     // Already decrypted once — skip the download and the PBKDF2 work entirely.
     if let Some(cached) = cached_decrypted_message(&message_id) {

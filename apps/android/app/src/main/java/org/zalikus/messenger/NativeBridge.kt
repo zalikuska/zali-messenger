@@ -2699,13 +2699,37 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
     private fun cachedDecryptedMessage(messageId: String): JSONObject? =
         synchronized(decryptedMessageCache) { decryptedMessageCache[messageId] }
 
+    /** Размер записей кэша в символах — для общего бюджета (под `decryptedMessageCache`). */
+    private val decryptedMessageCacheSizes = HashMap<String, Int>()
+    private var decryptedMessageCacheChars = 0L
+
     private fun cacheDecryptedMessage(messageId: String, decrypted: JSONObject) {
         val id = messageId.trim()
         if (id.isEmpty()) return
         // Вложения лежат внутри как inline data:-URL, поэтому кэш обязан оставаться
-        // щитом от процессора, а не свалкой в памяти.
-        if (decrypted.toString().length > DECRYPTED_CACHE_MAX_ENTRY_CHARS) return
-        synchronized(decryptedMessageCache) { decryptedMessageCache[id] = decrypted }
+        // щитом от процессора, а не свалкой в памяти: держит его общий бюджет с
+        // вытеснением самых старых записей. Раньше был потолок 512 К символов на
+        // запись — любое фото крупнее ~380 КБ не кешировалось никогда и заново
+        // скачивалось и расшифровывалось на каждом обновлении истории (зеркало
+        // Windows native/cache.rs и macOS WebView.swift).
+        val size = decrypted.toString().length
+        if (size > DECRYPTED_CACHE_MAX_ENTRY_CHARS) return
+        synchronized(decryptedMessageCache) {
+            decryptedMessageCache.remove(id)
+            decryptedMessageCacheChars -= decryptedMessageCacheSizes.remove(id) ?: 0
+            val iterator = decryptedMessageCache.keys.iterator()
+            while (iterator.hasNext() &&
+                (decryptedMessageCache.size >= DECRYPTED_CACHE_MAX_ENTRIES ||
+                    decryptedMessageCacheChars + size > DECRYPTED_CACHE_MAX_TOTAL_CHARS)
+            ) {
+                val oldest = iterator.next()
+                iterator.remove()
+                decryptedMessageCacheChars -= decryptedMessageCacheSizes.remove(oldest) ?: 0
+            }
+            decryptedMessageCache[id] = decrypted
+            decryptedMessageCacheSizes[id] = size
+            decryptedMessageCacheChars += size
+        }
     }
 
     private fun decryptKnownToFail(messageId: String, fingerprint: String): Boolean =
@@ -2725,7 +2749,10 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
     private fun forgetDecryptedMessage(messageId: String) {
         val id = messageId.trim()
         if (id.isEmpty()) return
-        synchronized(decryptedMessageCache) { decryptedMessageCache.remove(id) }
+        synchronized(decryptedMessageCache) {
+            decryptedMessageCache.remove(id)
+            decryptedMessageCacheChars -= decryptedMessageCacheSizes.remove(id) ?: 0
+        }
         synchronized(failedDecryptFingerprints) { failedDecryptFingerprints.remove(id) }
     }
 
@@ -3319,7 +3346,10 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
 
         /** Потолки обоих кэшей расшифровки — те же, что у Windows (`native/cache.rs`). */
         private const val DECRYPTED_CACHE_MAX_ENTRIES = 400
-        private const val DECRYPTED_CACHE_MAX_ENTRY_CHARS = 512 * 1024
+        // Inline-вложение — до INLINE_ATTACHMENT_MAX_BYTES (16 МБ) → ~22 М символов base64.
+        private const val DECRYPTED_CACHE_MAX_ENTRY_CHARS = 24 * 1024 * 1024
+        // Общий бюджет (символы JSON; в куче строка Java — до 2 байт на символ).
+        private const val DECRYPTED_CACHE_MAX_TOTAL_CHARS = 48L * 1024 * 1024
 
         /** Потолок файла, присланного кусками: совпадает с лимитом сервера (MAX_UPLOAD_BYTES прода). */
         private const val MAX_STAGED_BYTES = 100L * 1024 * 1024

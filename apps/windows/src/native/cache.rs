@@ -19,33 +19,135 @@ pub(crate) fn in_flight_send_client_ids() -> &'static Mutex<HashSet<String>> {
 // contacts) re-downloaded every archive and re-ran PBKDF2 (210k iterations, ~100ms
 // CPU) per message; volatile fields (reactions, timestamps) are merged from the
 // fresh server record on each pass, so they stay live despite the cache.
-pub(crate) fn decrypted_message_cache() -> &'static Mutex<HashMap<String, Value>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Value>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+//
+// Ограничение — общий бюджет в байтах с вытеснением самых старых записей, а не
+// потолок одной записи. Раньше записи больше 1 МБ (вложения едут внутри как
+// data:-URL, то есть любое фото/видео крупнее ~750 КБ) не кешировались вовсе:
+// такие сообщения скачивались и расшифровывались (PBKDF2 210k) заново на каждом
+// обновлении истории — на каждом переключении чата. Зеркало macOS
+// (WebView.swift, decryptedCacheMaxTotalBytes) и Android (NativeBridge.kt).
+pub(crate) struct DecryptedMessageCache {
+    entries: HashMap<String, (Value, usize)>,
+    order: std::collections::VecDeque<String>,
+    bytes: usize,
+}
+
+impl DecryptedMessageCache {
+    pub(crate) fn get(&self, id: &str) -> Option<&Value> {
+        self.entries.get(id).map(|(value, _)| value)
+    }
+
+    pub(crate) fn remove(&mut self, id: &str) {
+        if let Some((_, size)) = self.entries.remove(id) {
+            self.bytes = self.bytes.saturating_sub(size);
+            self.order.retain(|key| key != id);
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+
+    fn insert(&mut self, id: String, value: Value, size: usize) {
+        self.remove(&id);
+        while !self.order.is_empty()
+            && (self.entries.len() >= DECRYPTED_CACHE_MAX_ENTRIES
+                || self.bytes + size > DECRYPTED_CACHE_MAX_TOTAL_BYTES)
+        {
+            if let Some(oldest) = self.order.pop_front() {
+                if let Some((_, old_size)) = self.entries.remove(&oldest) {
+                    self.bytes = self.bytes.saturating_sub(old_size);
+                }
+            }
+        }
+        self.bytes += size;
+        self.order.push_back(id.clone());
+        self.entries.insert(id, (value, size));
+    }
+}
+
+pub(crate) fn decrypted_message_cache() -> &'static Mutex<DecryptedMessageCache> {
+    static CACHE: OnceLock<Mutex<DecryptedMessageCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(DecryptedMessageCache {
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            bytes: 0,
+        })
+    })
 }
 
 pub(crate) const DECRYPTED_CACHE_MAX_ENTRIES: usize = 2048;
-pub(crate) const DECRYPTED_CACHE_MAX_ENTRY_BYTES: usize = 1024 * 1024;
+/// Потолок одной записи — больше любого сообщения (100 МиБ файлов × 4/3 base64):
+/// он отсекает только мусор, а не обычные вложения.
+pub(crate) const DECRYPTED_CACHE_MAX_ENTRY_BYTES: usize = 160 * 1024 * 1024;
+/// Общий бюджет кеша: при переполнении вытесняются самые старые записи.
+pub(crate) const DECRYPTED_CACHE_MAX_TOTAL_BYTES: usize = 384 * 1024 * 1024;
 /// Ceiling on the keys tried against one archive — see the fallback loop in
 /// `candidate_message_keys`. Kept identical to the macOS shell's
 /// `Coordinator.maxDecryptCandidates`.
 pub(crate) const MAX_DECRYPT_CANDIDATES: usize = 12;
+
+/// Очередь на расшифровку одного сообщения (`process_history_record`): пока одна
+/// задача качает и открывает архив, вторая с тем же id ждёт и потом читает кеш.
+/// Запись в карте живёт, только пока кто-то держит или ждёт очередь.
+fn message_decrypt_turns() -> &'static Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>> {
+    static TURNS: OnceLock<Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    TURNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) struct MessageDecryptTurn {
+    id: String,
+    gate: std::sync::Arc<tokio::sync::Mutex<()>>,
+    _guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl MessageDecryptTurn {
+    pub(crate) async fn acquire(message_id: &str) -> Self {
+        let id = message_id.trim().to_string();
+        let gate = {
+            let mut turns = message_decrypt_turns().lock().unwrap_or_else(|e| e.into_inner());
+            turns
+                .entry(id.clone())
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let guard = gate.clone().lock_owned().await;
+        Self { id, gate, _guard: Some(guard) }
+    }
+}
+
+impl Drop for MessageDecryptTurn {
+    fn drop(&mut self) {
+        // Сначала отпускаем саму очередь, потом убираем запись, если больше никто
+        // её не держит и не ждёт (карта + мы = 2 ссылки).
+        self._guard.take();
+        let mut turns = message_decrypt_turns().lock().unwrap_or_else(|e| e.into_inner());
+        if std::sync::Arc::strong_count(&self.gate) <= 2 {
+            if let Some(current) = turns.get(&self.id) {
+                if std::sync::Arc::ptr_eq(current, &self.gate) {
+                    turns.remove(&self.id);
+                }
+            }
+        }
+    }
+}
 
 pub(crate) fn cache_decrypted_message(message_id: &str, entry: &Value) {
     let id = message_id.trim();
     if id.is_empty() {
         return;
     }
-    // Attachments arrive as inline data URLs — skip oversized payloads so the cache
-    // stays a CPU shield, not a memory sink.
-    if entry.to_string().len() > DECRYPTED_CACHE_MAX_ENTRY_BYTES {
+    // Attachments arrive as inline data URLs; the total byte budget (with eviction of
+    // the oldest entries) keeps the cache a CPU shield, not a memory sink.
+    let size = entry.to_string().len();
+    if size > DECRYPTED_CACHE_MAX_ENTRY_BYTES {
         return;
     }
     if let Ok(mut cache) = decrypted_message_cache().lock() {
-        if cache.len() >= DECRYPTED_CACHE_MAX_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(id.to_string(), entry.clone());
+        cache.insert(id.to_string(), entry.clone(), size);
     }
 }
 
@@ -511,6 +613,67 @@ mod tests {
         let small = serde_json::json!({ "sender": "alice", "text": "hi" });
         cache_decrypted_message("small-id", &small);
         assert_eq!(cached_decrypted_message("small-id"), Some(small));
+    }
+
+    // Сообщение с фото в несколько МБ обязано кешироваться: раньше потолок 1 МБ
+    // на запись отправлял такие на повторную расшифровку при каждом обновлении истории.
+    #[test]
+    fn decrypted_message_cache_keeps_multi_megabyte_attachments() {
+        let photo = serde_json::json!({
+            "sender": "alice",
+            "attachments": [{ "dataUrl": format!("data:image/jpeg;base64,{}", "A".repeat(4 * 1024 * 1024)) }],
+        });
+        cache_decrypted_message("photo-id", &photo);
+        assert!(cached_decrypted_message("photo-id").is_some());
+    }
+
+    #[test]
+    fn decrypt_turn_serialises_same_message_and_cleans_up() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let peak = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut tasks = Vec::new();
+            for _ in 0..4 {
+                let active = active.clone();
+                let peak = peak.clone();
+                tasks.push(tokio::spawn(async move {
+                    let _turn = MessageDecryptTurn::acquire("same-msg").await;
+                    let now = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }));
+            }
+            for task in tasks {
+                task.await.unwrap();
+            }
+            assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 1, "one decrypt per message at a time");
+            // A different id is not blocked by an outstanding turn.
+            let _a = MessageDecryptTurn::acquire("msg-a").await;
+            let _b = tokio::time::timeout(std::time::Duration::from_millis(200), MessageDecryptTurn::acquire("msg-b"))
+                .await
+                .expect("other message not blocked");
+        });
+        assert!(!message_decrypt_turns().lock().unwrap().contains_key("same-msg"), "entry removed");
+    }
+
+    #[test]
+    fn decrypted_message_cache_evicts_oldest_over_byte_budget() {
+        let mut cache = DecryptedMessageCache {
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            bytes: 0,
+        };
+        let chunk = DECRYPTED_CACHE_MAX_TOTAL_BYTES / 3;
+        for id in ["a", "b", "c", "d"] {
+            cache.insert(id.to_string(), Value::Null, chunk);
+        }
+        assert!(cache.get("a").is_none(), "oldest entry evicted");
+        assert!(cache.get("d").is_some());
+        assert!(cache.bytes <= DECRYPTED_CACHE_MAX_TOTAL_BYTES);
+        cache.remove("d");
+        assert_eq!(cache.bytes, chunk * 2);
     }
 
     #[test]
