@@ -58,7 +58,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "server -> target"
-          key: release
+          key: server-release
 
       - name: Build zali_server (release)
         run: cargo build --release --manifest-path server/Cargo.toml -p zali_server

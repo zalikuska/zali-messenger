@@ -77,6 +77,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "core -> target"
+          key: macos-app
 
       # Самоподписанный сертификат — во временную связку раннера и в доверенные для
       # codeSign: иначе `security find-identity -v` его не покажет, и build_app.sh уйдёт в ad-hoc.
@@ -106,12 +107,13 @@ jobs:
         run: ./scripts/build_app.sh
 
       # Именно ditto: он сохраняет симлинки и права, и им же апдейтер распаковывает.
-      # Публикуемое имя — только у бандла, подписанного «ZaliMessenger Local».
+      # Публикуемое имя — только у бандла, подписанного «ZaliMessenger Local» (Authority
+      # codesign печатает лишь с -dvv: с -dv проверка молча считала всё ad-hoc).
       - name: Package .app
         id: pkg
         run: |
           VER=$(sed -n 's/^APP_VERSION="\(.*\)"/\1/p' scripts/build_app.sh)
-          if codesign -dv ZaliMessenger.app 2>&1 | grep -q '^Authority=ZaliMessenger Local'; then
+          if codesign -dvv ZaliMessenger.app 2>&1 | grep -q '^Authority=ZaliMessenger Local'; then
             FILE="ZaliMessenger-$VER.zip"
           else
             FILE="ZaliMessenger-$VER-unsigned.zip"
@@ -158,7 +160,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "apps/windows -> target"
-          key: release
+          key: windows-release
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
@@ -247,6 +249,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "core -> target"
+          key: android
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
@@ -268,22 +271,36 @@ jobs:
           KEYSTORE: ${{ secrets.ANDROID_DEBUG_KEYSTORE }}
           GOOGLE_SERVICES: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON }}
         run: |
-          mkdir -p ~/.android
-          printf '%s' "$KEYSTORE" | base64 --decode > ~/.android/debug.keystore
+          KS="$RUNNER_TEMP/zali-debug.keystore"
+          printf '%s' "$KEYSTORE" | base64 --decode > "$KS"
+          keytool -list -keystore "$KS" -storepass android -alias androiddebugkey >/dev/null
+          echo "ZALI_ANDROID_DEBUG_KEYSTORE=$KS" >> "$GITHUB_ENV"
           printf '%s' "$GOOGLE_SERVICES" > apps/android/app/google-services.json
 
       - name: Assemble APK
         working-directory: apps/android
         run: ./gradlew assembleDebug --no-daemon
 
-      # Без ключа разработчика подпись — одноразовый debug-ключ раннера: апдейтер Android
-      # отвергнет такой APK как «подписанный другим ключом» — имя -unsigned, не для публикации.
+      # Публикуемое имя — только если сертификат APK совпадает с ключом разработчика
+      # (sha256 DER из keystore против apksigner). Иначе — одноразовый debug-ключ раннера:
+      # апдейтер Android отвергнет такой APK как «подписанный другим ключом» (так ушёл 0.2b102).
       - name: Name APK
         id: pkg
         run: |
           VER=$(sed -n 's/^APP_VERSION="\(.*\)"/\1/p' scripts/build_app.sh)
-          if [ "$HAS_SIGNING" = true ]; then FILE="ZaliMessenger-$VER.apk"; else FILE="ZaliMessenger-$VER-unsigned.apk"; fi
-          cp apps/android/app/build/outputs/apk/debug/app-debug.apk "$FILE"
+          APK=apps/android/app/build/outputs/apk/debug/app-debug.apk
+          FILE="ZaliMessenger-$VER-unsigned.apk"
+          if [ "$HAS_SIGNING" = true ]; then
+            APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+            EXPECTED=$(keytool -exportcert -keystore "$ZALI_ANDROID_DEBUG_KEYSTORE" -storepass android -alias androiddebugkey | sha256sum | cut -d' ' -f1)
+            ACTUAL=$("$APKSIGNER" verify --print-certs "$APK" | sed -n 's/.*certificate SHA-256 digest: //p' | sort -u)
+            if [ -n "$EXPECTED" ] && [ "$ACTUAL" = "$EXPECTED" ]; then
+              FILE="ZaliMessenger-$VER.apk"
+            else
+              echo "::error::APK подписан не ключом разработчика (ожидался ${EXPECTED:0:12}, в APK ${ACTUAL:0:12}) — не для публикации"
+            fi
+          fi
+          cp "$APK" "$FILE"
           echo "file=$FILE" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -317,6 +334,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "core -> target"
+          key: ios-sim
 
       - name: Bundle web assets
         run: python3 scripts/bundle_web.py
@@ -362,6 +380,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "core -> target"
+          key: wasm
 
       - name: Install wasm-pack
         run: cargo install wasm-pack --locked

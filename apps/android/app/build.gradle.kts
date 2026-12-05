@@ -29,8 +29,21 @@ android {
         // (MAJOR.MINOR{a|b|r}BUILD) в него не укладывается — считаем как
         // MAJOR*10000 + MINOR*1000 + BUILD: 0.2b33 → 2033. Порядок сохраняется, пока
         // BUILD < 1000, чего с запасом хватает.
-        versionCode = 2102
-        versionName = "0.2b102"
+        versionCode = 2103
+        versionName = "0.2b103"
+    }
+
+    // Ключ подписи — debug.keystore разработчика: им подписаны все установленные копии,
+    // и апдейтер (AppUpdater.kt) не поставит APK, подписанный другим ключом. Локально
+    // Gradle берёт ~/.android/debug.keystore сам; в CI (build.yml) путь задаётся явно —
+    // 0.2b102 собрался на раннере чужим ключом при ключе, разложенном в ~/.android.
+    System.getenv("ZALI_ANDROID_DEBUG_KEYSTORE")?.takeIf { it.isNotBlank() }?.let { path ->
+        signingConfigs.getByName("debug") {
+            storeFile = file(path)
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
 
     buildTypes {

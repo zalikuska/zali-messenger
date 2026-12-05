@@ -83,7 +83,11 @@ Cargo требует строгий SemVer, поэтому `apps/windows/Cargo.t
   «ZaliMessenger Local» (`MACOS_SIGNING_P12`, без него не работают уведомления), Android —
   `debug.keystore` разработчика (`ANDROID_DEBUG_KEYSTORE`, им подписаны все установленные
   копии — иначе апдейтер отвергнет APK) и `google-services.json` (FCM). Windows не
-  подписывается. Завести всё — `scripts/deploy/ci_secrets.sh` (запускает владелец).
+  подписывается. Публикуемое имя артефакт получает только после проверки: macOS —
+  `codesign -dvv` (с `-dv` строки `Authority=` нет — так 0.2b102 ушёл `-unsigned`), Android —
+  сертификат APK (`apksigner`) равен сертификату ключа. Ключ Android Gradle берёт из
+  `ZALI_ANDROID_DEBUG_KEYSTORE`, а не из `~/.android` раннера: 0.2b102 опубликован
+  подписанным ключом раннера и на телефонах не ставился. Завести всё — `scripts/deploy/ci_secrets.sh` (запускает владелец).
 - **Модель доверия.** Пакет подписывает ключ выкладки (`ssh-keygen -Y`, namespace
   `zali-deploy@zalikus`), доставляет отдельный SSH-ключ пользователя `deploy`, которому
   разрешена одна команда (forced command + `ForceCommand` sshd + sudoers `""`). Пакет привязан

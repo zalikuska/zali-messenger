@@ -1,29 +1,31 @@
-# Единый Rust-кеш для всех job'ов ci.yml и build.yml.
+# Единый Rust-кеш для всех job'ов ci.yml, build.yml и server.yml.
 #
-# Вся логика кеша — здесь, а не в каждом job: один shared-key на раннер-ОС
-# (`zali-Linux`, `zali-macOS`, `zali-Windows`), поэтому job'ы одной ОС делят
-# ~/.cargo/registry и git-зависимости, а холодный job берёт кеш соседа по префиксу
-# ключа вместо полной сборки с нуля. Разные наборы Cargo.lock дают разный хеш,
-# так что кеши разных workspace не перезаписывают друг друга.
+# Ключ = zali-<ОС раннера>-<key>. `key` ОБЯЗАТЕЛЕН и должен различать варианты
+# сборки: профиль (debug-тесты / release), цель (host / Android / iOS / wasm) и
+# набор фич. Swatinem при заданном `shared-key` вход `key` игнорирует, поэтому вариант
+# обязан быть внутри shared-key. До 2026-12-05 ключ был один на ОС: release-сборка
+# сервера поднимала кеш debug-тестов, Android — кеш хост-сборки ядра, Windows-release —
+# кеш debug-проверки CI; ключ совпадал целиком («full match»), поэтому Swatinem не
+# сохранял свой кеш («Cache up-to-date») — и каждый прогон собирал 170–390 крейтов
+# с нуля. Job'ы с ОДНИМ вариантом (шарды серверных тестов) делят ключ — это и нужно.
 #
 # Использование (после actions/checkout):
 #   - uses: ./.github/actions/rust-cache
 #     with:
 #       workspaces: "core -> target"
-#       key: release            # опционально: отличает варианты сборки в одной ОС
+#       key: android            # вариант сборки; уникален для профиля/цели/фич
 name: Rust cache (Zali)
-description: Swatinem/rust-cache с общим shared-key на ОС раннера.
+description: Swatinem/rust-cache с ключом по ОС раннера и варианту сборки.
 
 inputs:
   workspaces:
     description: "Список workspace для rust-cache, формат Swatinem: 'path -> target'."
     required: true
   key:
-    description: "Дополнительный суффикс ключа (например, release)."
-    required: false
-    default: ""
+    description: "Вариант сборки (профиль/цель/фичи): server-release, android, wasm, …"
+    required: true
   shared-key:
-    description: "Переопределить общий ключ; по умолчанию zali-<ОС раннера>."
+    description: "Переопределить ключ целиком; по умолчанию zali-<ОС раннера>-<key>."
     required: false
     default: ""
 
@@ -33,5 +35,4 @@ runs:
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         workspaces: ${{ inputs.workspaces }}
-        key: ${{ inputs.key }}
-        shared-key: ${{ inputs.shared-key != '' && inputs.shared-key || format('zali-{0}', runner.os) }}
+        shared-key: ${{ inputs.shared-key != '' && inputs.shared-key || format('zali-{0}-{1}', runner.os, inputs.key) }}
