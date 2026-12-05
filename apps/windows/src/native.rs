@@ -35,6 +35,7 @@ pub(crate) mod media;
 pub(crate) mod control;
 mod history_delta;
 mod messages;
+pub(crate) mod playback;
 pub(crate) use messages::*;
 mod transport;
 pub(crate) use transport::*;
@@ -100,7 +101,7 @@ const BRIDGE_PROTOCOL_JSON: &str = include_str!("../../../web/bridge_protocol.js
 // `version`, which must stay strict SemVer for Cargo itself and no longer tracks
 // this value 1:1. Bump this — and the mirror in scripts/build_app.sh's
 // APP_VERSION — on every release published via POST /api/version.
-const APP_DISPLAY_VERSION: &str = "0.2b104";
+const APP_DISPLAY_VERSION: &str = "0.2b105";
 
 include!(concat!(env!("OUT_DIR"), "/bridge_protocol.rs"));
 
@@ -377,6 +378,9 @@ struct NativeCapabilities {
     download_attachment: bool,
     /// Крупные вложения по нажатию (DOWNLOAD_MESSAGE_ATTACHMENT): архив на диск, не строкой.
     download_message_attachment: bool,
+    /// Видео из сообщения играет в приложении: DOWNLOAD_MESSAGE_ATTACHMENT с режимом `play`
+    /// отдаёт адрес `/media/<токен>` (playback.rs), а не сохраняет файл.
+    play_message_attachment: bool,
     open_external_url: bool,
     server_history: bool,
     /// Догрузка старее окна переписки по прокрутке (LOAD_OLDER_HISTORY).
@@ -457,6 +461,7 @@ impl Default for NativeCapabilities {
             appearance: true,
             download_attachment: true,
             download_message_attachment: true,
+            play_message_attachment: cfg!(target_os = "windows"),
             open_external_url: true,
             server_history: true,
             older_history: true,

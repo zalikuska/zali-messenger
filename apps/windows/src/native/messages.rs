@@ -17,6 +17,7 @@ use zali_messenger_core::{zali_bus_dispatch, zali_bus_free_string};
 
 use crate::native::history_delta::HistoryDelta;
 use crate::native::history_delta;
+use crate::native::playback;
 use crate::native::{
     cache_decrypted_message, cached_decrypted_message, candidate_keys_fingerprint, MessageDecryptTurn,
     candidate_message_keys, decrypt_known_to_fail, dispatch_ui_event, forget_decrypted_message,
@@ -896,6 +897,31 @@ pub(crate) async fn download_message_attachment(
 ) {
     let progress = (!request.request_id.is_empty())
         .then(|| TransferProgress::download(proxy.clone(), request.request_id.clone()));
+    if request.mode == playback::MODE {
+        let result = prepare_playback(session, &keys, &request, progress).await;
+        if request.request_id.is_empty() {
+            if let Err(error) = &result {
+                trace(format!("DOWNLOAD_MESSAGE_ATTACHMENT play failed name={} err={}", request.name, error));
+            }
+            return;
+        }
+        let response = match result {
+            Ok((url, mime)) => {
+                trace(format!("DOWNLOAD_MESSAGE_ATTACHMENT play ready name={}", request.name));
+                json!({
+                    "requestId": request.request_id,
+                    "ok": true,
+                    "data": { "url": url, "name": request.name, "mimeType": mime },
+                })
+            }
+            Err(error) => {
+                trace(format!("DOWNLOAD_MESSAGE_ATTACHMENT play failed name={} err={}", request.name, error));
+                json!({ "requestId": request.request_id, "ok": false, "error": error })
+            }
+        };
+        dispatch_ui_event(&proxy, UiBusEvent::NativeResponse, response);
+        return;
+    }
     let result = fetch_and_save_attachment(session, &keys, &request, progress).await;
     if request.request_id.is_empty() {
         if let Err(error) = &result {
@@ -924,12 +950,71 @@ pub(crate) async fn download_message_attachment(
     dispatch_ui_event(&proxy, UiBusEvent::NativeResponse, response);
 }
 
+/// Вложение, уже расшифрованное и распакованное во временный каталог. Каталог и архив
+/// удаляются вместе с объектом, поэтому `source` нужно использовать, пока он жив.
+struct Extracted {
+    source: PathBuf,
+    name: String,
+    mime: String,
+    _cleanup: ScratchCleanup,
+}
+
+/// Ключ кеша воспроизведения: одно вложение одного сообщения — один файл.
+fn playback_key(request: &AttachmentRequest) -> String {
+    let file = if request.archive_path.is_empty() { request.name.as_str() } else { request.archive_path.as_str() };
+    format!("{}|{}", request.message_id, file)
+}
+
+/// Видео по нажатию: уже расшифрованное возвращается сразу, иначе архив качается и переносится
+/// в кеш. Ответ — адрес `/media/<токен>` на origin оболочки и MIME (см. playback.rs).
+async fn prepare_playback(
+    session: ApiSession,
+    keys: &[String],
+    request: &AttachmentRequest,
+    progress: Option<TransferProgress>,
+) -> Result<(String, String), String> {
+    let key = playback_key(request);
+    if let Some(hit) = playback::existing(&key) {
+        return Ok(hit);
+    }
+    let extracted = extract_attachment(session, keys, request, progress).await?;
+    let mime = extracted.mime.clone();
+    let mime_for_cache = mime.clone();
+    let url = tokio::task::spawn_blocking(move || {
+        let adopted = playback::adopt(&extracted.source, &key, &mime_for_cache);
+        drop(extracted);
+        adopted
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok((url, mime))
+}
+
 async fn fetch_and_save_attachment(
     session: ApiSession,
     keys: &[String],
     request: &AttachmentRequest,
     progress: Option<TransferProgress>,
 ) -> Result<SavedAttachment, String> {
+    let extracted = extract_attachment(session, keys, request, progress).await?;
+    let mode = request.mode.clone();
+    let folder = request.folder.clone();
+    // Модальный диалог «Сохранить как…» — в пуле блокирующих задач, не в потоке рантайма.
+    tokio::task::spawn_blocking(move || {
+        let saved = save_attachment_file(&extracted.source, &extracted.name, &mode, &folder);
+        drop(extracted);
+        saved
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+async fn extract_attachment(
+    session: ApiSession,
+    keys: &[String],
+    request: &AttachmentRequest,
+    progress: Option<TransferProgress>,
+) -> Result<Extracted, String> {
     let file_url = retry_with_backoff(
         &format!("download_message_attachment id={}", request.message_id),
         3,
@@ -983,12 +1068,12 @@ async fn fetch_and_save_attachment(
         return Err("Файл не найден в сообщении".to_string());
     }
     let name = attachment.get("name").and_then(Value::as_str).unwrap_or(&request.name).to_string();
-    let mode = request.mode.clone();
-    let folder = request.folder.clone();
-    // Модальный диалог «Сохранить как…» — в пуле блокирующих задач, не в потоке рантайма.
-    tokio::task::spawn_blocking(move || save_attachment_file(&source, &name, &mode, &folder))
-        .await
-        .map_err(|e| e.to_string())?
+    let mime = attachment
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    Ok(Extracted { source, name, mime, _cleanup })
 }
 
 pub(crate) async fn process_history_record(

@@ -720,6 +720,8 @@ fn main() -> wry::Result<()> {
     init_logging();
     install_crash_logging();
     info!("Zali Messenger starting...");
+    // Кеш видео из прошлого запуска: токены в памяти не сохраняются, файлы не нужны.
+    native::playback::clear_cache();
     #[cfg(target_os = "windows")]
     ensure_single_instance_or_focus_existing();
     #[cfg(target_os = "windows")]
@@ -868,6 +870,14 @@ fn main() -> wry::Result<()> {
         .with_devtools(true)
         .with_custom_protocol("zali".into(), move |request| {
             let path = request.uri().path().trim_start_matches('/');
+            // Видео из сообщения (playback.rs): `/media/<токен>` на том же origin, с Range.
+            if let Some(token) = path.strip_prefix(native::playback::PATH_PREFIX) {
+                let range = request
+                    .headers()
+                    .get(wry::http::header::RANGE)
+                    .and_then(|value| value.to_str().ok());
+                return native::playback::respond(token, range);
+            }
             response_for_asset(path)
         })
         .with_url("zali://localhost/index.html")?

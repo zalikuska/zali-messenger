@@ -201,18 +201,26 @@ ZaliMixin(ZaliInterface, class {
         const requestId = `dl-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 10)}`;
         if (!this._transferCards) this._transferCards = new Map();
         this._transferCards.set(requestId, card);
+        const base = {
+            requestId,
+            messageId: String(msg.id),
+            sender,
+            receiver,
+            serverId,
+            channelId,
+            archivePath: card.getAttribute('data-attachment-path') || '',
+            name,
+            size: Number(card.getAttribute('data-attachment-size') || 0),
+        };
         try {
+            // Видео там, где оболочка умеет его проигрывать (Windows): карточка становится плеером,
+            // файл на диск не пишется. Остальные случаи — прежнее сохранение.
+            if (this.nativeSupports('playMessageAttachment') && /^video\//i.test(card.getAttribute('data-attachment-mime') || '')) {
+                return await this.playMessageAttachment(card, base);
+            }
             return await this.runNativeDownload((mode, prefs) => ({
                 type: NativeMessageTypes.DOWNLOAD_MESSAGE_ATTACHMENT,
-                requestId,
-                messageId: String(msg.id),
-                sender,
-                receiver,
-                serverId,
-                channelId,
-                archivePath: card.getAttribute('data-attachment-path') || '',
-                name,
-                size: Number(card.getAttribute('data-attachment-size') || 0),
+                ...base,
                 mode,
                 folder: prefs.folder,
             }), name, card);
@@ -222,6 +230,38 @@ ZaliMixin(ZaliInterface, class {
             card.classList.remove('is-loading');
             if (label) label.textContent = previousLabel;
         }
+    }
+
+    /**
+     * Видео из сообщения: оболочка расшифровывает его в свой кеш и отдаёт адрес на собственном
+     * origin (`/media/…`, Range). Карточка заменяется плеером; при повторном нажатии файл уже в кеше.
+     */
+    async playMessageAttachment(card, base) {
+        const res = await this.requestNativeAction({
+            type: NativeMessageTypes.DOWNLOAD_MESSAGE_ATTACHMENT,
+            ...base,
+            mode: 'play',
+            folder: '',
+        }, ZALI_DOWNLOAD_TIMEOUT_MS);
+        const data = res?.data || {};
+        const url = String(data.url || '');
+        if (!url.startsWith('/media/')) {
+            throw new Error('Видео не открылось');
+        }
+        const attachment = this.normalizeAttachment({
+            name: data.name || base.name,
+            mimeType: data.mimeType || '',
+            kind: 'video',
+            size: base.size,
+            dataUrl: url,
+        });
+        const holder = document.createElement('template');
+        holder.innerHTML = this.renderAttachmentPreview(attachment).trim();
+        const node = holder.content.firstElementChild;
+        if (!node) return false;
+        if (card.isConnected) card.replaceWith(node);
+        node.querySelector('video')?.play()?.catch?.(() => {});
+        return true;
     }
 
     /** Ход скачивания вложения: кольцо на иконке карточки. Без известного размера кольца нет. */
