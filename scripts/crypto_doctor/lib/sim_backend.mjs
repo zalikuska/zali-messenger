@@ -6,6 +6,9 @@
 //   key envelopes                    POST /api/key-envelopes  (sealed per recipient device)
 //                                    GET  /api/key-envelopes?deviceId=…
 //   cloud vault                      GET/POST /api/vault/events
+//   server/src/account_keys.rs       GET  /api/users/:user/account-keys
+//                                    GET/PUT /api/account/key-bundle (revision CAS)
+//                                    v4: recipientDeviceId='account', sender 'account:<user>'
 //
 // The server never sees key material: envelopes are opaque ciphertext and the
 // registry stores only a SHA-256 fingerprint. The harness asserts that too.
@@ -17,6 +20,8 @@ export class SimBackend {
         this.envelopes = [];             // { recipient, recipientDeviceId, scope, encryptedKey, senderDeviceId }
         this.registry = new Map();       // canonical scope -> { keyId, claimedBy, claimedDeviceId }
         this.vault = [];                 // opaque encrypted vault events
+        this.accountKeys = new Map();    // owner -> [{ version, publicKey }]
+        this.accountBundles = new Map(); // owner -> { revision, keyVersion, bundle, wrapVault, wrapRecovery }
         this.republishRequests = [];
         this.serverMembers = new Map();  // serverId -> Set<username>
         this.calls = [];
@@ -128,10 +133,62 @@ export class SimBackend {
             return this._res(503, 'simulated backend failure');
         }
 
+        if (rawPath === '/api/time') {
+            // clockOffsetMs — «сервер» живёт в другом времени, чем устройство.
+            return this._res(200, { now: Date.now() + (this.opts.clockOffsetMs || 0) });
+        }
         if (rawPath.endsWith('/devices') && rawPath.startsWith('/api/users/')) {
             const who = decodeURIComponent(rawPath.slice('/api/users/'.length, -'/devices'.length));
             const rec = this.users.get(String(who).toLowerCase());
             return this._res(200, rec ? [...rec.devices.values()] : []);
+        }
+
+        if (rawPath === '/api/auth/params' && method === 'GET') {
+            // Как auth_params: схема и соль аккаунта; без записи — 404 «старый сервер».
+            const params = this.authParams?.[String(query.get('username') || '').toLowerCase()];
+            return params ? this._res(200, params) : this._res(404, 'unmodelled');
+        }
+
+        if (rawPath.endsWith('/account-keys') && rawPath.startsWith('/api/users/') && method === 'GET') {
+            const who = decodeURIComponent(rawPath.slice('/api/users/'.length, -'/account-keys'.length)).toLowerCase();
+            const keys = this.accountKeys.get(who) || [];
+            return this._res(200, { owner: who, keys: keys.map(k => ({ version: k.version, publicKey: k.publicKey })) });
+        }
+
+        if (rawPath === '/api/account/key-bundle' && method === 'GET') {
+            const row = this.accountBundles.get(String(caller).toLowerCase());
+            return this._res(200, row ? { ...row } : { revision: 0 });
+        }
+
+        if (rawPath === '/api/account/key-bundle' && method === 'PUT') {
+            // Те же правила, что store_account_key_bundle: новая версия = max+1,
+            // запись — только по совпавшей ревизии.
+            const owner = String(caller).toLowerCase();
+            const row = this.accountBundles.get(owner);
+            const expected = Number(body?.expectedRevision || 0);
+            if ((row?.revision || 0) !== expected) return this._res(409, 'revision conflict');
+            const keys = this.accountKeys.get(owner) || [];
+            if (body?.publicKey) {
+                const version = Number(body.publicKey.version);
+                const max = keys.reduce((m, k) => Math.max(m, k.version), 0);
+                if (version !== max + 1 || !body.bundle || !body.wrapVault) return this._res(400, 'bad account key');
+                keys.push({ version, publicKey: body.publicKey });
+                this.accountKeys.set(owner, keys);
+            } else if (!row) {
+                // Как server/src/account_keys.rs: связка без ключа аккаунта на первой записи
+                // отклоняется 400. Без этой проверки ниже row.keyVersion давал TypeError.
+                return this._res(400, 'Связка без ключа аккаунта');
+            }
+            const wrapRecovery = body?.wrapRecovery === '-' ? null : (body?.wrapRecovery ?? row?.wrapRecovery ?? null);
+            const next = {
+                revision: (row?.revision || 0) + 1,
+                keyVersion: body?.publicKey ? Number(body.publicKey.version) : row.keyVersion,
+                bundle: body?.bundle ?? row.bundle,
+                wrapVault: body?.wrapVault ?? row.wrapVault,
+                wrapRecovery,
+            };
+            this.accountBundles.set(owner, next);
+            return this._res(200, { revision: next.revision, keyVersion: next.keyVersion });
         }
 
         if (rawPath === '/api/key-envelopes' && method === 'POST') {
@@ -151,7 +208,13 @@ export class SimBackend {
             // answering a republish request with all of them delivered only the last.
             const recipient = String(body.recipient || '').toLowerCase();
             const recipientDeviceId = String(body.recipientDeviceId || '');
-            const senderDeviceId = String(body.senderDeviceId || '');
+            if (recipientDeviceId === 'account' && !(this.accountKeys.get(recipient) || []).length) {
+                return this._res(400, 'recipient has no account key');
+            }
+            // Как devices.rs: конверт аккаунту — от аккаунта отправителя, а не от устройства.
+            const senderDeviceId = recipientDeviceId === 'account'
+                ? `account:${String(caller).toLowerCase()}`
+                : String(body.senderDeviceId || '');
             const keyId = String(body.keyId || '');
             const existing = this.envelopes.find(e => e.recipient === recipient
                 && e.scope === scope
@@ -182,8 +245,10 @@ export class SimBackend {
 
         if (rawPath === '/api/key-envelopes' && method === 'GET') {
             const wanted = String(query.get('deviceId') || deviceId || '');
+            const withAccount = query.get('account') === '1';
             const rows = this.envelopes.filter(e =>
-                e.recipient === String(caller).toLowerCase() && e.recipientDeviceId === wanted);
+                e.recipient === String(caller).toLowerCase()
+                && (e.recipientDeviceId === wanted || (withAccount && e.recipientDeviceId === 'account')));
             // envelopeId/createdAt are part of the real response and the client keys a
             // "already opened this exact row" memo on the pair. Omitting them here made
             // every row look identical to that memo, which is how a fragile version of

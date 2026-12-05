@@ -85,8 +85,45 @@ fn path_problem(path: &str) -> Option<&'static str> {
         {
             return Some("недопустимые символы в пути");
         }
+        // Те же правила, что у Windows-шелла (apps/windows/src/native/addons.rs): иначе
+        // аддон публикуется, а установить его на Windows нельзя.
+        if segment.ends_with('.') {
+            return Some("имя заканчивается точкой");
+        }
+        if reserved_windows_name(segment) {
+            return Some("имя, зарезервированное в Windows");
+        }
     }
     None
+}
+
+/// CON, NUL, COM0–9, LPT0–9 и т.п. — с расширением или без, без учёта регистра.
+/// Совпадает с reserved_windows_name() в apps/windows/src/native/addons.rs.
+fn reserved_windows_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or("").to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit())
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::path_problem;
+
+    #[test]
+    fn rejects_what_windows_rejects() {
+        for bad in ["CON.js", "nul", "aux.txt", "lpt1.x", "COM0", "com9.json", "a/prn", "file.", "dir./x.js"] {
+            assert!(path_problem(bad).is_some(), "должно отвергаться: {bad}");
+        }
+    }
+
+    #[test]
+    fn accepts_ordinary_names() {
+        for ok in ["main.js", "console.js", "lpt10.js", "com.js.map", "bin/CONNECT.png", "ab-c_d.e"] {
+            assert!(path_problem(ok).is_none(), "должно приниматься: {ok}");
+        }
+    }
 }
 
 struct Reader<'a> {

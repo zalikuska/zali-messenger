@@ -36,9 +36,30 @@ ZaliMixin(ZaliInterface, class {
         return clean.slice(dot + 1).toUpperCase().slice(0, 4);
     }
 
+    // Категория файла по расширению — для цветной иконки (renderFileIcon). Цвет и глиф
+    // у категории свои, как в файловых менеджерах: PDF красный, текст Word синий,
+    // таблица зелёная — тип читается с одного взгляда, до имени файла.
+    fileIconCategory(name) {
+        const clean = String(name || '').trim().toLowerCase();
+        const dot = clean.lastIndexOf('.');
+        const ext = dot > 0 ? clean.slice(dot + 1) : '';
+        if (!ext) return 'file';
+        const groups = ZaliInterface.FILE_ICON_GROUPS;
+        for (const key of Object.keys(groups)) {
+            if (groups[key].includes(ext)) return key;
+        }
+        return 'file';
+    }
+
     renderFileIcon(name) {
         const ext = this.fileExtensionLabel(name);
-        return `<span class="file-icon" aria-hidden="true">${ext ? this.esc(ext) : ''}</span>`;
+        const category = this.fileIconCategory(name);
+        const glyph = ZaliInterface.FILE_ICON_GLYPHS[category] || ZaliInterface.FILE_ICON_GLYPHS.file;
+        const nudge = ZaliInterface.FILE_ICON_NUDGE[category];
+        const nudged = nudge ? `<g transform="translate(${Number(nudge[0])} ${Number(nudge[1])})">${glyph}</g>` : glyph;
+        return `<span class="file-icon file-icon-${this.esc(category)}" aria-hidden="true"${ext ? ` data-ext="${this.esc(ext)}"` : ''}>`
+            + `<svg class="file-icon-glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" focusable="false">${nudged}</svg>`
+            + '</span>';
     }
 
     // The URL an attachment is RENDERED with. A `data:` URL is swapped for a
@@ -814,9 +835,18 @@ ZaliMixin(ZaliInterface, class {
             // Обычное видео играет на месте; в просмотр на весь экран (media_viewer.js) его
             // открывает отдельная кнопка — клик по самому ролику у него play/pause. GIF-ролик
             // без панели открывается кликом по нему, как GIF-картинка.
-            const expandBtn = !compact && !gifLike
-                ? '<button type="button" class="media-expand" data-media-expand aria-label="Открыть в просмотре" title="Открыть в просмотре"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7"/></svg></button>'
-                : '';
+            // Обычное видео в ленте — свой плеер (video_player.js) вместо системной панели.
+            if (!compact && !gifLike) {
+                return this.renderVideoPlayer({
+                    src,
+                    name: attachment.name,
+                    shellClass,
+                    shellStyle,
+                    videoClass: 'media media-video',
+                    videoAttrs: videoSizeAttrs,
+                });
+            }
+            const expandBtn = '';
             return `<div class="${shellClass}"${shellStyle}>
                 <video class="media media-video${compact ? ' compact' : ''}${gifLike ? ' media-gif-like' : ''}" data-gif-like="${gifLike ? '1' : '0'}" data-name="${this.esc(attachment.name)}" src="${this.esc(src)}"${videoSizeAttrs}${showControls ? ' controls' : ''}${gifPlayback} playsinline preload="${gifLike ? 'auto' : 'metadata'}"></video>${expandBtn}
             </div>`;
@@ -858,6 +888,8 @@ ZaliMixin(ZaliInterface, class {
         // that can still play inline rather than falling back to a download link.
         if (attachment.kind === 'audio' || (attachment.mimeType || '').startsWith('audio/')) {
             const sizeLabel = this.formatFileSize(attachment.size);
+            // В ленте — свой плеер (media_player.js); в черновике — системный, как был.
+            if (!compact) return this.renderAudioPlayer({ src, name: attachment.name, size: sizeLabel });
             return `<div class="media-audio${compact ? ' compact' : ''}">
                 <audio class="media-audio-player" controls preload="metadata" src="${this.esc(src)}"></audio>
                 <div class="media-audio-meta">
@@ -871,7 +903,9 @@ ZaliMixin(ZaliInterface, class {
         // carrying the extension stands in for one, same idea as Telegram/Slack's
         // file glyphs, so the type is readable at a glance instead of only in the
         // filename text.
-        const sizeLabel = this.formatFileSize(attachment.size);
+        // Расширение — в строке под именем, а не в иконке: «PDF · 117 KB».
+        const extLabel = this.fileExtensionLabel(attachment.name);
+        const sizeLabel = [extLabel, this.formatFileSize(attachment.size)].filter(Boolean).join(' · ');
         const fileIcon = this.renderFileIcon(attachment.name);
         if (compact) {
             // No name here: this is only ever used by the draft-attachment
@@ -893,6 +927,63 @@ ZaliMixin(ZaliInterface, class {
         </a>`;
     }
 });
+
+// Расширения по категориям иконки файла (fileIconCategory). Порядок важен только для
+// расширений, которых нет в двух группах сразу, — таких нет.
+ZaliInterface.FILE_ICON_GROUPS = {
+    pdf: ['pdf'],
+    doc: ['doc', 'docx', 'odt', 'rtf', 'pages', 'wpd'],
+    sheet: ['xls', 'xlsx', 'xlsm', 'ods', 'csv', 'tsv', 'numbers'],
+    slides: ['ppt', 'pptx', 'odp', 'key'],
+    archive: ['zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'zst', 'lz', 'cab', 'iso'],
+    audio: ['mp3', 'wav', 'ogg', 'oga', 'opus', 'flac', 'm4a', 'aac', 'wma', 'aiff', 'mid', 'midi'],
+    video: ['mp4', 'mov', 'webm', 'mkv', 'avi', 'm4v', 'wmv', 'flv', '3gp', 'mpg', 'mpeg'],
+    image: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'heic', 'heif', 'bmp', 'tif', 'tiff', 'svg', 'ico', 'psd', 'ai', 'raw', 'avif', 'fig', 'sketch'],
+    code: ['js', 'mjs', 'ts', 'tsx', 'jsx', 'py', 'rs', 'swift', 'kt', 'java', 'c', 'h', 'cpp', 'hpp', 'cc', 'cs', 'go', 'rb', 'php', 'sh', 'bash', 'zsh', 'ps1', 'bat', 'lua', 'sql', 'json', 'xml', 'yml', 'yaml', 'toml', 'ini', 'html', 'htm', 'css', 'scss', 'vue', 'dart', 'r', 'pl', 'gradle', 'cmake', 'make', 'ipynb'],
+    text: ['txt', 'md', 'log', 'nfo', 'srt', 'vtt', 'tex', 'conf', 'cfg'],
+    app: ['exe', 'msi', 'apk', 'aab', 'dmg', 'pkg', 'app', 'deb', 'rpm', 'appimage', 'ipa', 'jar', 'dll', 'so', 'dylib', 'bin'],
+    book: ['epub', 'fb2', 'mobi', 'azw', 'azw3', 'djvu', 'cbz', 'cbr'],
+    font: ['ttf', 'otf', 'woff', 'woff2', 'eot'],
+    secure: ['pem', 'crt', 'cer', 'der', 'p12', 'pfx', 'gpg', 'asc', 'sig', 'kdbx', 'ovpn', 'pub'],
+    contact: ['vcf', 'ics'],
+    torrent: ['torrent', 'magnet'],
+    // Свой формат — знак логотипа (brand/logo), а не коробка архива: это переписка, а не просто сжатые файлы.
+    zali: ['zali'],
+    model: ['stl', 'obj', 'fbx', 'blend', 'gltf', 'glb', '3mf', 'step', 'stp', 'dwg', 'dxf'],
+};
+
+// Глифы иконок: сетка 24, обводка currentColor 1.8, круглые концы. Все вписаны в одно
+// поле ~16×18 по центру (12, 12): документы — лист с загнутым углом, у каждого типа свой
+// знак на листе или свой предмет. Расширение не рисуется в иконке — оно в строке под
+// именем («PDF · 117 KB»): текст разной длины в квадрате 44 ломал компоновку.
+ZaliInterface.FILE_ICON_GLYPHS = {
+    file: '<path d="M14 3H7.5A1.5 1.5 0 0 0 6 4.5v15A1.5 1.5 0 0 0 7.5 21h9a1.5 1.5 0 0 0 1.5-1.5V7z"/><path d="M14 3v4h4"/>',
+    pdf: '<path d="M14 3H7.5A1.5 1.5 0 0 0 6 4.5v15A1.5 1.5 0 0 0 7.5 21h9a1.5 1.5 0 0 0 1.5-1.5V7z"/><path d="M14 3v4h4"/><path d="M9.2 17.5 12 10.5l2.8 7M10.2 15.2h3.6"/>',
+    doc: '<path d="M14 3H7.5A1.5 1.5 0 0 0 6 4.5v15A1.5 1.5 0 0 0 7.5 21h9a1.5 1.5 0 0 0 1.5-1.5V7z"/><path d="M14 3v4h4"/><path d="M9 11.5h6M9 14.5h6M9 17.5h3.5"/>',
+    text: '<path d="M14 3H7.5A1.5 1.5 0 0 0 6 4.5v15A1.5 1.5 0 0 0 7.5 21h9a1.5 1.5 0 0 0 1.5-1.5V7z"/><path d="M14 3v4h4"/><path d="M9 12.5h6M9 15.5h4"/>',
+    sheet: '<rect x="4.5" y="4.5" width="15" height="15" rx="2.5"/><path d="M4.5 9.5h15M4.5 14.5h15M10 9.5v10"/>',
+    slides: '<rect x="3.5" y="4.5" width="17" height="11.5" rx="2"/><path d="M12 16v3.5M8.5 19.5h7"/><path d="M8 12.5l2.5-2.5 2 2 3.5-3.5"/>',
+    archive: '<rect x="4" y="4.5" width="16" height="4.5" rx="1.2"/><path d="M5.5 9v9a1.5 1.5 0 0 0 1.5 1.5h10a1.5 1.5 0 0 0 1.5-1.5V9"/><path d="M10 13h4"/>',
+    audio: '<path d="M9.5 17.5V6.5l9-2v11"/><circle cx="7.3" cy="17.5" r="2.2"/><circle cx="16.3" cy="15.5" r="2.2"/>',
+    video: '<rect x="3.5" y="5.5" width="17" height="13" rx="2.5"/><path d="M10.5 9.4v5.2l4.2-2.6z" fill="currentColor"/>',
+    image: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="9.5" r="1.6"/><path d="M4 17.5l4.8-4.3 3.4 3 3-2.6 4.8 4.2"/>',
+    code: '<path d="M8.5 7.5 4 12l4.5 4.5M15.5 7.5 20 12l-4.5 4.5M13.3 5.5l-2.6 13"/>',
+    app: '<rect x="4.5" y="4.5" width="6.2" height="6.2" rx="1.8"/><rect x="13.3" y="4.5" width="6.2" height="6.2" rx="1.8"/><rect x="4.5" y="13.3" width="6.2" height="6.2" rx="1.8"/><rect x="13.3" y="13.3" width="6.2" height="6.2" rx="1.8"/>',
+    book: '<path d="M5 5.5c2.5-1.3 5-1.3 7 .5 2-1.8 4.5-1.8 7-.5v13c-2.5-1.3-5-1.3-7 .5-2-1.8-4.5-1.8-7-.5z"/><path d="M12 6v13"/>',
+    font: '<path d="M4 18.5 8.5 6l4.5 12.5M5.7 14h5.6"/><path d="M19.5 11.5v7M19.5 13.5c-.4-1.3-1.4-2-2.6-2-1.6 0-2.9 1.5-2.9 3.5s1.3 3.5 2.9 3.5c1.2 0 2.2-.7 2.6-2"/>',
+    secure: '<rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5M12 14.5v2"/>',
+    contact: '<rect x="4" y="4.5" width="16" height="15" rx="2.5"/><circle cx="12" cy="10.5" r="2.5"/><path d="M7.5 17c.8-1.8 2.5-2.8 4.5-2.8s3.7 1 4.5 2.8"/>',
+    torrent: '<path d="M12 4v10.5M7.5 10.5 12 15l4.5-4.5"/><path d="M5 19.5h14"/>',
+    model: '<path d="M12 3.5 19.5 7.5v9L12 20.5 4.5 16.5v-9z"/><path d="M4.5 7.5 12 11.5l7.5-4M12 11.5v9"/>',
+    // Свой формат: тот же лист, что у pdf/doc/text, и на нём Z логотипа — как «A» у PDF.
+    zali: '<path d="M14 3H7.5A1.5 1.5 0 0 0 6 4.5v15A1.5 1.5 0 0 0 7.5 21h9a1.5 1.5 0 0 0 1.5-1.5V7z"/><path d="M14 3v4h4"/><path d="M9.3 11h5.4l-5.4 6.5h5.4"/>',
+};
+
+// Оптическая поправка значков (сетка 24): рамка каждого — по центру, но «вес» нарисованного
+// у части смещён (черта под стрелкой, тяжёлый низ замка, головки нот), и на глаз они
+// сидели не по центру квадрата. Сдвиг — 60 % от смещения центра масс штриха
+// (полный сдвиг перекомпенсирует); меньше 0,3 — не трогаем.
+ZaliInterface.FILE_ICON_NUDGE = { pdf: [0, -0.2], doc: [0, -0.2], zali: [0, -0.2], slides: [0, 0.3], archive: [0, 0.5], audio: [-0.5, -0.3], image: [0.2, -0.2], font: [0, -1.0], secure: [0, -0.8], torrent: [0, -1.3] };
 
 // Потолок одного сообщения совпадает с MAX_UPLOAD_BYTES прода (100 МиБ). Резерв — на
 // JSON-метаданные, шифрование и multipart-обвязку поверх самих байтов файлов.

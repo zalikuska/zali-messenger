@@ -313,15 +313,31 @@ ZaliMixin(ZaliInterface, class {
         return new Uint8Array(buf);
     }
 
+    // Байты для упаковки и сам Blob — из одного fetch. Blob потом уходит в IndexedDB как
+    // есть: у blob:-ссылки его данные уже лежат в хранилище браузера, и вторая копия
+    // вложения в куче JS (new Blob([bytes])) не нужна.
+    async dataUrlToBlobAndBytes(dataUrl) {
+        const res = await fetch(dataUrl);
+        const blob = await res.blob();
+        return { blob, bytes: new Uint8Array(await blob.arrayBuffer()) };
+    }
+
     async browserSendMessage({ text, key, keyVersion, sender, receiver, serverId, channelId, clientId, attachments, reply, call }) {
         if (!key || !receiver) return false;
         if (!(await this.wasmAvailable())) return false;
 
         const wasmAttachments = [];
-        for (const att of (attachments || [])) {
+        // Позиция каждого упакованного вложения в msg.attachments: вложение без dataUrl
+        // пропускается, и индекс в архиве может разойтись с индексом в ленте, а ключ
+        // IndexedDB (attachmentStorageKey) строится по индексу в ленте.
+        const wasmSourceIndex = [];
+        const wasmSourceBlob = [];
+        for (const [sourceIndex, att] of (attachments || []).entries()) {
             if (!att?.dataUrl) continue;
             try {
-                const bytes = await this.dataUrlToBytes(att.dataUrl);
+                const { blob, bytes } = await this.dataUrlToBlobAndBytes(att.dataUrl);
+                wasmSourceIndex.push(sourceIndex);
+                wasmSourceBlob.push(blob);
                 wasmAttachments.push({
                     name: att.name || 'attachment',
                     archivePath: `attachments/${att.name || 'attachment'}`,
@@ -353,7 +369,37 @@ ZaliMixin(ZaliInterface, class {
             method: 'POST',
             body: formData,
         });
-        return res.ok;
+        // 413 — тело больше MAX_UPLOAD_BYTES сервера (server/src/messages.rs): причину
+        // показываем человеку, а не оставляем немым «не отправилось».
+        // Outbox повторяет неудачную отправку каждые ~2 с — тост один раз на сообщение.
+        if (!this._uploadTooLargeWarned) this._uploadTooLargeWarned = new Set();
+        if (res.status === 413 && !this._uploadTooLargeWarned.has(clientId || '')) {
+            this._uploadTooLargeWarned.add(clientId || '');
+            this.showToast?.({
+                title: 'Вложения слишком большие',
+                text: 'Сервер не принимает вложения такого размера. Уменьшите файлы или отправьте их отдельными сообщениями.',
+                tone: 'error',
+            });
+        }
+        if (!res.ok) return false;
+        // Свои вложения тоже уходят в IndexedDB: после перезагрузки restoreBrowserAttachmentBytes
+        // ищет их по id сервера, позиции и имени — тем же ключом, что и входящие (см. handleIncomingBrowserMessage).
+        if (!this.hasNativeBridge() && window.ZaliAttachmentStore && wasmAttachments.length) {
+            try {
+                const body = await res.json();
+                const serverId = String(body?.id || '').trim();
+                if (serverId) {
+                    wasmAttachments.forEach((att, index) => {
+                        const source = wasmSourceBlob[index];
+                        if (!source?.size) return;
+                        // slice с типом — без копирования данных, только другая метка MIME.
+                        const blob = source.type === att.mimeType ? source : source.slice(0, source.size, att.mimeType);
+                        void window.ZaliAttachmentStore.put(this.attachmentStorageKey({ id: serverId }, { name: att.name }, wasmSourceIndex[index]), blob);
+                    });
+                }
+            } catch (e) { /* ответ без JSON — байты просто подгрузятся из истории */ }
+        }
+        return true;
     }
 
     /**
@@ -430,7 +476,7 @@ ZaliMixin(ZaliInterface, class {
         }
     }
 
-    async handleIncomingBrowserMessage(payload) {
+    async handleIncomingBrowserMessage(payload, retry = 0) {
         const id = String(payload?.id || '').trim();
         const sender = String(payload?.sender || '').trim();
         const receiver = String(payload?.receiver || '').trim();
@@ -506,18 +552,30 @@ ZaliMixin(ZaliInterface, class {
                 // A `.zali` archive carries the message's attachments, so this is a bulk
                 // transfer, not an API round trip — the general request timeout would
                 // abort a large but perfectly healthy download.
-                const res = await this.apiFetch(this.apiRoutes.messages.download(id), {
-                    timeoutMs: TRANSFER_REQUEST_TIMEOUT_MS,
-                });
-                if (!res.ok) return;
+                let res = null;
+                try {
+                    res = await this.apiFetch(this.apiRoutes.messages.download(id), {
+                        timeoutMs: TRANSFER_REQUEST_TIMEOUT_MS,
+                    });
+                } catch (e) {
+                    // Сеть оборвалась (iOS приостановил страницу посреди загрузки) — не терять сообщение.
+                    this.scheduleBrowserMessageRetry(payload, retry, { peer: serverId ? null : peer, serverId, channelId });
+                    return;
+                }
+                if (!res.ok) {
+                    // Повтор — только на сбои, которые могут пройти сами (5xx, 408, 429). Отказ
+                    // 4xx (сообщение удалено, доступа нет) повтором не лечится: молча выходим.
+                    if (res.status >= 500 || res.status === 408 || res.status === 429) {
+                        this.scheduleBrowserMessageRetry(payload, retry, { peer: serverId ? null : peer, serverId, channelId });
+                    } else {
+                        this.trace(`handleIncomingBrowserMessage download refused id=${id} status=${res.status}`);
+                    }
+                    return;
+                }
                 archiveBytes = new Uint8Array(await res.arrayBuffer());
             }
             const unpacked = await this.unpackBrowserMessageWithCandidates(archiveBytes, candidates, id);
-            const attachments = (unpacked.attachments || []).map(att => ({
-                name: att.name,
-                mimeType: att.mimeType,
-                kind: att.kind,
-                size: att.bytes?.length || 0,
+            const attachments = (unpacked.attachments || []).map((att, index) => {
                 // `new Uint8Array(...)` is load-bearing, not defensive tidiness:
                 // wasm-bindgen hands `bytes` back as a plain JS **Array** of numbers,
                 // and the Blob constructor stringifies any array-like that isn't an
@@ -525,14 +583,26 @@ ZaliMixin(ZaliInterface, class {
                 // the ASCII text "137,80,78,71,..." instead of the bytes — every
                 // attachment received in the browser client came out corrupt and
                 // roughly 3x oversized (a 70-byte PNG became 198 bytes of digits).
-                dataUrl: att.bytes?.length
-                    ? URL.createObjectURL(new Blob(
+                const blob = att.bytes?.length
+                    ? new Blob(
                         [att.bytes instanceof Uint8Array ? att.bytes : new Uint8Array(att.bytes)],
                         { type: att.mimeType || 'application/octet-stream' },
-                    ))
-                    : '',
-                archivePath: att.archivePath,
-            }));
+                    )
+                    : null;
+                // Байты — в IndexedDB, чтобы после запуска PWA не качать фото заново (см. attachment_store.js).
+                // Ключ совпадает с restoreBrowserAttachmentBytes(): id сообщения, позиция, имя.
+                if (blob && !this.hasNativeBridge() && window.ZaliAttachmentStore) {
+                    void window.ZaliAttachmentStore.put(this.attachmentStorageKey({ id }, { name: att.name }, index), blob);
+                }
+                return {
+                    name: att.name,
+                    mimeType: att.mimeType,
+                    kind: att.kind,
+                    size: att.bytes?.length || 0,
+                    dataUrl: blob ? URL.createObjectURL(blob) : '',
+                    archivePath: att.archivePath,
+                };
+            });
             this.bus.send('zali_interface:receive_message', {
                 id,
                 // Both spellings on purpose: the live WS payload is a serialized
@@ -654,17 +724,21 @@ ZaliMixin(ZaliInterface, class {
 
     async unpackBrowserMessageWithCandidates(archiveBytes, candidates, messageId = '') {
         let lastError = null;
-        for (const candidate of candidates) {
+        for (const [index, candidate] of candidates.entries()) {
             try {
                 const unpacked = await window.ZaliWasm.unpackMessage(archiveBytes, candidate);
                 if (messageId && this._failedBrowserUnpacks) {
                     this._failedBrowserUnpacks.delete(String(messageId).trim());
                 }
+                // Не первым ключом — переписка живёт на нескольких ключах (смена ключа,
+                // разъехавшиеся устройства): каждая такая расшифровка стоит лишних попыток.
+                this.countStat?.(index === 0 ? 'keys.msg_open' : 'keys.msg_open_fallback_key');
                 return unpacked;
             } catch (e) {
                 lastError = e;
             }
         }
+        this.countStat?.(candidates.length ? 'keys.msg_open_fail' : 'keys.msg_open_fail_no_key');
         this.rememberBrowserUnpackFailure(messageId, candidates);
         throw lastError || new Error('Нет ключа для расшифровки сообщения');
     }
@@ -787,6 +861,36 @@ ZaliMixin(ZaliInterface, class {
         } catch (e) {
             this.trace(`loadBrowserDmHistory failed peer=${peer} error=${e?.message || e}`);
         }
+    }
+
+    // Повтор неудачного скачивания архива: 3 попытки с паузой. Строка остаётся помеченной как
+    // пробел (markBrowserDecryptGap), поэтому если повторы не помогли, следующая загрузка
+    // переспросит её сама. Дедупликация по _decodedBrowserMessageIds делает повтор безопасным.
+    scheduleBrowserMessageRetry(payload, retry, scope) {
+        const id = String(payload?.id || '').trim();
+        this.markBrowserDecryptGap(scope);
+        if (retry >= 3) {
+            this.trace(`handleIncomingBrowserMessage giveUp id=${id} retries=${retry}`);
+            return;
+        }
+        const delayMs = [3000, 10000, 30000][retry];
+        this.trace(`handleIncomingBrowserMessage retry id=${id} attempt=${retry + 1} in=${delayMs}ms`);
+        // Таймер помнит аккаунт, для которого был запланирован: после выхода или смены
+        // аккаунта повтор чужого сообщения не выполняем.
+        if (!this._browserRetryTimers) this._browserRetryTimers = new Map();
+        const owner = this.S.session?.username || '';
+        const timer = setTimeout(() => {
+            this._browserRetryTimers.delete(timer);
+            if ((this.S.session?.username || '') !== owner) return;
+            void this.handleIncomingBrowserMessage(payload, retry + 1);
+        }, delayMs);
+        this._browserRetryTimers.set(timer, owner);
+    }
+
+    // Отменяет отложенные повторы загрузки (выход из аккаунта).
+    cancelBrowserMessageRetries() {
+        for (const timer of this._browserRetryTimers?.keys() || []) clearTimeout(timer);
+        this._browserRetryTimers?.clear();
     }
 
     _getKey() {

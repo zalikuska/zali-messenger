@@ -308,7 +308,8 @@ ZaliMixin(ZaliInterface, class {
         try {
             const res = await this.apiFetch(this.apiRoutes.auth.email, {
                 method: 'POST',
-                body: JSON.stringify({ email, password: flow.password }),
+                // Переведённому аккаунту сервер сверяет ключ входа, а не пароль.
+                body: JSON.stringify({ email, password: await this.serverPasswordProof(flow.password) }),
                 interactive: true,
             });
             if (this.S.auth.flow !== flow) return;
@@ -597,10 +598,16 @@ ZaliMixin(ZaliInterface, class {
         flow.busy = true;
         flow.error = '';
         this.syncAuthFlow();
+        const recoveryInput = String(document.getElementById('authFlowRecoveryKey')?.value || '').trim();
         try {
+            // Новый пароль уходит на сервер только ключом входа (account_keys.js):
+            // сброс заодно переводит аккаунт на защищённый вход.
+            if (recoveryInput) await this.parseRecoveryKey(recoveryInput);
+            const prepared = await this.prepareResetCredential(flow.username, next);
+            flow.prepared = prepared;
             const res = await this.apiFetch(this.apiRoutes.auth.passwordResetComplete, {
                 method: 'POST',
-                body: JSON.stringify({ resetToken: flow.resetToken, newPassword: next }),
+                body: JSON.stringify({ resetToken: flow.resetToken, ...prepared.body }),
                 interactive: true,
             });
             if (this.S.auth.flow !== flow) return;
@@ -625,18 +632,38 @@ ZaliMixin(ZaliInterface, class {
             if (typeof data.cloudVaultSyncEnabled !== 'undefined') {
                 this.applyVaultCloudSyncEnabled(!!data.cloudVaultSyncEnabled, { persistLocal: true });
             }
-            this.S.auth.vaultPassphrase = next;
+            // Связка ключей аккаунта: ключом восстановления — прежняя, без него —
+            // новая версия ключа (собеседники увидят смену и подтвердят её).
+            // Ключ не введён или не подошёл — выбор (ключ восстановления / новые ключи)
+            // человек делает уже в приложении, после входа (resolvePendingLockedBundle).
+            let restored = false;
+            let pending = false;
+            let passphrase = '';
+            try {
+                const account = await this.finishResetWithAccount(flow.prepared, recoveryInput);
+                restored = account.restored;
+                pending = !!account.pending;
+                if (account.state) passphrase = await this.accountVaultSecret(account.state);
+            } catch (e) {
+                this.addLogEntry({ type: 'WARN', msg: `Ключ аккаунта после сброса не поднят: ${e?.message || e}`, ts: new Date().toLocaleTimeString() });
+            }
+            flow.prepared = null;
+            this.S.auth.vaultPassphrase = passphrase;
             this.setAuthMode('login', { clearInputs: true, focus: false });
             this.startPostAuthSetup({
-                passphrase: next,
-                reason: 'password-reset',
+                passphrase,
+                reason: restored ? 'password-reset-recovered' : 'password-reset',
                 saveUnlockSecret: true,
                 resetVault: true,
             });
             this.addLogEntry({ type: 'SUCCESS', msg: `Пароль сброшен по почте, вход выполнен как ${username}`, ts: new Date().toLocaleTimeString() });
             this.showToast({
                 title: 'Пароль изменён',
-                text: 'Остальные устройства вышли из аккаунта. Если какая-то переписка не читается — правой кнопкой по собеседнику → «Восстановить переписку».',
+                text: restored
+                    ? 'Остальные устройства вышли из аккаунта. Ключ восстановления подошёл — ключи аккаунта сохранены.'
+                    : pending
+                        ? 'Остальные устройства вышли из аккаунта. Осталось решить, что делать с ключами аккаунта.'
+                        : 'Остальные устройства вышли из аккаунта. Если какая-то переписка не читается — правой кнопкой по собеседнику → «Восстановить переписку».',
                 tone: 'success',
                 timeoutMs: 9000,
             });
@@ -773,6 +800,7 @@ ZaliMixin(ZaliInterface, class {
                         <input type="text" autocomplete="username" value="${esc(flow.username)}" tabindex="-1" aria-hidden="true" hidden>
                         <input id="authFlowNewPassword" class="auth-input" type="password" autocomplete="new-password" placeholder="Новый пароль" aria-label="Новый пароль" maxlength="72">
                         <input id="authFlowNewPasswordRepeat" class="auth-input" type="password" autocomplete="new-password" placeholder="Повторите пароль" aria-label="Повторите пароль" maxlength="72">
+                        <input id="authFlowRecoveryKey" class="auth-input" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Ключ восстановления, если есть" aria-label="Ключ восстановления" maxlength="48">
                         <div class="auth-flow-fact is-note">
                             <span class="auth-flow-fact-icon">${icon('devices')}</span>
                             <div><strong>Все устройства выйдут из аккаунта</strong><span>Ключи переписок, сохранённые в облаке под старым паролем, удалятся. Переписки вернут ваши другие устройства или собеседники: правой кнопкой по собеседнику → «Восстановить переписку».</span></div>
@@ -1307,7 +1335,7 @@ ZaliMixin(ZaliInterface, class {
         try {
             const res = await this.apiFetch(this.apiRoutes.auth.email, {
                 method: 'POST',
-                body: JSON.stringify({ email: state.email, password: state.password }),
+                body: JSON.stringify({ email: state.email, password: await this.serverPasswordProof(state.password) }),
                 interactive: true,
             });
             if (this._emailDialog !== state) return;

@@ -83,6 +83,7 @@ ZaliMixin(ZaliInterface, class {
             username: name,
             loading: true,
         });
+        if (!isSelf) void this.loadProfileSafety?.(name);
         await this.refreshProfileSide();
         if (edit && isSelf && this.profileSideState().username === name && this.profileSideState().data) {
             this.startProfileSideEditing();
@@ -427,6 +428,10 @@ ZaliMixin(ZaliInterface, class {
                 ));
             }
         }
+        if (!data.isSelf) {
+            const safetyRow = this.profileSafetyRowHTML?.(state, login);
+            if (safetyRow) rows.push(safetyRow);
+        }
         const registered = this.profileSideDateLabel(data.registeredAt);
         if (registered) {
             const tenure = this.profileSideTenure(data.registeredAt);
@@ -649,6 +654,7 @@ ZaliMixin(ZaliInterface, class {
             case 'cancel': this.cancelProfileSideEditing(); break;
             case 'save': void this.saveProfileSide(); break;
             case 'copy-login': void this.copyProfileSideLogin(); break;
+            case 'safety': void this.showSafetyNumberDialog?.(state.username); break;
             case 'about-toggle': this.setProfileSideState({ aboutExpanded: !state.aboutExpanded }); break;
             case 'games-toggle': this.setProfileSideState({ gamesExpanded: !state.gamesExpanded }); break;
             case 'write': {

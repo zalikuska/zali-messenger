@@ -213,7 +213,10 @@ pub fn run(ctx: StartContext) {
                 value["device"] = json!(label);
                 // Пик сырого сигнала устройства за окно (до обработки): 0 — устройство отдаёт нули.
                 value["raw_peak_dbfs"] = json!(if raw_peak > 0.0 { (20.0 * raw_peak.log10() * 10.0).round() / 10.0 } else { -200.0 });
-                tracing::info!("[ZALI][WIN] media mic stats {label} raw_peak={raw_peak:.4}");
+                // Раз в 10 с странице (там кольцо отчёта), в файл — раз в минуту.
+                if let Some(skipped) = crate::native::log_every("mic-stats", crate::native::LOG_EVERY) {
+                    tracing::info!("[ZALI][WIN] media mic stats {label} raw_peak={raw_peak:.4}{}", crate::native::skipped_note(skipped));
+                }
                 raw_peak = 0.0;
                 ctx.events.emit(json!({ "event": "stats", "stream": ctx.stream, "processing": value }));
             }

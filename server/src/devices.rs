@@ -911,6 +911,9 @@ pub(crate) struct VaultQuery {
 #[allow(non_snake_case)]
 pub(crate) struct KeyEnvelopeQuery {
     deviceId: Option<String>,
+    /// 1 — отдать и конверты, адресованные аккаунту (v4).
+    #[serde(default)]
+    pub(crate) account: Option<i64>,
 }
 
 pub(crate) async fn post_vault_event(
@@ -1144,9 +1147,26 @@ pub(crate) async fn post_key_envelope(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     }
+    // Конверт v4 адресован аккаунту, а не устройству (account_keys.rs): открыть его
+    // может только держатель ключа аккаунта, поэтому без ключа он бессмыслен. Отправитель
+    // в ключе строки — тоже аккаунт: свой конверт и конверт собеседника с тем же key_id
+    // — разные строки.
+    let sender_device_id = if recipient_device_id == "account" {
+        match crate::account_keys::account_has_key(&state.db, &recipient).await {
+            Ok(true) => {}
+            Ok(false) => return (StatusCode::NOT_FOUND, "У получателя нет ключа аккаунта").into_response(),
+            Err(e) => {
+                error!("Ошибка проверки ключа аккаунта {}: {}", recipient, e);
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        }
+        format!("account:{}", sender.to_lowercase())
+    } else {
+        sender_device_id
+    };
     // Адресат — реальное устройство получателя (или общий «any»). Иначе произвольные
     // recipientDeviceId давали бесконечно много строк мимо лимита ниже.
-    if recipient_device_id != "any" {
+    if recipient_device_id != "any" && recipient_device_id != "account" {
         match sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM account_devices WHERE owner = ? AND device_id = ?",
         )
@@ -1281,7 +1301,8 @@ pub(crate) async fn get_key_envelopes(
              SELECT rowid AS rid, envelope_id, owner, scope_key, sender, sender_device_id,
                     recipient_device_id, encrypted_key, created_at
              FROM conversation_key_envelopes
-             WHERE owner = ? AND (? IS NULL OR recipient_device_id = ?)
+             WHERE owner = ? AND (? IS NULL OR recipient_device_id = ?
+                                  OR (? AND recipient_device_id = 'account'))
              ORDER BY created_at DESC, rowid DESC
              LIMIT ?
            ) ORDER BY created_at ASC, rid ASC",
@@ -1289,6 +1310,9 @@ pub(crate) async fn get_key_envelopes(
     .bind(&owner)
     .bind(target_device.as_deref())
     .bind(target_device.as_deref())
+    // Конверты аккаунту — только клиенту, который их понимает (`account=1`): старый
+    // клиент пытался бы открыть каждый своим ключом устройства.
+    .bind(query.account.unwrap_or(0) != 0)
     .bind(MAX_KEY_ENVELOPES_PER_FETCH)
     .fetch_all(&state.db)
     .await;

@@ -133,6 +133,6 @@ export class Device {
 
     async resolve(args) { return this.api.resolveConversationCryptoKey(args); }
     async syncEnvelopes(reason = 'test') {
-        return this.api.syncIncomingKeyEnvelopes({ reason, triggerRefresh: false });
+        return this.api.syncIncomingKeyEnvelopes({ reason, triggerRefresh: false, force: true }); // явный вызов: троттлинг (3 с) тут не должен прятать проверку
     }
 }

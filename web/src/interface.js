@@ -161,8 +161,10 @@ const DefaultApiRoutes = Object.freeze({
     vault: {
         events: apiRoute('/vault/events'),
     },
+    // Время сервера: окно конвертов v2 (key_resolution.js) — зеркало api_routes.js.
+    time: apiRoute('/time'),
     keyEnvelopes: {
-        list: (deviceId = '') => apiRoute(`/key-envelopes${deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : ''}`),
+        list: (deviceId = '', { account = false } = {}) => apiRoute(`/key-envelopes${deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : ''}${account ? `${deviceId ? '&' : '?'}account=1` : ''}`),
         base: apiRoute('/key-envelopes'),
     },
     conversationKeys: {
@@ -192,6 +194,12 @@ const DefaultApiRoutes = Object.freeze({
         passwordReset: apiRoute('/auth/password-reset'),
         passwordResetVerify: apiRoute('/auth/password-reset/verify'),
         passwordResetComplete: apiRoute('/auth/password-reset/complete'),
+        params: (username) => apiRoute(`/auth/params?username=${encodeURIComponent(username)}`),
+        upgrade: apiRoute('/auth/upgrade'),
+    },
+    account: {
+        keyBundle: apiRoute('/account/key-bundle'),
+        keysOf: (username) => apiRoute(`/users/${encodeURIComponent(username)}/account-keys`),
     },
     gifs: {
         config: apiRoute('/gifs/config'),

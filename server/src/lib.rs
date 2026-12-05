@@ -11,7 +11,7 @@ use dashmap::DashMap;
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
 };
-use sqlx::Row;
+use sqlx::{ConnectOptions, Row};
 use std::{
     collections::VecDeque,
     net::SocketAddr,
@@ -25,6 +25,8 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing::{error, info, warn, Instrument};
 use uuid::Uuid;
 
+// Журнал: формат, файлы server/access/errors, приглушение повторов.
+mod logging;
 mod voice;
 // Видео звонков через сервер (selective forwarding unit) — см. sfu.rs.
 mod sfu;
@@ -49,6 +51,7 @@ mod assets;
 pub(crate) use assets::*;
 mod auth;
 pub(crate) use auth::*;
+mod account_keys;
 mod contacts;
 pub(crate) use contacts::*;
 mod servers;
@@ -593,27 +596,41 @@ async fn request_id_middleware(
     let path = req.uri().path().to_string();
     let start = Instant::now();
 
+    // Контекст строк обработчика — коротко: первые 8 символов id и путь. Полный id,
+    // метод, IP и пользователь — в строке доступа (access-файл), по id они сводятся.
     let span = tracing::info_span!(
-        "http_request",
-        request_id = %request_id,
-        %method,
+        "req",
+        id = %request_id.chars().take(8).collect::<String>(),
         %path,
-        client_ip = %remote_addr.ip(),
     );
 
-    let mut response = async {
-        info!("→ request start");
-        next.run(req).await
-    }
-    .instrument(span.clone())
-    .await;
+    // Кто сделал запрос — заполнит извлекатель авторизации (auth.rs).
+    let user = logging::RequestUser::default();
+    let mut req = req;
+    req.extensions_mut().insert(user.clone());
+
+    let mut response = next.run(req).instrument(span).await;
 
     let elapsed_ms = start.elapsed().as_millis();
     let status = response.status().as_u16();
     record_request_metric(method.as_str(), &path, status, elapsed_ms as u64);
-    span.in_scope(|| {
-        info!(status, elapsed_ms, "← request done");
-    });
+    // Одна строка доступа на запрос (раньше — две: «start» и «done»). Обычный быстрый
+    // ответ — DEBUG: он виден в access-файле (logging.rs), но не в общем журнале.
+    let user = user.get();
+    let ip = remote_addr.ip();
+    macro_rules! access {
+        ($level:ident) => {
+            tracing::$level!(target: logging::ACCESS_TARGET,
+                "{method} {path} {status} {elapsed_ms}ms ip={ip} user={user} id={request_id}")
+        };
+    }
+    if status >= 500 {
+        access!(warn);
+    } else if status >= 400 || elapsed_ms >= logging::SLOW_REQUEST_MS {
+        access!(info);
+    } else {
+        access!(debug);
+    }
 
     if let Ok(value) = HeaderValue::from_str(&request_id) {
         response
@@ -720,7 +737,12 @@ async fn init_db(data_dir: &std::path::Path) -> SqlitePool {
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
-            .busy_timeout(Duration::from_secs(5));
+            .busy_timeout(Duration::from_secs(5))
+            // Каждый запрос — не пишем; запрос дольше 250 мс — WARN с текстом SQL и
+            // временем (цель `sqlx::query`, попадает в errors-файл). Раньше порог был
+            // штатный (1 с), а цель отфильтровывалась — медленный SQL не был виден вовсе.
+            .log_statements(log::LevelFilter::Off)
+            .log_slow_statements(log::LevelFilter::Warn, Duration::from_millis(250));
 
     let pool = SqlitePoolOptions::new()
         .min_connections(1)
@@ -749,6 +771,42 @@ async fn init_db(data_dir: &std::path::Path) -> SqlitePool {
         .execute(&pool)
         .await
         .ok();
+    // Вход без пароля на сервере (account_keys.rs): схема, соль и параметры Argon2id.
+    // Для `derived-v1` в password_hash лежит bcrypt от ключа входа, а не от пароля.
+    for ddl in [
+        "ALTER TABLE users ADD COLUMN auth_scheme TEXT NOT NULL DEFAULT 'password'",
+        "ALTER TABLE users ADD COLUMN auth_salt TEXT",
+        "ALTER TABLE users ADD COLUMN auth_params TEXT",
+    ] {
+        sqlx::query(ddl).execute(&pool).await.ok();
+    }
+    // Ключ аккаунта: открытая часть по версиям и зашифрованная на клиенте связка.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS account_keys (
+            owner TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            public_key TEXT NOT NULL,
+            created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+            PRIMARY KEY (owner, version)
+        )",
+    )
+    .execute(&pool)
+    .await
+    .expect("Ошибка создания таблицы account_keys");
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS account_key_bundles (
+            owner TEXT PRIMARY KEY,
+            revision INTEGER NOT NULL,
+            key_version INTEGER NOT NULL,
+            bundle TEXT NOT NULL,
+            wrap_vault TEXT NOT NULL,
+            wrap_recovery TEXT,
+            updated_at INTEGER NOT NULL
+        )",
+    )
+    .execute(&pool)
+    .await
+    .expect("Ошибка создания таблицы account_key_bundles");
     // Почта аккаунта (account_email.rs). В `email` — только подтверждённый кодом
     // адрес, строчными; ждущий подтверждения живёт в email_challenges. Один адрес —
     // один аккаунт.
@@ -2404,6 +2462,7 @@ pub async fn build_app_state(data_dir: PathBuf, config: Config) -> Arc<AppState>
     fs::create_dir_all(&data_dir).await.ok();
     fs::create_dir_all(&uploads_dir).await.ok();
     fs::create_dir_all(&releases_dir).await.ok();
+    fs::create_dir_all(updates::release_notes_dir(&releases_dir)).await.ok();
 
     let pool = init_db(&data_dir).await;
 
@@ -2546,6 +2605,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/auth/ws-ticket", post(create_ws_ticket))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/password", post(change_password))
+        .route("/api/auth/params", get(account_keys::auth_params))
+        .route("/api/auth/upgrade", post(account_keys::upgrade_auth))
+        .route(
+            "/api/account/key-bundle",
+            get(account_keys::get_account_key_bundle).put(account_keys::put_account_key_bundle),
+        )
+        .route("/api/users/:username/account-keys", get(account_keys::get_user_account_keys))
         .route("/api/auth/me", get(me).patch(update_me))
         .route("/api/auth/email/config", get(account_email::email_config))
         .route("/api/gifs/config", get(gifs::gifs_config))
@@ -2875,18 +2941,42 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/version", get(get_latest_version).post(publish_version))
         .route("/api/announcement", post(publish_announcement))
         .route("/health", get(health_check))
+        .route("/api/time", get(server_time))
         .route("/uploads/:filename", get(download_upload_file))
         // Public on purpose: the in-app updater (download_update in the Windows
         // client) and the Inno Setup online installer both fetch the artifact
         // with no Authorization header, so a release download cannot be gated.
         // Only files an operator explicitly places in releases_dir are exposed.
         .route("/releases/:filename", get(download_release_file))
+        // Медиа патчноутов (updates.rs): картинки и видео экрана обновления. Тоже
+        // публично — экран открывается и без входа. ServeDir отдаёт Range (без него
+        // WebKit не играет mp4), тип по расширению и не выходит за каталог.
+        .nest_service(
+            "/release-notes",
+            tower_http::services::ServeDir::new(updates::release_notes_dir(&state.releases_dir))
+                .append_index_html_on_directories(false),
+        )
         .layer(middleware::from_fn(rewrite_api_v1))
         .layer(DefaultBodyLimit::max(max_upload))
         .layer(cors)
         .layer(middleware::from_fn(security_headers))
         .layer(middleware::from_fn(request_id_middleware))
         .with_state(state)
+}
+
+/// Время сервера (мс Unix) — опорные часы для решений, которые нельзя доверять
+/// часам устройства: окно совместимости конвертов ключей v2
+/// (`LEGACY_ENVELOPE_V2_UNTIL_MS` в web/src/interface/key_resolution.js).
+/// Без авторизации и без кэша: значение действительно только в момент ответа.
+async fn server_time() -> impl IntoResponse {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "now": now })),
+    )
 }
 
 async fn health_check() -> impl IntoResponse {
@@ -2982,13 +3072,7 @@ pub async fn mail_cli(args: &[String]) -> i32 {
 /// Production entry point: initializes tracing, builds state rooted at the
 /// canonical data dir, binds `BIND_ADDR`, and serves until shutdown.
 pub async fn run() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                tracing_subscriber::EnvFilter::new("zali_server=info,tower_http=warn")
-            }),
-        )
-        .init();
+    logging::init();
 
     set_windows_app_user_model_id();
 

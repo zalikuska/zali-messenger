@@ -49,7 +49,11 @@ ZaliMixin(ZaliInterface, class {
         let pending = this._welcomeQueuedFor || '';
         try { pending = localStorage.getItem(this.welcomeTourPendingKey()) || pending; } catch (e) {}
         const me = String(this.myName?.() || session.username || '').trim().toLowerCase();
-        if (!pending || pending !== me) return;
+        if (!pending || pending !== me) {
+            // Приветствия не будет — следующим идёт предложение ключа восстановления.
+            void this.maybeOfferRecoveryKey?.();
+            return;
+        }
         this.openWelcomeTour();
     }
 
@@ -109,7 +113,11 @@ ZaliMixin(ZaliInterface, class {
         const root = st.root;
         root.classList.remove('is-open');
         root.classList.add('is-closing');
-        setTimeout(() => root.remove(), this.welcomeReducedMotion() ? 0 : 320);
+        setTimeout(() => {
+            root.remove();
+            // Ключ восстановления предлагается после приветствия (account_keys_ui.js).
+            void this.maybeOfferRecoveryKey?.();
+        }, this.welcomeReducedMotion() ? 0 : 320);
     }
 
     goWelcomeStep(next) {

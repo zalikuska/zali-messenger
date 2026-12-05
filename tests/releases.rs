@@ -154,3 +154,24 @@ async fn user_attachments_are_not_reachable_through_the_release_route() {
         "release route must only read from releases/"
     );
 }
+
+// Время сервера — опора окна конвертов v2 (key_resolution.js): без авторизации,
+// без кэша и близко к настоящему времени.
+#[tokio::test]
+async fn server_time_is_public_uncached_and_current() {
+    let app = spawn_app().await;
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let resp = app.http.get(app.url("/api/time")).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let now = body["now"].as_u64().expect("now — число миллисекунд");
+    let after = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert!(now >= before && now <= after, "now={now} вне [{before}, {after}]");
+}

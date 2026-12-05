@@ -27,7 +27,7 @@ use std::{
 };
 use tokio::{fs, io::AsyncWriteExt};
 use tokio_util::io::ReaderStream;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 /// Разных реакций одного человека на одно сообщение (аудит 2026-11-19).
@@ -200,7 +200,7 @@ pub(crate) async fn get_server_messages(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    info!(
+    debug!(
         "API get_server_messages start server={} channel={} auth={}",
         server_id, channel_id, auth_user
     );
@@ -261,7 +261,7 @@ pub(crate) async fn get_server_messages(
         .await
     {
         Ok(msgs) => {
-            info!(
+            debug!(
                 "API get_server_messages rows server={} channel={} auth={} count={}",
                 server_id,
                 channel_id,
@@ -387,7 +387,7 @@ pub(crate) async fn get_messages(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    info!("API get_messages start user={} auth={}", user, auth_user);
+    debug!("API get_messages start user={} auth={}", user, auth_user);
     let effective_user = auth_user.clone();
     if user == effective_user {
         warn!(
@@ -459,7 +459,7 @@ pub(crate) async fn get_messages(
         .await
     {
         Ok(msgs) => {
-            info!(
+            debug!(
                 "API get_messages rows user={} count={} db={} uploads={}",
                 effective_user,
                 msgs.len(),
@@ -706,6 +706,15 @@ pub(crate) async fn upload_server_message(
 
 const UPLOAD_MIB_PER_HOUR: usize = 2048;
 
+/// Ошибка чтения multipart при загрузке. Тело больше лимита (MAX_UPLOAD_BYTES) — 413 с
+/// текстом, чтобы клиент показал причину, а не пустой 400; остальное — как раньше, 400.
+fn multipart_failure(e: &axum::extract::multipart::MultipartError) -> axum::response::Response {
+    if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "Вложение больше лимита сервера").into_response();
+    }
+    StatusCode::BAD_REQUEST.into_response()
+}
+
 pub(crate) async fn upload_message_with_context(
     auth_user: String,
     state: Arc<AppState>,
@@ -752,35 +761,35 @@ pub(crate) async fn upload_message_with_context(
                         Ok(v) => sender = v,
                         Err(e) => {
                             error!("Ошибка чтения поля sender: {}", e);
-                            return StatusCode::BAD_REQUEST.into_response();
+                            return multipart_failure(&e);
                         }
                     },
                     "receiver" => match field.text().await {
                         Ok(v) => receiver = v,
                         Err(e) => {
                             error!("Ошибка чтения поля receiver: {}", e);
-                            return StatusCode::BAD_REQUEST.into_response();
+                            return multipart_failure(&e);
                         }
                     },
                     "server_id" => match field.text().await {
                         Ok(v) => server_id = v,
                         Err(e) => {
                             error!("Ошибка чтения поля server_id: {}", e);
-                            return StatusCode::BAD_REQUEST.into_response();
+                            return multipart_failure(&e);
                         }
                     },
                     "channel_id" => match field.text().await {
                         Ok(v) => channel_id = v,
                         Err(e) => {
                             error!("Ошибка чтения поля channel_id: {}", e);
-                            return StatusCode::BAD_REQUEST.into_response();
+                            return multipart_failure(&e);
                         }
                     },
                     "client_id" | "clientId" => match field.text().await {
                         Ok(v) => client_id = v,
                         Err(e) => {
                             error!("Ошибка чтения поля client_id: {}", e);
-                            return StatusCode::BAD_REQUEST.into_response();
+                            return multipart_failure(&e);
                         }
                     },
                     "key_version" | "keyVersion" => match field.text().await {
@@ -789,7 +798,7 @@ pub(crate) async fn upload_message_with_context(
                         }
                         Err(e) => {
                             error!("Ошибка чтения поля key_version: {}", e);
-                            return StatusCode::BAD_REQUEST.into_response();
+                            return multipart_failure(&e);
                         }
                     },
                     "file" => {
@@ -836,7 +845,7 @@ pub(crate) async fn upload_message_with_context(
                                 Err(e) => {
                                     error!("Ошибка чтения файла: {}", e);
                                     let _ = fs::remove_file(&temp_path).await;
-                                    return StatusCode::BAD_REQUEST.into_response();
+                                    return multipart_failure(&e);
                                 }
                             }
                         }
@@ -870,7 +879,7 @@ pub(crate) async fn upload_message_with_context(
             Ok(None) => break, // End of multipart
             Err(e) => {
                 error!("Ошибка парсинга multipart: {}", e);
-                return StatusCode::BAD_REQUEST.into_response();
+                return multipart_failure(&e);
             }
         }
     }
@@ -1312,7 +1321,7 @@ pub(crate) async fn download_upload_file(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    info!("UPLOAD download start file={} auth={}", filename, auth_user);
+    debug!("UPLOAD download start file={} auth={}", filename, auth_user);
     match sqlx::query_as::<_, Message>(
         "SELECT id, client_id, sender, receiver, filename, timestamp, key_version, server_id, channel_id
          FROM messages
@@ -1446,7 +1455,7 @@ pub(crate) async fn deliver_to_user(state: &Arc<AppState>, username: &str, msg: 
         .get(username)
         .map(|conns| conns.len())
         .unwrap_or(0);
-    info!(
+    debug!(
         "WS deliver_to_user start username={} message_id={} active_conns={}",
         username, msg.id, active
     );
@@ -1478,12 +1487,12 @@ pub(crate) async fn deliver_to_user(state: &Arc<AppState>, username: &str, msg: 
     };
     let sent = send_payload_to_user(state, username, payload, "deliver_to_user").await;
     if sent > 0 {
-        info!(
+        debug!(
             "WS deliver_to_user done username={} message_id={} sent_conns={}",
             username, msg.id, sent
         );
     } else {
-        info!(
+        debug!(
             "WS deliver_to_user skipped username={} message_id={} reason=no_connections",
             username, msg.id
         );
@@ -1625,7 +1634,7 @@ pub(crate) async fn deliver_server_message(state: &Arc<AppState>, msg: &Message)
         .iter()
         .map(|entry| entry.key().clone())
         .collect();
-    info!(
+    debug!(
         "WS deliver_server_message start message_id={} server={} channel={} viewers={}",
         msg.id,
         server_id,
@@ -1672,7 +1681,7 @@ pub(crate) async fn deliver_server_message(state: &Arc<AppState>, msg: &Message)
         let sent =
             send_payload_to_user(state, &viewer, payload.clone(), "deliver_server_message").await;
         if sent > 0 {
-            info!(
+            debug!(
                 "WS deliver_server_message sent viewer={} message_id={} conns={}",
                 viewer, msg.id, sent
             );
@@ -1845,14 +1854,14 @@ pub(crate) async fn download_message(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    info!("DOWNLOAD start id={} auth={}", id, auth_user);
+    debug!("DOWNLOAD start id={} auth={}", id, auth_user);
     match sqlx::query_as::<_, Message>("SELECT * FROM messages WHERE id = ?")
         .bind(&id)
         .fetch_one(&state.db)
         .await
     {
         Ok(m) => {
-            info!(
+            debug!(
                 "DOWNLOAD found id={} sender={} receiver={} filename={} server_id={:?} channel_id={:?}",
                 m.id,
                 m.sender,

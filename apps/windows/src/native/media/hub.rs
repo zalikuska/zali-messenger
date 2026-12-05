@@ -49,7 +49,9 @@ impl StartContext {
 
     /// Счётчики видео раз в 10 с: в журнал оболочки и странице (`stats.video`).
     pub fn video_stats(&self, mut video: Value) {
-        tracing::info!("[ZALI][WIN] media stats stream={} {video}", self.stream);
+        if let Some(skipped) = crate::native::log_every(&format!("video-stats:{}", self.stream), crate::native::LOG_EVERY) {
+            tracing::info!("[ZALI][WIN] media stats stream={} {video}{}", self.stream, crate::native::skipped_note(skipped));
+        }
         if let Value::Object(map) = &mut video {
             map.retain(|_, v| !v.is_null());
         }

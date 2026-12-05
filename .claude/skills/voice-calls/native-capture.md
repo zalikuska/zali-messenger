@@ -159,7 +159,11 @@ WebKit в неактивном окне не пропускает), кадры �
 устройство отключили) — страница гасит дорожку и шлёт `ended` (→ `stopScreenShare`);
 `{event:'devices_changed'}`; `{event:'transport_unavailable'}` (Windows: нет общей памяти
 WebView2 — страница выключает нативный захват до перезагрузки, без ожидания таймаутов); `{event:'stats', stream, processing:{erle_db, delay_ms, …}}`
-раз в 10 с для микрофона (уходит в `voiceDiag mic-processing-native`).
+раз в 10 с для микрофона (уходит в `voiceDiag mic-processing-native`: в кольцо отчёта — каждая,
+в журнал и файл шелла — раз в минуту, `voiceDiag(..., { everyMs })`; так же `audio-health` и
+статистика видео/показа экрана; у WARN своё окно — первая пишется сразу, повтор раз в минуту; ERROR —
+всегда). Смена кодека, реализации кодировщика/декодера и `qualityLimitationReason` — строкой
+`codec …` / `codec-quality-limit …` на каждое изменение (`noteMediaCodecs`, diagnostics.js).
 
 Камера, открытая двумя потоками (превью в окне выбора + звонок), — один сеанс захвата
 с раздачей кадров обоим, а не два сеанса (AVFoundation/MF отдают устройство одному).

@@ -28,6 +28,11 @@ run "crypto primitives (envelopes, vault, fingerprints, RNG)" \
     node scripts/crypto_doctor/check_crypto.mjs
 run "key synchronisation (real client code, simulated server)" \
     node scripts/crypto_doctor/check_keysync.mjs
+run "post-quantum envelopes (ML-KEM-768 vs OpenSSL, v3, device pins)" \
+    node scripts/crypto_doctor/check_pq.mjs
+run "account keys (Rust/WASM Argon2id + ML-KEM, login keys, bundle, v4, pins)" \
+    node scripts/crypto_doctor/check_account_keys.mjs
+run "embedded WASM matches crypto/kdf_wasm" python3 scripts/build_kdf_wasm.py --check
 
 if [ "$WITH_ARCHIVE" = "1" ]; then
   # The .zali archive layer (AES-256-GCM chunking, per-chunk nonce derivation,

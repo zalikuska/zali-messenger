@@ -562,6 +562,14 @@ ZaliMixin(ZaliInterface, class {
                     // our own accounts) simply *registers* a device — approval is a manual
                     // step almost nobody performs, and a keyless device is what makes
                     // messages end up encrypted with a key nobody else has.
+                    // Тот же пуш приходит при новой версии ключа аккаунта собеседника
+                    // (server/src/account_keys.rs) — кэш его ключей больше не верен.
+                    this.invalidateAccountKeysCache?.();
+                    // И при ротации ключа аккаунта на другом своём устройстве: тогда
+                    // локальная копия устарела, и без пароля новых конвертов не открыть.
+                    // Без interactive: пуш не должен открывать окно пароля без действия
+                    // человека — запрос пароля остаётся в настройках и в шапке чата.
+                    void this.refreshOwnAccountState?.({ reason: 'device_approved_push', interactive: false });
                     void this.retryPublishConversationKeys({ reason: 'device_approved_push' });
                 } else if (payload && typeof payload === 'object' && payload.type && this.dispatchRealtimeEvent(payload)) {
                     // Общий маршрутизатор (state_sync.js) — ТОТ ЖЕ, в который

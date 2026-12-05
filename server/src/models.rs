@@ -266,7 +266,17 @@ pub(crate) struct Claims {
 #[derive(Deserialize)]
 pub(crate) struct AuthPayload {
     pub(crate) username: String,
+    /// Для аккаунтов derived-v1 — ключ входа (base64url), а не пароль.
     pub(crate) password: String,
+    /// `derived-v1` — клиент знает новую схему; без этого вход в переведённый
+    /// аккаунт отвечает 426 «обновите приложение».
+    #[serde(default, rename = "authScheme")]
+    pub(crate) auth_scheme: Option<String>,
+    /// Регистрация сразу в derived-v1: соль/параметры и ключ аккаунта со связкой.
+    #[serde(default)]
+    pub(crate) kdf: Option<crate::account_keys::KdfPayload>,
+    #[serde(default)]
+    pub(crate) account: Option<crate::account_keys::AccountKeyPayload>,
 }
 
 #[derive(Serialize, Clone)]

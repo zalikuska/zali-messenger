@@ -858,7 +858,13 @@ ZaliMixin(ZaliInterface, class {
         let raf = 0;
         let lastInset = '';
         let lastAppH = '';
+        let lastAppTop = '';
+        let pinned = false;
         let idleGap = 0;
+        // iOS (Safari, PWA с главного экрана, WKWebView): клавиатура лежит поверх страницы, и iOS
+        // двигает документ к полю. Только там каркас прибивается к видимой области (см. apply).
+        const iosLike = /iP(hone|ad|od)/.test(navigator.userAgent)
+            || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 
         const isTextEntry = (el) => {
             if (!el || el === document.body) return false;
@@ -916,22 +922,43 @@ ZaliMixin(ZaliInterface, class {
                 lastInset = insetValue;
                 body.style.setProperty('--kbd-inset', insetValue);
             }
-            const appH = inset > 0 ? `${Math.round(visibleH)}px` : '';
+            // iOS, клавиатура открыта: каркас прибит к видимой области (`position: fixed`, top =
+            // vv.offsetTop, высота = vv.height). Документ, который iOS двигает к полю, на раскладку
+            // больше не влияет — поле ввода остаётся над клавиатурой, а экран перестаёт дрожать от
+            // каждого такого сдвига (запись экрана 2026-12-04). Android и Chrome сжимают вьюпорт
+            // сами, и их путь не меняется.
+            const pin = open && iosLike && !!vv;
+            const appH = (inset > 0 || pin) ? `${Math.round(visibleH)}px` : '';
             if (appH !== lastAppH) {
                 lastAppH = appH;
                 if (appH) root.style.setProperty('--app-h', appH);
                 else root.style.removeProperty('--app-h');
+            }
+            const appTop = pin ? `${Math.round(vv.offsetTop)}px` : '';
+            if (appTop !== lastAppTop) {
+                lastAppTop = appTop;
+                if (appTop) root.style.setProperty('--app-top', appTop);
+                else root.style.removeProperty('--app-top');
+            }
+            if (pin !== pinned) {
+                pinned = pin;
+                body.classList.toggle('kbd-pinned', pin);
             }
             // iOS успевает сдвинуть страницу к полю до того, как приложение
             // сжалось: возвращаем её на место, иначе шапка остаётся за краем.
             // И без клавиатуры тоже: html/body — overflow:hidden, но iOS всё равно
             // оставляет документ прокрученным после фокуса, и полоса звонка с шапкой
             // уезжают под статус-бар (репорты 2026-11-27).
-            if (mobile && vv && (vv.offsetTop > 0 || window.scrollY > 0)) {
+            // Возврат страницы наверх — только в момент открытия/закрытия клавиатуры, а не на
+            // каждом событии. Во время набора iOS сама подводит страницу к каретке (vv.offsetTop
+            // > 0), и прежний сброс на каждое событие вступал с ней в петлю: страница дёргалась,
+            // поле ввода уезжало (запись экрана, 2026-12-04).
+            const keyboardChanged = open !== !!this._kbdOpen;
+            if (mobile && vv && (vv.offsetTop > 0 || window.scrollY > 0) && (keyboardChanged || !open)) {
                 try { window.scrollTo(0, 0); } catch (e) { /* не критично */ }
             }
 
-            if (open !== !!this._kbdOpen) {
+            if (keyboardChanged) {
                 this._kbdOpen = open;
                 body.classList.toggle('kbd-open', open);
                 if (open) this.revealFocusedField();
@@ -970,6 +997,14 @@ ZaliMixin(ZaliInterface, class {
         //    который каждое такое окно уже обрабатывает.
         // Приветствие нового аккаунта (welcome_tour.js): «назад» — предыдущий шаг,
         // с первого — закрыть. Не через closers: шаг меняется, а окно остаётся.
+        // Экран обновления (update_screen.js): обычный «назад» закрывает, как «Позже»/«Скрыть»;
+        // критический закрыть нельзя — оболочка просто свернёт приложение, а не полистает
+        // ленту под замком. Раньше Escape-фолбэк ниже гасился слоем, и шаги шли дальше.
+        if (this.updateScreenOpen?.()) {
+            if (!this.updateScreenDismissible?.()) return false;
+            this.dismissUpdateScreen();
+            return true;
+        }
         if (shown(document.getElementById('welcomeTour')) && this.welcomeTourBack?.()) return true;
         // Видео из ленты на весь экран (кнопка в его панели): «назад» — выйти из него.
         const fullscreen = document.fullscreenElement || document.webkitFullscreenElement;
@@ -991,7 +1026,6 @@ ZaliMixin(ZaliInterface, class {
             ['.server-rail-menu, #serverRailContextMenu', () => this.closeServerRailContextMenu?.()],
             ['#coinTransferModal', () => this.closeCoinTransferModal?.()],
             ['#treasuryModal', () => this.closeTreasuryModal?.()],
-            ['#updateAvailableModal', () => this.closeUpdateModal?.()],
             ['#profileOverlay', () => this.closeProfile?.()],
             ['#serverOverlay', () => this.closeServerOverlay?.()],
         ];
@@ -1383,6 +1417,8 @@ ZaliMixin(ZaliInterface, class {
         this.renderRecentAccounts();
         this.renderVaultCloudSyncControls();
         this.refreshEmailSettings();
+        this.renderAccountKeySettings?.();
+        void this.refreshAccountKeySettings?.();
         // Полоса категорий построена, пока экран был скрыт, — подводим к выбранной.
         this.revealActiveSettingsCategory?.();
         // Индекс сводок кеша поднимается лениво, первым обращением. Открытие

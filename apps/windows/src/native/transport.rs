@@ -472,7 +472,6 @@ pub(crate) async fn run_voice_transport(
                     } else {
                         watchdog.arm(WS_PONG_DEADLINE);
                     }
-                    trace("voice ws ping ok");
                 }
                 changed = config_rx.changed() => {
                     if changed.is_err() {
@@ -655,11 +654,15 @@ pub(crate) async fn handle_message_ws_payload(
             // same message. Forward it too now; the JS side dedupes by each
             // event's `vid` (see voiceEventPayload/isDuplicateVoiceEvent in
             // interface.js), so double-delivery is harmless.
-            trace(format!(
-                "message ws voice event fallback type={} roomId={}",
-                event_type,
-                raw.get("roomId").and_then(Value::as_str).unwrap_or("")
-            ));
+            // Дубль события голосового сокета — сам по себе нормален, раз в минуту на тип.
+            if let Some(skipped) = crate::native::log_every(&format!("ws-voice-fallback:{event_type}"), crate::native::LOG_EVERY) {
+                trace(format!(
+                    "message ws voice event fallback type={} roomId={}{}",
+                    event_type,
+                    raw.get("roomId").and_then(Value::as_str).unwrap_or(""),
+                    crate::native::skipped_note(skipped)
+                ));
+            }
             dispatch_voice_event(&proxy, raw);
         } else if event_type == "key_envelope_available" {
             dispatch_ui_event(&proxy, UiBusEvent::RefreshAfterKey, serde_json::Value::Null);
@@ -970,7 +973,6 @@ pub(crate) async fn run_message_transport(
                     } else {
                         watchdog.arm(WS_PONG_DEADLINE);
                     }
-                    trace("message ws ping ok");
                 }
                 changed = config_rx.changed() => {
                     if changed.is_err() {

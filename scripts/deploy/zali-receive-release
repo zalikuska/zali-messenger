@@ -1,0 +1,653 @@
+#!/usr/bin/python3 -I
+"""Приёмник выкладок на VPS: сервер (бинарник) и релизы клиентов.
+
+Запускается ТОЛЬКО как принудительная команда SSH-ключа пользователя `deploy`
+(`restrict,command="sudo -n /usr/local/sbin/zali-receive-release"` в authorized_keys,
+дубль — `ForceCommand` в sshd), через sudo от root, без аргументов. Всё, что он
+делает, задаёт подписанный пакет на stdin; ни имя команды, ни аргументы, ни
+окружение клиента на него не влияют.
+
+Пакет (собирает scripts/deploy.py на машине с ключами):
+
+    b"ZALIDEPLOY1\\n" | u32 BE длина + manifest.json | u32 BE длина + подпись | файлы подряд
+
+Подпись — `ssh-keygen -Y sign -n zali-deploy@zalikus` над manifest.json, ключ
+выкладки лежит только на машине разработчика; проверяется по
+/etc/zali-deploy/allowed_signers (root, 0644). До проверки подписи из пакета
+читаются только манифест и подпись — ни одно имя файла, размер или действие из
+неподписанных данных не используется. Манифест перечисляет каждый файл с размером
+и SHA-256, привязан к хосту (`target`), живёт 15 минут и одноразовый (`nonce`) —
+перехваченный пакет нельзя проиграть повторно или на другом хосте.
+
+Действия:
+  server   — новый бинарник в /srv/zali-server/releases/<версия>-<sha12>/, атомарная
+             подмена симлинка `current`, `systemctl restart`, проверка /health и того,
+             что запущен именно новый файл; при сбое — возврат на прежний и рестарт.
+             Версия старее текущей отвергается (для этого есть rollback).
+  rollback — вернуть ранее выложенный (а значит, когда-то подписанный) бинарник.
+  release  — артефакты клиентов и медиа патчноутов в <ZALI_DATA_DIR>/releases/,
+             затем POST /api/version на локальный сервер с RELEASE_ADMIN_TOKEN из env
+             сервера (токен не покидает хост). Подпись релиза ключом разработчиков
+             проверяет сам сервер; опубликованный файл не перезаписывается другим.
+  status   — текущая версия, выложенные сборки, здоровье сервиса.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+MAGIC = b"ZALIDEPLOY1\n"
+FORMAT = "zali-deploy/1"
+NAMESPACE = "zali-deploy@zalikus"
+PRINCIPAL = "zali-deploy"
+SERVICE = "zali-server.service"
+MAX_MANIFEST = 256 * 1024
+MAX_SIGNATURE = 8 * 1024
+MAX_FILE = {"server": 300 << 20, "artifact": 600 << 20, "media": 120 << 20}
+MAX_TOTAL = 1200 << 20
+FREE_MARGIN = 512 << 20
+MANIFEST_TTL = 15 * 60
+CLOCK_SKEW = 2 * 60
+KEEP_RELEASES = 5
+HEALTH_TIMEOUT = 60
+STABLE_SECS = 5
+
+SAFE_NAME = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$")
+SERVER_VERSION = re.compile(r"^(\d{1,4})\.(\d{1,4})([abr])(\d{1,6})$")
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+NONCE = re.compile(r"^[0-9a-f]{32}$")
+COMMIT = re.compile(r"^([0-9a-f]{40})?$")
+RELEASE_DIR = re.compile(r"^\d{1,4}\.\d{1,4}[abr]\d{1,6}-[0-9a-f]{12}$")
+
+
+class Refused(Exception):
+    """Ожидаемый отказ: печатается одной строкой, код выхода 2."""
+
+
+def say(line):
+    print(line, flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Пути. Боевые — константы; тестовый режим только у не-root процесса с
+# ZALI_RR_TEST_ROOT (sudo сбрасывает окружение, а под root он не включается).
+
+class Paths:
+    def __init__(self):
+        test_root = os.environ.get("ZALI_RR_TEST_ROOT", "")
+        self.test = bool(test_root) and os.geteuid() != 0
+        base = test_root if self.test else "/"
+        j = lambda *p: os.path.join(base, *p)  # noqa: E731
+        self.allowed_signers = j("etc/zali-deploy/allowed_signers")
+        self.target_file = j("etc/zali-deploy/target")
+        self.env_file = j("etc/zali/zali-server.env")
+        self.server_root = j("srv/zali-server")
+        self.releases = j("srv/zali-server/releases")
+        self.current = j("srv/zali-server/current")
+        self.state = j("var/lib/zali-deploy")
+        self.ssh_keygen = shutil.which("ssh-keygen") if self.test else "/usr/bin/ssh-keygen"
+
+
+P = Paths()
+
+
+def log_event(event):
+    event = dict(event, at=int(time.time()))
+    try:
+        with open(os.path.join(P.state, "deploy.log"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(event, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def read_env():
+    env = {}
+    with open(P.env_file, encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            if key.startswith("export "):
+                key = key[7:].strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            env[key] = value
+    return env
+
+
+def local_base(env):
+    bind = env.get("BIND_ADDR", "127.0.0.1:3000").strip()
+    host, _, port = bind.rpartition(":")
+    if host in ("", "0.0.0.0", "[::]", "::"):
+        host = "127.0.0.1"
+    if not port.isdigit():
+        raise Refused(f"BIND_ADDR сервера не разобран: {bind!r}")
+    return f"http://{host}:{port}"
+
+
+# ---------------------------------------------------------------------------
+# Чтение и проверка пакета
+
+def read_exact(stream, n):
+    chunks = []
+    while n:
+        chunk = stream.read(min(n, 1 << 20))
+        if not chunk:
+            raise Refused("пакет оборван")
+        chunks.append(chunk)
+        n -= len(chunk)
+    return b"".join(chunks)
+
+
+def read_block(stream, limit, what):
+    (size,) = struct.unpack(">I", read_exact(stream, 4))
+    if size == 0 or size > limit:
+        raise Refused(f"{what}: недопустимый размер {size}")
+    return read_exact(stream, size)
+
+
+def verify_signature(manifest, signature):
+    with tempfile.TemporaryDirectory(prefix="zali-rr-") as tmp:
+        sig_path = os.path.join(tmp, "manifest.sig")
+        with open(sig_path, "wb") as f:
+            f.write(signature)
+        result = subprocess.run(
+            [P.ssh_keygen, "-Y", "verify", "-f", P.allowed_signers, "-I", PRINCIPAL,
+             "-n", NAMESPACE, "-s", sig_path],
+            input=manifest, capture_output=True, timeout=30,
+        )
+    if result.returncode != 0:
+        raise Refused("подпись пакета не принята")
+
+
+def check_manifest(doc):
+    if not isinstance(doc, dict) or doc.get("format") != FORMAT:
+        raise Refused("неизвестный формат манифеста")
+    with open(P.target_file, encoding="utf-8") as f:
+        target = f.read().strip()
+    if not target or doc.get("target") != target:
+        raise Refused("пакет собран для другого хоста")
+    created = doc.get("created")
+    now = time.time()
+    if not isinstance(created, int) or created < now - MANIFEST_TTL or created > now + CLOCK_SKEW:
+        raise Refused("манифест просрочен или из будущего (сверьте часы)")
+    nonce = doc.get("nonce")
+    if not isinstance(nonce, str) or not NONCE.match(nonce):
+        raise Refused("нет одноразового nonce")
+    if doc.get("action") not in ("server", "release", "rollback", "status"):
+        raise Refused("неизвестное действие")
+    files = doc.get("files", [])
+    if not isinstance(files, list) or len(files) > 64:
+        raise Refused("список файлов некорректен")
+    seen, total = set(), 0
+    for entry in files:
+        if not isinstance(entry, dict):
+            raise Refused("запись файла некорректна")
+        name, size, digest, kind = entry.get("name"), entry.get("size"), entry.get("sha256"), entry.get("kind")
+        if not isinstance(name, str) or not SAFE_NAME.match(name) or name in seen:
+            raise Refused(f"недопустимое имя файла {name!r}")
+        if kind not in MAX_FILE:
+            raise Refused(f"{name}: неизвестный вид файла")
+        if not isinstance(size, int) or size <= 0 or size > MAX_FILE[kind]:
+            raise Refused(f"{name}: недопустимый размер")
+        if not isinstance(digest, str) or not HEX64.match(digest):
+            raise Refused(f"{name}: нет SHA-256")
+        seen.add(name)
+        total += size
+    if total > MAX_TOTAL:
+        raise Refused("пакет больше допустимого")
+    return doc
+
+
+def consume_nonce(nonce):
+    """Одноразовость: файл nonce создаётся эксклюзивно; старые чистятся."""
+    folder = os.path.join(P.state, "nonces")
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    cutoff = time.time() - 2 * MANIFEST_TTL
+    for old in os.listdir(folder):
+        path = os.path.join(folder, old)
+        try:
+            if os.path.getmtime(path) < cutoff:
+                os.unlink(path)
+        except OSError:
+            pass
+    try:
+        fd = os.open(os.path.join(folder, nonce), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+    except FileExistsError:
+        raise Refused("этот пакет уже был принят (повтор)")
+
+
+def receive_files(stream, entries, staging):
+    """Файлы идут подряд в порядке манифеста; каждый сверяется с его SHA-256."""
+    os.makedirs(staging, mode=0o755)
+    for entry in entries:
+        digest = hashlib.sha256()
+        path = os.path.join(staging, entry["name"])
+        left = entry["size"]
+        with open(path, "wb") as f:
+            while left:
+                chunk = stream.read(min(left, 1 << 20))
+                if not chunk:
+                    raise Refused(f"{entry['name']}: пакет оборван")
+                digest.update(chunk)
+                f.write(chunk)
+                left -= len(chunk)
+            f.flush()
+            os.fsync(f.fileno())
+        if digest.hexdigest() != entry["sha256"]:
+            raise Refused(f"{entry['name']}: SHA-256 не совпадает с подписанным")
+        os.chmod(path, 0o644)
+    if stream.read(1):
+        raise Refused("после файлов лишние данные")
+
+
+def ensure_space(folder, need):
+    if shutil.disk_usage(folder).free < need + FREE_MARGIN:
+        raise Refused(f"мало места на диске для {need >> 20} МБ")
+
+
+# ---------------------------------------------------------------------------
+# Сервер: каталоги сборок, симлинк, рестарт, здоровье
+
+def version_key(version):
+    m = SERVER_VERSION.match(version or "")
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), "abr".index(m.group(3)), int(m.group(4)))
+
+
+def read_meta(release_dir):
+    try:
+        with open(os.path.join(P.releases, release_dir, "meta.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def current_release():
+    try:
+        target = os.readlink(P.current)
+    except OSError:
+        return None
+    name = os.path.basename(target.rstrip("/"))
+    return name if RELEASE_DIR.match(name) else None
+
+
+def switch_current(release_dir):
+    tmp = P.current + ".new"
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    os.symlink(os.path.join("releases", release_dir), tmp)
+    os.replace(tmp, P.current)
+    dir_fd = os.open(P.server_root, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def restart_service():
+    if P.test:
+        cmd = os.environ.get("ZALI_RR_TEST_RESTART", "")
+        subprocess.run(["/bin/sh", "-c", cmd], check=False, timeout=60)
+        return
+    subprocess.run(["/usr/bin/systemctl", "restart", SERVICE], check=False, timeout=90)
+
+
+def main_pid():
+    if P.test:
+        try:
+            with open(os.path.join(P.state, "test.pid"), encoding="utf-8") as f:
+                return int(f.read().strip() or 0)
+        except (OSError, ValueError):
+            return 0
+    out = subprocess.run(["/usr/bin/systemctl", "show", "-p", "MainPID", "--value", SERVICE],
+                         capture_output=True, text=True, timeout=15).stdout.strip()
+    return int(out) if out.isdigit() else 0
+
+
+def running_binary(pid):
+    if P.test or not pid:
+        return None
+    try:
+        return os.path.realpath(f"/proc/{pid}/exe")
+    except OSError:
+        return None
+
+
+def health(base):
+    try:
+        with urllib.request.urlopen(base + "/health", timeout=3) as r:
+            data = json.loads(r.read(4096))
+        return data if data.get("status") == "ok" else None
+    except (OSError, ValueError, urllib.error.URLError):
+        return None
+
+
+def wait_healthy(base, expected_binary, started_at):
+    """Поднялся именно ожидаемый бинарник, отвечает /health и не падает STABLE_SECS."""
+    deadline = time.time() + HEALTH_TIMEOUT
+    while time.time() < deadline:
+        time.sleep(1)
+        pid = main_pid()
+        data = health(base)
+        if not pid or not data:
+            continue
+        uptime = data.get("uptimeSecs")
+        if not isinstance(uptime, (int, float)) or uptime > time.time() - started_at + 2:
+            continue
+        exe = running_binary(pid)
+        if not P.test and exe != expected_binary:
+            continue
+        time.sleep(STABLE_SECS)
+        if main_pid() == pid and health(base):
+            return data
+    return None
+
+
+def activate(release_dir, base):
+    """Переключить `current` и перезапустить; при сбое вернуть прежнюю сборку."""
+    previous = current_release()
+    binary = os.path.realpath(os.path.join(P.releases, release_dir, "zali_server"))
+    switch_current(release_dir)
+    started = time.time()
+    restart_service()
+    data = wait_healthy(base, binary, started)
+    if data:
+        return previous, data
+    say(f"Сборка {release_dir} не поднялась за {HEALTH_TIMEOUT} с — возвращаю {previous or '(нет прежней)'}")
+    if previous:
+        switch_current(previous)
+        started = time.time()
+        restart_service()
+        back = wait_healthy(base, os.path.realpath(os.path.join(P.releases, previous, "zali_server")), started)
+        log_event({"event": "auto-rollback", "failed": release_dir, "to": previous, "healthy": bool(back)})
+        if back and release_dir != previous:
+            # Упавшая сборка не должна остаться целью для rollback.
+            shutil.rmtree(os.path.join(P.releases, release_dir), ignore_errors=True)
+        if not back:
+            raise Refused(f"откат на {previous} тоже не поднялся — нужен ручной разбор (journalctl -u {SERVICE})")
+        raise Refused(f"{release_dir} не поднялась, сервис возвращён на {previous}")
+    raise Refused(f"{release_dir} не поднялась, прежней сборки нет")
+
+
+def prune_releases():
+    keep = {current_release()}
+    names = [n for n in os.listdir(P.releases) if RELEASE_DIR.match(n)]
+    names.sort(key=lambda n: os.path.getmtime(os.path.join(P.releases, n)), reverse=True)
+    keep.update(names[:KEEP_RELEASES])
+    for name in names:
+        if name not in keep:
+            shutil.rmtree(os.path.join(P.releases, name), ignore_errors=True)
+            say(f"Удалена старая сборка {name}")
+    cutoff = time.time() - 86400
+    for name in os.listdir(P.releases):
+        path = os.path.join(P.releases, name)
+        if name.startswith(".incoming-") and os.path.getmtime(path) < cutoff:
+            shutil.rmtree(path, ignore_errors=True)
+
+
+def is_elf_binary(path):
+    with open(path, "rb") as f:
+        head = f.read(4)
+    return head == b"\x7fELF" or (P.test and head[:2] == b"#!")
+
+
+def action_server(doc, stream, env):
+    server = doc.get("server") or {}
+    version, commit = server.get("version", ""), server.get("commit", "")
+    if not version_key(version):
+        raise Refused(f"версия сервера {version!r} не в схеме MAJOR.MINOR{{a|b|r}}BUILD")
+    if not isinstance(commit, str) or not COMMIT.match(commit):
+        raise Refused("commit — 40 hex или пусто")
+    files = doc["files"]
+    if len(files) != 1 or files[0]["name"] != "zali_server" or files[0]["kind"] != "server":
+        raise Refused("действие server несёт ровно один файл zali_server")
+    current = current_release()
+    meta = read_meta(current) if current else {}
+    if current and not meta.get("bootstrap"):
+        if version_key(version) < (version_key(meta.get("version", "")) or (0, 0, 0, 0)):
+            raise Refused(f"{version} старее текущей {meta.get('version')}; для возврата — rollback")
+    digest = files[0]["sha256"]
+    release_dir = f"{version}-{digest[:12]}"
+    final = os.path.join(P.releases, release_dir)
+    staging = os.path.join(P.releases, f".incoming-{doc['nonce']}")
+    ensure_space(P.releases, files[0]["size"])
+    try:
+        receive_files(stream, files, staging)
+        binary = os.path.join(staging, "zali_server")
+        if not is_elf_binary(binary):
+            raise Refused("zali_server — не ELF-бинарник")
+        os.chmod(binary, 0o755)
+        if os.path.isdir(final):
+            if read_meta(release_dir).get("sha256") != digest:
+                raise Refused(f"{release_dir} уже есть с другим содержимым")
+            shutil.rmtree(staging)
+            say(f"Сборка {release_dir} уже выложена — переиспользую")
+        else:
+            with open(os.path.join(staging, "meta.json"), "w", encoding="utf-8") as f:
+                json.dump({"version": version, "commit": commit, "sha256": digest,
+                           "source": str(server.get("source", ""))[:200],
+                           "deployedAt": int(time.time()), "nonce": doc["nonce"]}, f, ensure_ascii=False)
+            os.chmod(staging, 0o755)
+            os.rename(staging, final)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    if current == release_dir:
+        say(f"Сервер уже на {release_dir} — перезапуск не нужен")
+        return
+    say(f"Переключаю {current or '(нет)'} → {release_dir}, перезапуск {SERVICE}")
+    previous, data = activate(release_dir, local_base(env))
+    log_event({"event": "server", "release": release_dir, "previous": previous, "commit": commit})
+    prune_releases()
+    say(f"OK: сервер {version} ({release_dir}) работает, /health version={data.get('version')}, "
+        f"прежняя сборка {previous or '—'} оставлена для rollback")
+
+
+def action_rollback(doc, env):
+    to = (doc.get("rollback") or {}).get("to", "")
+    if doc["files"] or not isinstance(to, str) or not RELEASE_DIR.match(to):
+        raise Refused("rollback: укажите каталог сборки вида 0.2b98-0123456789ab")
+    meta = read_meta(to)
+    binary = os.path.join(P.releases, to, "zali_server")
+    if not meta or not os.path.isfile(binary):
+        raise Refused(f"сборки {to} нет на хосте")
+    digest = hashlib.sha256()
+    with open(binary, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    if meta.get("sha256") != digest.hexdigest():
+        raise Refused(f"{to}: бинарник не совпадает с записанным при выкладке")
+    if current_release() == to:
+        say(f"OK: сервер уже на {to}")
+        return
+    previous, data = activate(to, local_base(env))
+    os.utime(os.path.join(P.releases, to))
+    log_event({"event": "rollback", "release": to, "previous": previous})
+    say(f"OK: сервер возвращён на {to} (был {previous}), /health version={data.get('version')}")
+
+
+# ---------------------------------------------------------------------------
+# Релизы клиентов
+
+def same_content(path, digest):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest() == digest
+
+
+def place(staging, entry, dest_dir, placed):
+    src = os.path.join(staging, entry["name"])
+    dest = os.path.join(dest_dir, entry["name"])
+    if os.path.exists(dest):
+        if not same_content(dest, entry["sha256"]):
+            raise Refused(f"{entry['name']} уже опубликован с другим содержимым — дайте новое имя")
+        return
+    os.rename(src, dest)
+    placed.append(dest)
+
+
+def publish(base, token, body):
+    request = urllib.request.Request(
+        base + "/api/version", data=json.dumps(body).encode(), method="POST",
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as r:
+            return r.status, ""
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(2000).decode(errors="replace")
+    except urllib.error.URLError as e:
+        return 0, str(e.reason)
+
+
+def action_release(doc, stream, env):
+    releases = doc.get("releases")
+    if not isinstance(releases, list) or not 1 <= len(releases) <= 6:
+        raise Refused("release: от 1 до 6 публикаций")
+    files = {f["name"]: f for f in doc["files"]}
+    if any(f["kind"] == "server" for f in files.values()):
+        raise Refused("release не несёт бинарник сервера")
+    artifact_for = {}
+    for body in releases:
+        if not isinstance(body, dict):
+            raise Refused("публикация — объект")
+        url = body.get("downloadUrl", "")
+        name = url.rsplit("/", 1)[-1] if isinstance(url, str) else ""
+        if not (isinstance(url, str) and url.startswith("https://") and url.endswith(f"/releases/{name}")):
+            raise Refused(f"downloadUrl должен быть https://…/releases/<файл>: {url!r}")
+        entry = files.get(name)
+        if not entry or entry["kind"] != "artifact" or entry["sha256"] != body.get("sha256"):
+            raise Refused(f"{name}: артефакт не приложен или его SHA-256 не совпадает с публикацией")
+        if not body.get("signature"):
+            raise Refused(f"{name}: публикация без подписи релиза")
+        artifact_for[id(body)] = entry
+    token = env.get("RELEASE_ADMIN_TOKEN", "")
+    if not token:
+        raise Refused("на сервере не задан RELEASE_ADMIN_TOKEN — публикация невозможна")
+    data_dir = env.get("ZALI_DATA_DIR", "")
+    if not data_dir or not os.path.isdir(data_dir):
+        raise Refused("ZALI_DATA_DIR сервера не найден")
+    releases_dir = os.path.join(data_dir, "releases")
+    notes_dir = os.path.join(releases_dir, "notes")
+    os.makedirs(notes_dir, exist_ok=True)
+    staging = os.path.join(releases_dir, f".incoming-{doc['nonce']}")
+    ensure_space(releases_dir, sum(f["size"] for f in files.values()))
+    base = local_base(env)
+    placed = []
+    published = 0
+    try:
+        receive_files(stream, doc["files"], staging)
+        for entry in doc["files"]:
+            if entry["kind"] == "media":
+                place(staging, entry, notes_dir, placed)
+        for body in releases:
+            entry = artifact_for[id(body)]
+            before = len(placed)
+            place(staging, entry, releases_dir, placed)
+            status, text = publish(base, token, body)
+            if not 200 <= status < 300:
+                for path in placed[before:]:
+                    os.unlink(path)
+                del placed[before:]
+                raise Refused(f"{body.get('platform')} {body.get('version')}: сервер ответил {status} {text}".strip())
+            published += 1
+            log_event({"event": "release", "platform": body.get("platform"), "version": body.get("version"),
+                       "file": entry["name"], "critical": bool(body.get("critical"))})
+            say(f"Опубликовано: {body.get('platform')} {body.get('version')} → {entry['name']}")
+    except Exception:
+        if not published:
+            for path in placed:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+        raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    say(f"OK: опубликовано {published}")
+
+
+def action_status(env):
+    current = current_release()
+    data = health(local_base(env))
+    meta = read_meta(current) if current else {}
+    say(f"Текущая сборка: {current or '(нет)'} версия={meta.get('version', '?')} "
+        f"commit={meta.get('commit', '') or '—'}{' (исходная, до выкладок)' if meta.get('bootstrap') else ''}")
+    say(f"/health: {json.dumps(data, ensure_ascii=False) if data else 'НЕ ОТВЕЧАЕТ'}")
+    pid = main_pid()
+    say(f"Процесс: pid={pid or '—'} бинарник={running_binary(pid) or '—'}")
+    names = sorted((n for n in os.listdir(P.releases) if RELEASE_DIR.match(n)),
+                   key=lambda n: os.path.getmtime(os.path.join(P.releases, n)), reverse=True)
+    for name in names:
+        m = read_meta(name)
+        mark = "*" if name == current else " "
+        say(f" {mark} {name}  commit={(m.get('commit') or '—')[:12]}  {m.get('source', '')}")
+    say("OK")
+
+
+def main():
+    if len(sys.argv) != 1:
+        raise Refused("аргументы не принимаются")
+    os.umask(0o022)
+    os.makedirs(P.state, mode=0o700, exist_ok=True)
+    lock = open(os.path.join(P.state, "lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise Refused("идёт другая выкладка")
+    stream = sys.stdin.buffer
+    if read_exact(stream, len(MAGIC)) != MAGIC:
+        raise Refused("это не пакет выкладки")
+    manifest = read_block(stream, MAX_MANIFEST, "манифест")
+    signature = read_block(stream, MAX_SIGNATURE, "подпись")
+    verify_signature(manifest, signature)
+    try:
+        doc = json.loads(manifest)
+    except ValueError:
+        raise Refused("манифест — не JSON")
+    doc = check_manifest(doc)
+    consume_nonce(doc["nonce"])
+    env = read_env()
+    action = doc["action"]
+    log_event({"event": "accepted", "action": action, "nonce": doc["nonce"]})
+    if action in ("rollback", "status") and doc["files"]:
+        raise Refused(f"{action} не несёт файлов")
+    if action == "server":
+        action_server(doc, stream, env)
+    elif action == "rollback":
+        action_rollback(doc, env)
+    elif action == "release":
+        action_release(doc, stream, env)
+    else:
+        action_status(env)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Refused as e:
+        log_event({"event": "refused", "reason": str(e)})
+        say(f"ERROR: {e}")
+        sys.exit(2)
+    except Exception as e:  # noqa: BLE001 — любая неожиданность: коротко, без трейса наружу
+        log_event({"event": "failed", "error": repr(e)})
+        say(f"ERROR: внутренний сбой {type(e).__name__}: {e}")
+        sys.exit(3)

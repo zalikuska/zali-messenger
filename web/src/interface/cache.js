@@ -482,7 +482,11 @@ ZaliMixin(ZaliInterface, class {
         if (!db) return null;
         const key = this.cacheEntryKey(kind, id);
         const stat = this.cacheStats().get(key);
-        if (!stat) return null;
+        // Промах/попадание — в минутную сводку `stats cache` (native_bridge.js countStat).
+        if (!stat) {
+            this.countStat?.(`cache.${kind}_miss`);
+            return null;
+        }
         try {
             const row = await this.cacheIdbRequest(
                 db.transaction(ZALI_CACHE_BLOB_STORE, 'readonly').objectStore(ZALI_CACHE_BLOB_STORE).get(key),
@@ -492,8 +496,10 @@ ZaliMixin(ZaliInterface, class {
                 // транзакции. Чинится удалением сводки, иначе она вечно
                 // занимает место в учёте и мешает вытеснению.
                 this.cacheForgetStat(key, { purgeDisk: true });
+                this.countStat?.(`cache.${kind}_broken`);
                 return null;
             }
+            this.countStat?.(`cache.${kind}_hit`);
             this.cacheNoteHit(key);
             return new Blob([row.b], { type: row.t || stat.t || 'application/octet-stream' });
         } catch (e) {
@@ -531,6 +537,8 @@ ZaliMixin(ZaliInterface, class {
                 if (row && row.b) out.set(key, new Blob([row.b], { type: row.t || 'application/octet-stream' }));
                 else this.cacheForgetStat(key, { purgeDisk: true });
             }
+            this.countStat?.('cache.prime', out.size);
+            if (out.size < keys.length) this.countStat?.('cache.prime_broken', keys.length - out.size);
         } catch (e) {
             this.trace(`cacheReadBatch failed count=${keys.length} reason=${e?.name || e?.message || e}`);
         }
@@ -684,6 +692,8 @@ ZaliMixin(ZaliInterface, class {
         this._cacheBytes = Math.max(0, this.cacheUsedBytes() - Number(current?.s || 0)) + blob.size;
         this.cacheStats().set(key, stat);
         this.scheduleCacheSummaryRefresh();
+        this.countStat?.(`cache.${kind}_put`);
+        this.countStat?.('cache.put_kb', blob.size / 1024);
         return true;
     }
 
@@ -883,6 +893,7 @@ ZaliMixin(ZaliInterface, class {
         }
         if (!doomed.length) return 0;
         this.trace(`cacheEvict entries=${doomed.length} freed=${freed} limit=${limit}`);
+        this.countStat?.('cache.evicted', doomed.length);
         await this.cacheDeleteKeys(doomed);
         return freed;
     }

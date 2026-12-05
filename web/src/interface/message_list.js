@@ -133,7 +133,17 @@ ZaliMixin(ZaliInterface, class {
         this.scheduleRenderMessages();
     }
 
+    // Замер отрисовки ленты: в сводку `stats perf render=…`, строкой — если дольше 50 мс
+    // (кадр пропал минимум трижды) — с числом сообщений и видом переписки.
     _renderMessagesNow() {
+        const t0 = this.nowMs();
+        this._renderMessagesNowImpl();
+        if (!this._messagesRenderDeferred) {
+            this.perfMeasure?.('render', t0, { slowMs: 50, details: `msgs=${this.getCurrentMessages?.()?.length ?? 0} view=${this.S.navMode || ''}` });
+        }
+    }
+
+    _renderMessagesNowImpl() {
         const box = document.getElementById('msgs');
         if (!box) return;
         // Телефон: чат, уехавший за край (открыт список, Хаб, ZaliCoin или Настройки),
@@ -296,8 +306,11 @@ ZaliMixin(ZaliInterface, class {
             const sameSender = !!(activeGroup && activeGroup.sender === item.msg.sender);
             const sameDay = !!(activeGroup && activeGroup.dayKey === item.dayKey);
             const withinWindow = !!(activeGroup && item.ts && activeGroup.lastTs && (item.ts - activeGroup.lastTs) <= GROUP_WINDOW_MS);
+            // Реакции под сообщением разрывают группу: следующее сообщение начинает новую
+            // (свой отправитель-аватар и отступ), а не прилипает к пузырю с плашкой реакции.
+            const groupEndedByReactions = !!(activeGroup && this.normalizeReactions(activeGroup.items[activeGroup.items.length - 1].msg.reactions).length);
 
-            if (isGroupable && sameSender && sameDay && withinWindow) {
+            if (isGroupable && sameSender && sameDay && withinWindow && !groupEndedByReactions) {
                 item.groupPos = 'end';
                 if (activeGroup.items.length === 1) {
                     activeGroup.items[0].groupPos = 'start';
@@ -418,11 +431,10 @@ ZaliMixin(ZaliInterface, class {
                 return;
             }
 
-            // A photo (or gif/sticker) with a caption: the image stands on its own,
-            // chrome-less and square-bottomed, and the caption sits below it in a
-            // separate bubble sized to match — a small gap between the two instead
-            // of both crammed into one padded card (the old `bubble media-card`
-            // layout, still used below for mixed/file attachments).
+            // Вложения с подписью (любые: фото, видео, аудио, файлы): плитки стоят сами
+            // по себе, без пузыря, нижняя — с прямыми нижними углами, а подпись — под
+            // ними отдельным пузырём той же ширины. Цитата ответа — в пузыре подписи:
+            // раньше в этой ветке её не было вовсе, и ответ с фото терял цитату.
             if (isImageCaption) {
                 const attachments = this.normalizeAttachments(msg.attachments);
                 const mediaHtml = attachments.map(att => this.renderAttachmentPreview(att)).join('');
@@ -435,7 +447,7 @@ ZaliMixin(ZaliInterface, class {
                 html += `<div class="bwrap image-caption-wrap">
                     ${senderLabelHtml}
                     <div class="image-caption-media">${mediaHtml}</div>
-                    <div class="bubble image-caption-text msg-time-anchor"${hoverTimeLabel ? ` title="${this.esc(hoverTimeLabel)}"` : ''}>${this.renderMessageText(msg.text)}${inlineTimeLabel ? `<span class="msg-time" aria-hidden="true">${this.esc(inlineTimeLabel)}</span>` : ''}</div>
+                    <div class="bubble image-caption-text msg-time-anchor"${hoverTimeLabel ? ` title="${this.esc(hoverTimeLabel)}"` : ''}>${this.renderReplyQuote(msg) || ''}${this.renderMessageText(msg.text)}${inlineTimeLabel ? `<span class="msg-time" aria-hidden="true">${this.esc(inlineTimeLabel)}</span>` : ''}</div>
                     ${this.renderMessageState(msg, isOut)}
                     ${this.renderMessageReactions(msg)}</div></div>`;
                 rows.push(html);

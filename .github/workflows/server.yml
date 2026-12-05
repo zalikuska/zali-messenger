@@ -5,6 +5,12 @@ name: Server build
 #
 # Артефакт грузится без упаковки (`archive: false`): имя артефакта = имя файла.
 # Скачать: gh run download <run-id> -n zali_server-linux-x86_64
+#
+# На прод попадает только этот артефакт: scripts/deploy.py проверяет attestation
+# происхождения (Sigstore: этот репозиторий, этот workflow, ветка main, коммит),
+# подписывает пакет офлайн-ключом выкладки и отдаёт приёмнику на VPS. Секретов здесь
+# нет и не должно быть: CI только собирает. Действия закреплены по SHA — тег можно
+# перевесить, коммит нет.
 
 on:
   push:
@@ -35,10 +41,18 @@ jobs:
     name: zali_server (Linux x86_64)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write      # OIDC-токен для подписи attestation (Sigstore)
+      attestations: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
 
       - uses: ./.github/actions/rust-cache
         with:
@@ -53,16 +67,23 @@ jobs:
           cp server/target/release/zali_server zali_server-linux-x86_64
           sha256sum zali_server-linux-x86_64 > zali_server-linux-x86_64.sha256
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: zali_server-linux-x86_64
           path: zali_server-linux-x86_64
           archive: false
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: zali_server-linux-x86_64.sha256
           path: zali_server-linux-x86_64.sha256
           archive: false
           if-no-files-found: error
+
+      # Подписанное заявление «этот SHA-256 собран из <коммит> этим workflow».
+      # Проверка — gh attestation verify в scripts/deploy.py; PR-сборки не заверяются.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: github.event_name != 'pull_request'
+        with:
+          subject-path: zali_server-linux-x86_64

@@ -123,8 +123,13 @@ cargo test --manifest-path server/Cargo.toml   # интеграционные, �
 устройств: клиенты сами шлют отчёты (кнопка «Отправить диагностику» и автоматически при
 сбое звонка/доставки/WS/JS — `web/src/interface/diagnostic_reports.js`), читать —
 `python3 scripts/diag_reports.py metrics|list|show` (`ZALI_API_URL`, `ZALI_ADMIN_TOKEN` =
-`RELEASE_ADMIN_TOKEN` сервера). Логи шеллов: macOS `zali-debug.log`, Windows `zali-win.log`
-(оба с ротацией в `.1` на 8 МБ). После правки
+`RELEASE_ADMIN_TOKEN` сервера; `show --cat voice|keys|net|msg|update|app|perf|cache`, `--warn` — срез трейса;
+раз в минуту трейс пишет сводки `stats <кат> …` — промахи кеша, версии конвертов, сбои расшифровки,
+длительности, — `countStat`/`perfMeasure` в `native_bridge.js`). Логи
+шеллов: macOS `zali-debug.log`, Windows `zali-win.log` (оба с ротацией в `.1` на 8 МБ) и рядом только
+WARN/ERROR — `zali-errors.log` / `zali-win-errors.log`. Сервер: без `ZALI_LOG_DIR` всё в stdout, с ним —
+`server`/`access`/`errors` с суточной ротацией (`server/src/logging.rs`); паники и SQL дольше 250 мс — WARN/ERROR
+в журнал. После правки
 скиллов, `CLAUDE.md` или констант, на которые они ссылаются, — `python3 scripts/check_docs.py`.
 
 Хуки проекта (`.claude/settings.json`, код в `scripts/hooks/`): `graphify_hint.py` требует graphify

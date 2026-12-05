@@ -577,6 +577,14 @@ ZaliMixin(ZaliInterface, class {
             // active call's state (the RTCPeerConnections kept running headless).
             // Auto-reject instead; the server allows the target of a ringing room
             // to reject it, so the caller gets a normal voice_call_rejected.
+            //
+            // Критическое обновление закрыло приложение (update_screen.js): звонок
+            // некому принять, а звонил бы он под экраном блокировки — отклоняем сразу.
+            if (this.criticalUpdateGateActive?.()) {
+                this.voiceDiag('incoming-invite-critical-update', { roomId, from }, 'WARN');
+                this.sendVoiceEvent({ type: 'voice_call_reject', roomId, inviter: from });
+                return;
+            }
             const activeRoomId = String(this.voice.roomId || '').trim();
             // Mutual invite is GLARE, not "busy". isInActiveCall() counts 'calling'
             // and 'incoming', so a merely ringing invite made us auto-reject anything

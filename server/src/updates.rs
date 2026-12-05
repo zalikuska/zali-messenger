@@ -13,6 +13,14 @@
 //! предыдущий релиз: клиент просит `?channels=b,r`, а сервер отдаёт самую новую
 //! версию среди этих каналов. Без `channels` (старые клиенты) отдаётся последний
 //! release, а если релизов ещё нет — самая новая версия любого канала, как раньше.
+//!
+//! **Патчноут.** Кроме короткого `notes` релиз несёт `patchNotes` — статью из блоков
+//! (заголовок, текст, список, картинка, видео), её показывает экран обновления
+//! (`web/src/interface/update_screen.js`). Медиа — только файлы оператора из
+//! `releases/notes/`, раздаются публично по `/release-notes/<имя>` (ServeDir: Range для
+//! видео, тип по расширению). Ссылок наружу в патчноуте нет: клиент собирает адрес сам,
+//! и чужой хост не узнает, кто открыл экран обновления. Подписью патчноут не покрыт —
+//! клиент показывает его только как текст и медиа со своего сервера.
 
 use crate::AppState;
 use axum::{
@@ -46,6 +54,10 @@ pub(crate) struct ReleaseResponse {
     download_url: String,
     sha256: String,
     mandatory: bool,
+    /// Критическое обновление: клиент закрывает приложение алым экраном, пока оно
+    /// не установлено (web/src/interface/update_screen.js). Всегда идёт вместе с
+    /// `mandatory` — клиенты до этого поля видят хотя бы окно без «Позже».
+    critical: bool,
     #[serde(rename = "publishedAt")]
     published_at: i64,
     /// ES256 (r‖s, base64) официального ключа разработчиков над
@@ -54,6 +66,9 @@ pub(crate) struct ReleaseResponse {
     signature: String,
     /// `a` | `b` | `r` — канал этой сборки (по версии).
     channel: String,
+    /// Патчноут: `{ title, blocks: [...] }` (см. `normalize_patch_notes`) или null.
+    #[serde(rename = "patchNotes")]
+    patch_notes: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,8 +82,130 @@ pub(crate) struct PublishReleaseRequest {
     sha256: String,
     #[serde(default)]
     mandatory: bool,
+    /// Блокирующее обновление (см. `ReleaseResponse::critical`); подразумевает `mandatory`.
+    #[serde(default)]
+    critical: bool,
     #[serde(default)]
     signature: String,
+    #[serde(default, rename = "patchNotes")]
+    patch_notes: Option<serde_json::Value>,
+}
+
+/// Каталог медиа патчноутов внутри `releases_dir`.
+pub(crate) fn release_notes_dir(releases_dir: &std::path::Path) -> std::path::PathBuf {
+    releases_dir.join("notes")
+}
+
+const PATCH_NOTES_MAX_BYTES: usize = 64 * 1024;
+const PATCH_NOTES_MAX_BLOCKS: usize = 80;
+const PATCH_NOTES_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
+const PATCH_NOTES_VIDEO_EXTS: &[&str] = &["mp4", "webm"];
+
+fn patch_text(value: Option<&serde_json::Value>, max_chars: usize, what: &str, required: bool) -> Result<String, String> {
+    let text = match value {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.trim().to_string(),
+        Some(_) => return Err(format!("{what}: ожидается строка")),
+    };
+    if required && text.is_empty() {
+        return Err(format!("{what}: пусто"));
+    }
+    if text.chars().count() > max_chars {
+        return Err(format!("{what}: длиннее {max_chars} символов"));
+    }
+    if text.chars().any(|c| c.is_control() && c != '\n') {
+        return Err(format!("{what}: управляющие символы"));
+    }
+    Ok(text)
+}
+
+/// Имя медиафайла патчноута: безопасное имя, разрешённое расширение и файл, реально
+/// лежащий в `releases/notes/` — опечатка всплывает при публикации, а не дырой на экране.
+fn patch_media(value: Option<&serde_json::Value>, exts: &[&str], notes_dir: &std::path::Path, what: &str) -> Result<String, String> {
+    let name = value.and_then(serde_json::Value::as_str).map(str::trim).unwrap_or("");
+    if !is_safe_release_filename(name) {
+        return Err(format!("{what}: недопустимое имя файла «{name}»"));
+    }
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    if !exts.contains(&ext.as_str()) {
+        return Err(format!("{what}: «{name}» — допустимы {}", exts.join(", ")));
+    }
+    if !notes_dir.join(name).is_file() {
+        return Err(format!("{what}: файла «{name}» нет в releases/notes/ на сервере"));
+    }
+    Ok(name.to_string())
+}
+
+/// Проверяет патчноут и собирает его заново только из известных полей: в базу не
+/// попадает ничего, кроме заголовка и блоков `heading`/`text`/`list`/`image`/`video`.
+/// Пустой (нет блоков) — `None`.
+pub(crate) fn normalize_patch_notes(
+    raw: &serde_json::Value,
+    notes_dir: &std::path::Path,
+) -> Result<Option<serde_json::Value>, String> {
+    use serde_json::{json, Value};
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let obj = raw.as_object().ok_or("patchNotes: ожидается объект")?;
+    let title = patch_text(obj.get("title"), 160, "patchNotes.title", false)?;
+    let blocks = obj
+        .get("blocks")
+        .and_then(Value::as_array)
+        .ok_or("patchNotes.blocks: ожидается массив")?;
+    if blocks.is_empty() {
+        return Ok(None);
+    }
+    if blocks.len() > PATCH_NOTES_MAX_BLOCKS {
+        return Err(format!("patchNotes: больше {PATCH_NOTES_MAX_BLOCKS} блоков"));
+    }
+    let mut out = Vec::with_capacity(blocks.len());
+    for (i, block) in blocks.iter().enumerate() {
+        let at = format!("блок {}", i + 1);
+        let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+        let clean = match kind {
+            "heading" => json!({ "type": "heading", "text": patch_text(block.get("text"), 200, &at, true)? }),
+            "text" => json!({ "type": "text", "text": patch_text(block.get("text"), 4000, &at, true)? }),
+            "list" => {
+                let items = block
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| format!("{at}: items — массив строк"))?;
+                if items.is_empty() || items.len() > 30 {
+                    return Err(format!("{at}: в списке от 1 до 30 пунктов"));
+                }
+                let items = items
+                    .iter()
+                    .map(|item| patch_text(Some(item), 500, &at, true))
+                    .collect::<Result<Vec<_>, _>>()?;
+                json!({ "type": "list", "items": items })
+            }
+            "image" => json!({
+                "type": "image",
+                "src": patch_media(block.get("src"), PATCH_NOTES_IMAGE_EXTS, notes_dir, &at)?,
+                "caption": patch_text(block.get("caption"), 300, &at, false)?,
+            }),
+            "video" => {
+                let poster = match block.get("poster").and_then(Value::as_str).map(str::trim) {
+                    Some(p) if !p.is_empty() => patch_media(Some(&json!(p)), PATCH_NOTES_IMAGE_EXTS, notes_dir, &at)?,
+                    _ => String::new(),
+                };
+                json!({
+                    "type": "video",
+                    "src": patch_media(block.get("src"), PATCH_NOTES_VIDEO_EXTS, notes_dir, &at)?,
+                    "poster": poster,
+                    "caption": patch_text(block.get("caption"), 300, &at, false)?,
+                })
+            }
+            other => return Err(format!("{at}: неизвестный тип «{other}»")),
+        };
+        out.push(clean);
+    }
+    let value = json!({ "title": title, "blocks": out });
+    if value.to_string().len() > PATCH_NOTES_MAX_BYTES {
+        return Err(format!("patchNotes: больше {} КиБ", PATCH_NOTES_MAX_BYTES / 1024));
+    }
+    Ok(Some(value))
 }
 
 /// Сообщение, которое подписывается: платформа, версия, SHA-256 и ссылка.
@@ -177,12 +314,23 @@ pub(crate) async fn init_release_channels(pool: &sqlx::SqlitePool) {
             mandatory INTEGER NOT NULL DEFAULT 0,
             published_at INTEGER NOT NULL,
             signature TEXT NOT NULL DEFAULT '',
+            critical INTEGER NOT NULL DEFAULT 0,
+            patch_notes TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (platform, channel)
         )",
     )
     .execute(pool)
     .await
     .expect("Ошибка создания таблицы app_releases_v2");
+    // Таблица на проде появилась раньше флага: ошибка «колонка уже есть» ожидаема.
+    sqlx::query("ALTER TABLE app_releases_v2 ADD COLUMN critical INTEGER NOT NULL DEFAULT 0")
+        .execute(pool)
+        .await
+        .ok();
+    sqlx::query("ALTER TABLE app_releases_v2 ADD COLUMN patch_notes TEXT NOT NULL DEFAULT ''")
+        .execute(pool)
+        .await
+        .ok();
     let legacy = sqlx::query(
         "SELECT platform, version, notes, download_url, sha256, mandatory, published_at, signature FROM app_releases",
     )
@@ -309,7 +457,7 @@ pub(crate) async fn get_latest_version(
     }
 
     let rows = sqlx::query(
-        "SELECT platform, channel, version, notes, download_url, sha256, mandatory, published_at, signature
+        "SELECT platform, channel, version, notes, download_url, sha256, mandatory, critical, published_at, signature, patch_notes
          FROM app_releases_v2 WHERE platform = ?",
     )
     .bind(&platform)
@@ -341,10 +489,12 @@ pub(crate) async fn get_latest_version(
             notes: row.get("notes"),
             download_url: row.get("download_url"),
             sha256: row.get("sha256"),
-            mandatory: row.get::<i64, _>("mandatory") != 0,
+            mandatory: row.get::<i64, _>("mandatory") != 0 || row.get::<i64, _>("critical") != 0,
+            critical: row.get::<i64, _>("critical") != 0,
             published_at: row.get("published_at"),
             signature: row.get("signature"),
             channel: row.get("channel"),
+            patch_notes: serde_json::from_str(&row.get::<String, _>("patch_notes")).ok(),
         })
         .into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -393,17 +543,30 @@ pub(crate) async fn publish_version(
         warn!("Релиз опубликован БЕЗ подписи platform={} version={}: клиенты не станут его скачивать", platform, version);
     }
 
+    let patch_notes = match &body.patch_notes {
+        Some(raw) => match normalize_patch_notes(raw, &release_notes_dir(&state.releases_dir)) {
+            Ok(value) => value.map(|v| v.to_string()).unwrap_or_default(),
+            Err(reason) => {
+                warn!("Патчноут отклонён platform={} version={}: {}", platform, version, reason);
+                return (StatusCode::BAD_REQUEST, reason).into_response();
+            }
+        },
+        None => String::new(),
+    };
+
     let published_at = chrono::Utc::now().timestamp();
     let channel = channel_of(&version).to_string();
     let result = sqlx::query(
-        "INSERT INTO app_releases_v2 (platform, channel, version, notes, download_url, sha256, mandatory, published_at, signature)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "INSERT INTO app_releases_v2 (platform, channel, version, notes, download_url, sha256, mandatory, critical, published_at, signature, patch_notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(platform, channel) DO UPDATE SET
             version = excluded.version,
             notes = excluded.notes,
             download_url = excluded.download_url,
             sha256 = excluded.sha256,
             mandatory = excluded.mandatory,
+            critical = excluded.critical,
+            patch_notes = excluded.patch_notes,
             published_at = excluded.published_at,
             signature = excluded.signature",
     )
@@ -413,17 +576,19 @@ pub(crate) async fn publish_version(
     .bind(body.notes.trim())
     .bind(&download_url)
     .bind(&sha256)
-    .bind(body.mandatory as i64)
+    .bind((body.mandatory || body.critical) as i64)
+    .bind(body.critical as i64)
     .bind(published_at)
     .bind(&signature)
+    .bind(&patch_notes)
     .execute(&state.db)
     .await;
 
     match result {
         Ok(_) => {
             info!(
-                "Опубликован релиз platform={} channel={} version={}",
-                platform, channel, version
+                "Опубликован релиз platform={} channel={} version={} critical={}",
+                platform, channel, version, body.critical
             );
             // Клиенты узнают о релизе сразу, а не при следующем входе: событие несёт
             // только «что появилось», а ссылку, SHA-256 и подпись клиент по-прежнему
@@ -433,6 +598,7 @@ pub(crate) async fn publish_version(
                 "platform": platform,
                 "channel": channel,
                 "version": version,
+                "critical": body.critical,
             });
             crate::realtime::broadcast_json(&state, event.to_string()).await;
             StatusCode::NO_CONTENT.into_response()

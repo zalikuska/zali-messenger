@@ -14,11 +14,14 @@
             publicByUser: (username) => apiRoute(`/users/${encodeURIComponent(username)}/devices`),
         },
         presence: apiRoute('/presence'),
+        // Время сервера: окно конвертов v2 решается по нему, а не по часам устройства.
+        time: apiRoute('/time'),
         vault: {
             events: apiRoute('/vault/events'),
         },
         keyEnvelopes: {
-            list: (deviceId = '') => apiRoute(`/key-envelopes${deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : ''}`),
+            // account — отдать и конверты, адресованные аккаунту (v4, account_keys.js).
+            list: (deviceId = '', { account = false } = {}) => apiRoute(`/key-envelopes${deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : ''}${account ? `${deviceId ? '&' : '?'}account=1` : ''}`),
             base: apiRoute('/key-envelopes'),
         },
         conversationKeys: {
@@ -53,6 +56,13 @@
             passwordReset: apiRoute('/auth/password-reset'),
             passwordResetVerify: apiRoute('/auth/password-reset/verify'),
             passwordResetComplete: apiRoute('/auth/password-reset/complete'),
+            // Вход без пароля на сервере (account_keys.js, docs/ACCOUNT_KEYS_PLAN.md).
+            params: (username) => apiRoute(`/auth/params?username=${encodeURIComponent(username)}`),
+            upgrade: apiRoute('/auth/upgrade'),
+        },
+        account: {
+            keyBundle: apiRoute('/account/key-bundle'),
+            keysOf: (username) => apiRoute(`/users/${encodeURIComponent(username)}/account-keys`),
         },
         // «Восстановить переписку» через собеседника (server/src/history_recovery.rs).
         historyRecovery: {

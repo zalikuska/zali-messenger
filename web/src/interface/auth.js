@@ -108,11 +108,14 @@ ZaliMixin(ZaliInterface, class {
             if (this.nativeSupports('sessionSync')) {
                 this.syncNativeSession();
             }
-            if (this.S.session?.token) {
-                this.checkForAppUpdate();
-            }
+            // Критическое обновление блокирует и без входа: сначала запомненное с прошлого
+            // запуска (работает без сети), затем живая проверка — /api/version публичный.
+            void this.restoreCriticalUpdate();
+            this.checkForAppUpdate();
         } finally {
             this.sessionBootstrapInProgress = false;
+            // Время старта от открытия страницы/WebView до готового интерфейса — одна строка.
+            this.trace(`perf boot ms=${Math.round(this.nowMs())} session=${!!this.S.session?.token}`);
             this.rehydratePendingOutbox();
             this.scheduleFlushPendingOutbox(300);
             // Whatever the outcome (restored / login form / guest), updateAuthView()
@@ -307,6 +310,8 @@ ZaliMixin(ZaliInterface, class {
 
         this.S.session = { username, token, guest };
         if (username && username !== previousUsername) {
+            // Повторы загрузки предыдущего аккаунта здесь уже не нужны (см. также logout()).
+            this.cancelBrowserMessageRetries?.();
             const userCachedMessages = this.loadStoredMessageCache();
             this.S.chats = userCachedMessages.chats && typeof userCachedMessages.chats === 'object'
                 ? userCachedMessages.chats
@@ -314,6 +319,8 @@ ZaliMixin(ZaliInterface, class {
             this.S.serverChats = userCachedMessages.serverChats && typeof userCachedMessages.serverChats === 'object'
                 ? userCachedMessages.serverChats
                 : {};
+            // PWA: байты фото из IndexedDB дозаполняются асинхронно, после первой отрисовки.
+            void this.restoreBrowserAttachmentBytes();
             // Кеш, сохранённый до исправления, уже держит дубли записей о звонках
             // (текстом рядом с карточкой) — сводим их один раз при входе.
             for (const arr of Object.values(this.S.chats)) this.collapseCallRecordRows(arr);
@@ -700,6 +707,17 @@ ZaliMixin(ZaliInterface, class {
                     }
                 }
                 if (superseded()) { this.trace(`postAuthSetup superseded reason=${reason} run=${runId}`); return; }
+                // Ключ аккаунта (account_keys.js). Сессия, восстановленная со старой
+                // схемой, хранит парольной фразой сам пароль — им аккаунт и переводится,
+                // без повторного ввода. Дальше vault живёт под секретом из DEK.
+                const account = await this.timeStage('ensureAccountKeys', () => this.ensureAccountKeysForSession(code));
+                const migrateVaultFrom = account.migrateFrom || '';
+                if (account.code && account.code !== code) {
+                    code = account.code;
+                    this.S.auth.vaultPassphrase = code;
+                    saveUnlockSecret = true;
+                }
+                if (superseded()) { this.trace(`postAuthSetup superseded reason=${reason} run=${runId}`); return; }
                 if (saveUnlockSecret && code) {
                     await this.timeStage('saveVaultUnlockSecret', () => this.saveVaultUnlockSecret(code, token));
                 }
@@ -720,10 +738,16 @@ ZaliMixin(ZaliInterface, class {
                     ...(this.profilesEnabled() ? [this.timeStage('loadFriendRequests', () => this.loadFriendRequests())] : []),
                 ]);
                 await this.timeStage('bootstrapDeviceTrust', () => this.bootstrapDeviceTrust());
+                if (migrateVaultFrom) {
+                    // Один раз на аккаунт: прочитать vault под паролем и опубликовать под
+                    // секретом из DEK — до разбора ключей, иначе свежее устройство не
+                    // увидело бы ключей, лежащих только в старом vault.
+                    await this.timeStage('migrateCloudVault', () => this.migrateCloudVaultToAccountSecret(migrateVaultFrom, code, { reason }));
+                }
                 await this.timeStage('restoreCloudVaultSnapshot', () => this.restoreCloudVaultSnapshot({ reason }));
                 if (superseded()) { this.trace(`postAuthSetup superseded reason=${reason} run=${runId}`); return; }
                 await Promise.allSettled([
-                    this.timeStage('syncIncomingKeyEnvelopes', () => this.syncIncomingKeyEnvelopes({ reason })),
+                    this.timeStage('syncIncomingKeyEnvelopes', () => this.syncIncomingKeyEnvelopes({ reason, force: true })),
                     uiLoads,
                 ]);
                 this.addLogEntry({ type: 'INFO', msg: `⏱ postAuthSetup ВСЕГО (reason=${reason}): ${Math.round(this.nowMs() - tStart)} мс`, ts: new Date().toLocaleTimeString() });
@@ -771,8 +795,13 @@ ZaliMixin(ZaliInterface, class {
         this.updateAuthView();
 
         try {
+            // Пароль на сервер не уходит (account_keys.js): из него здесь выводятся
+            // ключ входа и ключ хранилища. Исключение — первый вход в аккаунт старой
+            // схемы: сервер сверит пароль последний раз и переведёт аккаунт.
+            const prepared = await this.prepareAuthRequest(mode, username, password);
+
             if (this.isWindowsNativeAuth()) {
-                return await this.executeNativeAuth(mode, username, password, { logAttempt });
+                return await this.executeNativeAuth(mode, username, password, { logAttempt, prepared });
             }
 
             const endpoint = mode === 'register' ? this.apiRoutes.auth.register : this.apiRoutes.auth.login;
@@ -788,7 +817,7 @@ ZaliMixin(ZaliInterface, class {
                 return await this.apiFetch(endpoint, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ username, password }),
+                    body: JSON.stringify(prepared.body),
                     timeoutMs: AUTH_REQUEST_TIMEOUT_MS,
                     interactive: true,
                 });
@@ -855,10 +884,10 @@ ZaliMixin(ZaliInterface, class {
                 if (typeof data.cloudVaultSyncEnabled !== 'undefined') {
                     this.applyVaultCloudSyncEnabled(!!data.cloudVaultSyncEnabled, { persistLocal: true });
                 }
-                this.S.auth.vaultPassphrase = String(password || '').trim();
+                const account = await this.finishAuthWithAccount(prepared, password);
                 this.setAuthMode('login', { clearInputs: true, focus: false });
                 this.startPostAuthSetup({
-                    passphrase: password,
+                    passphrase: account.vaultPassphrase,
                     reason: 'register',
                     saveUnlockSecret: true,
                     resetVault: true,
@@ -874,6 +903,7 @@ ZaliMixin(ZaliInterface, class {
                 // Оно встанет после шага с почтой: пока открыт шаг, экран входа не уходит.
                 this.queueWelcomeTour?.(this.myName());
                 this.beginRegistrationEmailStep(password);
+                this.offerRecoveryKeyAfterRegistration?.();
                 return true;
             }
 
@@ -893,10 +923,10 @@ ZaliMixin(ZaliInterface, class {
             if (typeof data.cloudVaultSyncEnabled !== 'undefined') {
                 this.applyVaultCloudSyncEnabled(!!data.cloudVaultSyncEnabled, { persistLocal: true });
             }
-            this.S.auth.vaultPassphrase = String(password || '').trim();
+            const account = await this.finishAuthWithAccount(prepared, password);
             this.setAuthMode('login', { clearInputs: true, focus: false });
             this.startPostAuthSetup({
-                passphrase: password,
+                passphrase: account.vaultPassphrase,
                 reason: 'login',
                 saveUnlockSecret: true,
                 resetVault: true,
@@ -948,13 +978,15 @@ ZaliMixin(ZaliInterface, class {
         }
     }
 
-    async executeNativeAuth(mode, username, password, { logAttempt = true } = {}) {
+    async executeNativeAuth(mode, username, password, { logAttempt = true, prepared = null } = {}) {
         const requestId = `auth-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        // Оболочка шлёт готовое тело как есть: пароля в нём нет (кроме перевода
+        // аккаунта старой схемы — там его сверяет сервер последний раз).
         const request = {
             type: NativeMessageTypes.AUTH_REQUEST,
             mode,
             username,
-            password,
+            body: JSON.stringify(prepared?.body || { username, password }),
             requestId,
         };
 
@@ -969,20 +1001,33 @@ ZaliMixin(ZaliInterface, class {
         const nativeAuthTimeoutMs = mode === 'register'
             ? AUTH_REQUEST_TIMEOUT_MS * 2
             : AUTH_REQUEST_TIMEOUT_MS;
-        const payload = await new Promise((resolve, reject) => {
-            const timeoutId = setTimeout(() => {
-                this.nativeAuthRequests.delete(requestId);
-                reject(new Error('Не удалось связаться с сервером'));
-            }, nativeAuthTimeoutMs);
+        let payload;
+        try {
+            payload = await new Promise((resolve, reject) => {
+                const timeoutId = setTimeout(() => {
+                    this.nativeAuthRequests.delete(requestId);
+                    reject(new Error('Не удалось связаться с сервером'));
+                }, nativeAuthTimeoutMs);
 
-            this.nativeAuthRequests.set(requestId, { resolve, reject, timeoutId });
+                this.nativeAuthRequests.set(requestId, { resolve, reject, timeoutId });
 
-            if (!this.postNativeMessage(request)) {
-                clearTimeout(timeoutId);
-                this.nativeAuthRequests.delete(requestId);
-                reject(new Error('Не удалось связаться с сервером'));
+                if (!this.postNativeMessage(request)) {
+                    clearTimeout(timeoutId);
+                    this.nativeAuthRequests.delete(requestId);
+                    reject(new Error('Не удалось связаться с сервером'));
+                }
+            });
+        } catch (error) {
+            // «Логин занят» — тот же повтор входом, что делал сам Windows-шелл, пока
+            // тело собирал он (теперь его собирает веб, и у входа тело другое).
+            if (mode === 'register' && error?.status === 409) {
+                return this.executeNativeAuth('login', username, password, {
+                    logAttempt: false,
+                    prepared: await this.prepareAuthRequest('login', username, password),
+                });
             }
-        });
+            throw error;
+        }
 
         const data = payload?.data || payload;
         this.applySession({
@@ -993,10 +1038,10 @@ ZaliMixin(ZaliInterface, class {
         if (typeof data.cloudVaultSyncEnabled !== 'undefined') {
             this.applyVaultCloudSyncEnabled(!!data.cloudVaultSyncEnabled, { persistLocal: true });
         }
-        this.S.auth.vaultPassphrase = String(password || '').trim();
+        const account = await this.finishAuthWithAccount(prepared, password);
         this.setAuthMode('login', { clearInputs: true, focus: false });
         this.startPostAuthSetup({
-            passphrase: password,
+            passphrase: account.vaultPassphrase,
             reason: 'native-auth',
             saveUnlockSecret: true,
             resetVault: true,
@@ -1005,6 +1050,7 @@ ZaliMixin(ZaliInterface, class {
         if (mode === 'register') {
             this.queueWelcomeTour?.(this.myName());
             this.beginRegistrationEmailStep(password);
+            this.offerRecoveryKeyAfterRegistration?.();
         }
         this.addLogEntry({
             type: 'SUCCESS',
@@ -1061,8 +1107,25 @@ ZaliMixin(ZaliInterface, class {
         if (payload.ok) {
             pending.resolve(payload);
         } else {
-            pending.reject(new Error(payload.error || 'Не удалось войти'));
+            const error = new Error(payload.error || 'Не удалось войти');
+            if (payload.status) error.status = Number(payload.status);
+            pending.reject(error);
         }
+    }
+
+    // После ответа сервера: ключ аккаунта (account_keys.js) и парольная фраза
+    // облачного vault. Сбой здесь не отменяет вход — переписка просто останется без
+    // облачной синхронизации ключей, а postAuthSetup попробует ещё раз.
+    async finishAuthWithAccount(prepared, password) {
+        let result = { vaultPassphrase: '' };
+        try {
+            result = await this.completeAccountLogin(prepared || { scheme: 'password' }, password);
+        } catch (e) {
+            this.addLogEntry({ type: 'WARN', msg: `Ключ аккаунта не поднят: ${e?.message || e}`, ts: new Date().toLocaleTimeString() });
+            this.trace(`finishAuthWithAccount failed error=${e?.message || e}`);
+        }
+        this.S.auth.vaultPassphrase = String(result.vaultPassphrase || '').trim();
+        return result;
     }
 
     async submitAuth(mode) {
@@ -1102,8 +1165,9 @@ ZaliMixin(ZaliInterface, class {
                 return;
             }
 
-            if (password.length < 8) {
-                const msg = 'Пароль должен быть не менее 8 символов';
+            const policyError = this.localPasswordPolicyError(username, password);
+            if (policyError) {
+                const msg = policyError;
                 this.S.auth.error = msg;
                 if (errorBox) errorBox.textContent = msg;
                 this.addLogEntry({ type: 'WARN', msg: `Регистрация отклонена для ${username}: ${msg}`, ts: new Date().toLocaleTimeString() });
@@ -1172,11 +1236,15 @@ ZaliMixin(ZaliInterface, class {
     }
 
     /**
-     * Смена пароля. Пароль аккаунта — это ещё и парольная фраза облачного vault
-     * (ключи переписок зашифрованы им на сервере), поэтому одной смены на сервере
-     * мало: сначала vault синхронизируется под старым паролем, затем сервер меняет
-     * пароль (и отзывает все токены), и vault публикуется заново — уже под новым.
-     * Иначе следующий вход с новым паролем не прочитал бы ни одного ключа.
+     * Смена пароля. Две схемы:
+     *  • derived-v1 (account_keys.js): на сервер уходят ключи входа из старого и
+     *    нового пароля, новая соль и DEK связки, перезавёрнутый новым ключом
+     *    хранилища, — одной транзакцией. Vault ключей переписок живёт под секретом из
+     *    DEK и не перепубликуется.
+     *  • password (старые аккаунты): пароль — ещё и парольная фраза облачного vault,
+     *    поэтому сначала vault синхронизируется под старым паролем, затем сервер
+     *    меняет пароль (и отзывает все токены), и vault публикуется заново — уже под
+     *    новым. Иначе следующий вход с новым паролем не прочитал бы ни одного ключа.
      */
     async changePassword() {
         if (this._changePasswordBusy) return;
@@ -1195,8 +1263,9 @@ ZaliMixin(ZaliInterface, class {
             this.setChangePasswordStatus('Новый пароль и повтор не совпадают.', 'error');
             return;
         }
-        if (next.length < 8) {
-            this.setChangePasswordStatus('Новый пароль должен быть не короче 8 символов.', 'error');
+        const policyError = this.localPasswordPolicyError(this.myName(), next);
+        if (policyError) {
+            this.setChangePasswordStatus(`${policyError}.`, 'error');
             return;
         }
         if (next === current) {
@@ -1207,36 +1276,67 @@ ZaliMixin(ZaliInterface, class {
         const btn = document.getElementById('changePasswordBtn');
         if (btn) btn.disabled = true;
         this.setChangePasswordStatus('Меняем пароль…');
+        let republished = true;
         try {
-            // 1. Свежий vault под старым паролем: ключи, которые есть только на
-            // сервере (или только здесь), не должны потеряться при перешифровании.
-            if (this.isVaultCloudSyncEnabled() && this.S.auth?.vaultPassphrase) {
-                await this.syncCloudVaultPackage({ reason: 'pre-password-change' });
-            }
-            // 2. Сервер сверяет текущий пароль, меняет его и выдаёт новый токен.
-            const res = await this.apiFetch(this.apiRoutes.auth.password, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ currentPassword: current, newPassword: next }),
-                interactive: true,
-            });
-            if (!res.ok) {
-                throw new Error((await res.text()) || 'Не удалось сменить пароль');
-            }
-            const data = await res.json();
-            this.applySession({
-                username: data.username || this.myName(),
-                token: data.token,
-                guest: false,
-            });
-            // 3. Новый пароль = новая парольная фраза: запечатать её новым токеном
-            // и опубликовать vault заново (force — старые события ему не читаются).
-            this.S.auth.vaultPassphrase = next;
-            await this.saveVaultUnlockSecret(next, data.token);
-            let republished = true;
-            if (this.isVaultCloudSyncEnabled()) {
-                republished = await this.syncCloudVaultPackage({ passphrase: next, reason: 'password-change', force: true });
-                if (!republished) this.scheduleCloudVaultSync?.(3000);
+            // Переведённый аккаунт (account_keys.js): на сервер уходят ключи входа из
+            // старого и нового пароля, новая соль и DEK, перезавёрнутый новым ключом
+            // хранилища. Vault ключей переписок живёт под секретом из DEK и не меняется.
+            const derived = await this.buildDerivedPasswordChange(current, next);
+            if (derived) {
+                const res = await this.apiFetch(this.apiRoutes.auth.password, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(derived.body),
+                    interactive: true,
+                });
+                if (!res.ok) {
+                    const text = await res.text();
+                    throw new Error(res.status === 403 ? 'Неверный текущий пароль' : (text || 'Не удалось сменить пароль'));
+                }
+                const data = await res.json();
+                this.applySession({ username: data.username || this.myName(), token: data.token, guest: false });
+                this.rememberAuthKdf(this.myName(), derived.params);
+                // Состояние — из связки на сервере (DEK, открытый текущим паролем):
+                // локальная копия могла устареть после ротации на другом устройстве.
+                this.saveAccountState(derived.state);
+                this.S.accountKeyStale = false;
+                this.S.accountKeyLocked = false;
+                // Парольная фраза vault та же (секрет из DEK), но applySession на новом
+                // токене её сбросил, а запечатана она токеном — вернуть и перезапечатать.
+                const vaultPassphrase = await this.accountVaultSecret(this.loadAccountState());
+                if (vaultPassphrase) this.S.auth.vaultPassphrase = vaultPassphrase;
+                await this.saveVaultUnlockSecret(this.S.auth.vaultPassphrase, data.token);
+                this._authProofMemo = null;
+            } else {
+                // 1. Свежий vault под старым паролем: ключи, которые есть только на
+                // сервере (или только здесь), не должны потеряться при перешифровании.
+                if (this.isVaultCloudSyncEnabled() && this.S.auth?.vaultPassphrase) {
+                    await this.syncCloudVaultPackage({ reason: 'pre-password-change' });
+                }
+                // 2. Сервер сверяет текущий пароль, меняет его и выдаёт новый токен.
+                const res = await this.apiFetch(this.apiRoutes.auth.password, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ currentPassword: current, newPassword: next }),
+                    interactive: true,
+                });
+                if (!res.ok) {
+                    throw new Error((await res.text()) || 'Не удалось сменить пароль');
+                }
+                const data = await res.json();
+                this.applySession({
+                    username: data.username || this.myName(),
+                    token: data.token,
+                    guest: false,
+                });
+                // 3. Новый пароль = новая парольная фраза: запечатать её новым токеном
+                // и опубликовать vault заново (force — старые события ему не читаются).
+                this.S.auth.vaultPassphrase = next;
+                await this.saveVaultUnlockSecret(next, data.token);
+                if (this.isVaultCloudSyncEnabled()) {
+                    republished = await this.syncCloudVaultPackage({ passphrase: next, reason: 'password-change', force: true });
+                    if (!republished) this.scheduleCloudVaultSync?.(3000);
+                }
             }
             for (const id of ['inputCurrentPassword', 'inputNewPassword', 'inputNewPasswordRepeat']) {
                 const input = document.getElementById(id);
@@ -1304,6 +1404,9 @@ ZaliMixin(ZaliInterface, class {
         // syncNative: шелл обязан забыть токен, иначе держит WS старого аккаунта и
         // подставляет его при следующем запуске (__ZALI_SAVED_SESSION).
         this.applySession({ username: '', token: null, guest: true }, { persist: false, syncNative: true, connectVoiceSocket: false });
+        // Выход: отложенные повторы чужих сообщений отменяем, blob-ссылки вложений освобождаем.
+        this.cancelBrowserMessageRetries();
+        this.revokeBrowserAttachmentUrls();
         this.S.contacts = [];
         this.S.users = [];
         this.S.current = null;

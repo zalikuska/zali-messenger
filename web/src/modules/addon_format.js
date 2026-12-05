@@ -35,8 +35,15 @@
         backendArgs: 32,
     });
 
+    // Локально аддон принимается до LIMITS.fileBytes (32 МБ), а в магазин — только до 16 МБ.
+    // Должно совпадать с FILE_MAX в server/src/addon_store.rs: сервер режет больший файл
+    // уже после загрузки, поэтому клиент проверяет заранее.
+    const ADDON_PUBLISH_MAX_BYTES = 16 * 1024 * 1024;
+
     const ID_RE = /^[a-z0-9][a-z0-9._-]{2,63}$/;
     const SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+    // Имена устройств Windows (CON, NUL, COM0–9, LPT0–9); проверяется часть до первой точки.
+    const RESERVED_WINDOWS_STEM_RE = /^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$/i;
     const VERSION_RE = /^[0-9A-Za-z][0-9A-Za-z.+-]{0,31}$/;
     const HOST_RE = /^(\*\.)?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*(:\d{1,5})?$/;
     const CONTROL_RE = /[\u0000-\u001f\u007f]/;
@@ -141,6 +148,9 @@
             if (!segment) return 'пустой сегмент пути';
             if (segment === '.' || segment === '..') return 'сегмент «.» или «..»';
             if (!SEGMENT_RE.test(segment)) return 'недопустимые символы в пути';
+            // Как в Windows-шелле и на сервере: такие имена там не создать или не установить.
+            if (segment.endsWith('.')) return 'имя заканчивается точкой';
+            if (RESERVED_WINDOWS_STEM_RE.test(segment.split('.')[0])) return 'имя, зарезервированное в Windows';
         }
         return '';
     }
@@ -611,6 +621,7 @@
         FORMAT_VERSION,
         MANIFEST_PATH,
         LIMITS,
+        ADDON_PUBLISH_MAX_BYTES,
         SIGNATURE_PATH,
         OFFICIAL_PUBLIC_KEY,
         COIN_HOLD_DAYS,

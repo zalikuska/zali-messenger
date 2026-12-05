@@ -307,6 +307,11 @@ ZaliMixin(ZaliInterface, class {
             this.renderHubSigning();
             return;
         }
+        if (toStore && info.bytes.length > window.ZaliAddonFormat.ADDON_PUBLISH_MAX_BYTES) {
+            st.error = 'Аддон больше 16 МиБ — опубликовать нельзя, локально он работает';
+            this.renderHubSigning();
+            return;
+        }
         st.busy = true;
         st.error = '';
         this.renderHubSigning();
@@ -517,6 +522,11 @@ ZaliMixin(ZaliInterface, class {
                 this.renderHubSigning();
                 return;
             }
+        }
+        if (source.bytes.length > window.ZaliAddonFormat.ADDON_PUBLISH_MAX_BYTES) {
+            store.error = 'Аддон больше 16 МиБ — опубликовать нельзя, локально он работает';
+            this.renderHubSigning();
+            return;
         }
         store.busy = true;
         store.error = '';

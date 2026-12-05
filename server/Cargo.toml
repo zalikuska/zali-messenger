@@ -26,6 +26,10 @@ name = "login_spray"
 path = "../tests/login_spray.rs"
 
 [[test]]
+name = "account_keys"
+path = "../tests/account_keys.rs"
+
+[[test]]
 name = "messages_and_realtime"
 path = "../tests/messages_and_realtime.rs"
 
@@ -106,6 +110,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tower-http = { version = "0.5", features = ["cors", "fs"] }
 sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "sqlite", "chrono"] }
+# Уровень для журнала медленных SQL-запросов (sqlx принимает log::LevelFilter).
+log = "0.4"
 uuid = { version = "1.0", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 jsonwebtoken = "9.0"
@@ -113,6 +119,7 @@ dashmap = "5.0"
 bcrypt = "0.15"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
 base64 = "0.22"
 rand = "0.8"
 sha2 = "0.10"

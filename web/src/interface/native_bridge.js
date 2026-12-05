@@ -182,8 +182,9 @@ ZaliMixin(ZaliInterface, class {
             // Сеть вернулась: не ждать бэкоффа реконнекта и тика сторожа.
             window.addEventListener('online', () => this.kickBrowserVoiceSocket('online'));
             // Debounced message-cache saves must land before the page goes away.
-            window.addEventListener('pagehide', () => { this.flushTrace(); this.flushPendingMessageCacheSave(); void this.flushCacheStats(); });
-            window.addEventListener('beforeunload', () => { this.flushTrace(); this.flushPendingMessageCacheSave(); void this.flushCacheStats(); });
+            window.addEventListener('pagehide', () => { this.flushLogStats(); this.flushTrace(); this.flushPendingMessageCacheSave(); void this.flushCacheStats(); });
+            window.addEventListener('beforeunload', () => { this.flushLogStats(); this.flushTrace(); this.flushPendingMessageCacheSave(); void this.flushCacheStats(); });
+            this.startMainThreadWatch();
             window.addEventListener('error', () => this.flushTrace());
         }
 
@@ -275,21 +276,198 @@ ZaliMixin(ZaliInterface, class {
         return true;
     }
 
+    // Трасса: одна строка = уровень, категория, текст. Категорию даёт первое слово
+    // строки (имя функции/события) — сотни вызовов trace() не переписывались, — уровень
+    // WARN — слова о сбое. Шеллы раскладывают по уровню (WARN/ERROR — ещё и в файл
+    // ошибок: zali-errors.log на macOS, zali-win-errors.log на Windows), по категории
+    // фильтрует `diag_reports.py show --cat`.
+    //
     // Every console.log is mirrored to zali-debug.log through the native bridge on
     // the macOS/iOS shells, so each trace used to cost a synchronous IPC hop. The
     // hot paths (history batches, per-message decrypt, key resolution) emit these in
     // bursts, which showed up as stutter. Coalesce a frame's worth of traces into one
-    // console call — same lines, same order, one hop.
+    // console call per level — same lines, same order, one hop.
+    traceCategory(message) {
+        const head = String(message).slice(0, 48);
+        // Сводки и замеры несут свою категорию явно: `stats cache …`, `perf slow …`.
+        const own = /^(?:stats|perf|codec) ?(\w*)/.exec(head);
+        if (own) {
+            if (head.startsWith('perf')) return 'perf';
+            if (head.startsWith('codec')) return 'voice';
+            if (['cache', 'keys', 'net', 'voice', 'msg', 'perf', 'app'].includes(own[1])) return own[1];
+        }
+        if (/^(voice|sfu|call|ice|rtc|screen|mic|camera|ring|media)/i.test(head)) return 'voice';
+        if (/(key|envelope|vault|crypto|pq|decrypt|encrypt|identity|pin)/i.test(head.split(' ')[0])) return 'keys';
+        if (/(update|release|install)/i.test(head.split(' ')[0])) return 'update';
+        if (/^(apiFetch|ws|socket|reconnect|request|fetch|network|bridge|native|heartbeat|online|offline)/i.test(head)) return 'net';
+        if (/(message|history|outbox|send|receive|chat|sync|attachment|upload|download|unread|read)/i.test(head.split(' ')[0])) return 'msg';
+        return 'app';
+    }
+
+    traceLevel(message) {
+        if (/^perf stall /.test(String(message))) return 'WARN';
+        return /\b(fail(ed|ure|s)?|error|refused|reject(ed)?|giveUp|timeout|timed[ _-]?out|denied|mismatch|abort(ed)?|crash(ed)?)\b|=(fail|error)/i
+            .test(String(message)) ? 'WARN' : 'INFO';
+    }
+
+    /**
+     * Счётчик для минутной сводки: `countStat('cache.avatar_hit')`. Ключ — `<категория>.<имя>`;
+     * раз в минуту (и при уходе со страницы) ненулевые счётчики уходят одной строкой на
+     * категорию: `stats cache avatar_hit=41 avatar_miss=3 put=3 put_kb=212`. Так видно
+     * промахи кеша, версии конвертов и сбои расшифровки, не засоряя журнал строкой на
+     * каждое событие. Таймер — только пока есть что сбрасывать: без событий ничего не тикает.
+     */
+    countStat(key, n = 1) {
+        const map = this._logStats || (this._logStats = new Map());
+        map.set(key, (map.get(key) || 0) + n);
+        this.scheduleLogStatsFlush();
+    }
+
+    /** Длительность в минутную сводку: `perf.<name>` → n, среднее и максимум. */
+    noteDuration(name, ms) {
+        const map = this._logDurations || (this._logDurations = new Map());
+        const d = map.get(name) || { n: 0, sum: 0, max: 0 };
+        d.n += 1;
+        d.sum += ms;
+        if (ms > d.max) d.max = ms;
+        map.set(name, d);
+        this.scheduleLogStatsFlush();
+    }
+
+    /**
+     * Замер операции: в сводку — всегда, отдельной строкой — если дольше slowMs
+     * (`perf slow render ms=180 rows=400`). Возвращает длительность.
+     */
+    perfMeasure(name, startedAt, { slowMs = 100, details = '' } = {}) {
+        const ms = Math.round(this.nowMs() - startedAt);
+        this.noteDuration(name, ms);
+        if (ms >= slowMs) this.trace(`perf slow ${name} ms=${ms}${details ? ` ${details}` : ''}`);
+        return ms;
+    }
+
+    scheduleLogStatsFlush() {
+        if (this._logStatsTimer) return;
+        this._logStatsTimer = setTimeout(() => {
+            this._logStatsTimer = 0;
+            this.flushLogStats();
+        }, 60000);
+    }
+
+    flushLogStats() {
+        if (this._logStatsTimer) {
+            clearTimeout(this._logStatsTimer);
+            this._logStatsTimer = 0;
+        }
+        const groups = new Map();
+        for (const [key, value] of this._logStats || []) {
+            const dot = key.indexOf('.');
+            const cat = dot > 0 ? key.slice(0, dot) : 'app';
+            if (!groups.has(cat)) groups.set(cat, []);
+            groups.get(cat).push(`${dot > 0 ? key.slice(dot + 1) : key}=${Math.round(value)}`);
+        }
+        for (const [name, d] of this._logDurations || []) {
+            if (!groups.has('perf')) groups.set('perf', []);
+            groups.get('perf').push(`${name}=${d.n}x avg${Math.round(d.sum / d.n)}/max${Math.round(d.max)}ms`);
+        }
+        this._logStats = new Map();
+        this._logDurations = new Map();
+        // Кольцо отчёта режет строку (ZALI_DIAG_LINE_MAX) — длинную сводку делим на
+        // строки до ~300 символов, а не теряем её хвост.
+        for (const [cat, parts] of groups) {
+            let line = '';
+            for (const part of parts) {
+                if (line && line.length + part.length > 300) {
+                    this.trace(`stats ${cat} ${line}`);
+                    line = '';
+                }
+                line = line ? `${line} ${part}` : part;
+            }
+            if (line) this.trace(`stats ${cat} ${line}`);
+        }
+    }
+
+    /**
+     * Зависания главного потока — то, что пользователь видит как «подлагивает».
+     * Где есть PerformanceObserver('longtask') (Chromium, WebView2, Android) — по нему;
+     * в WebKit его нет, там — по опозданию таймера раз в 2 с. Скрытая страница не в
+     * счёт: таймеры там душит сама система. Каждое зависание — в сводку `perf`,
+     * от 1 с — отдельной строкой WARN (не чаще раза в минуту).
+     */
+    startMainThreadWatch() {
+        if (this._mainThreadWatch) return;
+        const note = (ms, how) => {
+            this.noteDuration(`stall_${how}`, ms);
+            if (ms < 1000) return;
+            const skipped = this.logEvery('perf:stall', 60000);
+            if (skipped !== null) this.trace(`perf stall ms=${Math.round(ms)} via=${how} view=${this.S?.navMode || ''}${skipped ? ` (+${skipped} за минуту)` : ''}`);
+        };
+        try {
+            if (typeof PerformanceObserver === 'function'
+                && (PerformanceObserver.supportedEntryTypes || []).includes('longtask')) {
+                const observer = new PerformanceObserver((list) => {
+                    for (const entry of list.getEntries()) if (entry.duration >= 200) note(entry.duration, 'longtask');
+                });
+                observer.observe({ type: 'longtask' });
+                this._mainThreadWatch = { observer };
+                return;
+            }
+        } catch (e) { /* нет наблюдателя — следим таймером */ }
+        if (typeof setInterval !== 'function') return;
+        const STEP = 2000;
+        let last = this.nowMs();
+        const timer = setInterval(() => {
+            const now = this.nowMs();
+            const late = now - last - STEP;
+            last = now;
+            if (late >= 200 && !(typeof document !== 'undefined' && document.hidden)) note(late, 'timer');
+        }, STEP);
+        this._mainThreadWatch = { timer };
+    }
+
+    /**
+     * Приглушение периодических строк (опрос, статистика звонка): `null` — промолчать,
+     * число — писать, и это сколько таких же было пропущено с прошлой записи.
+     */
+    logEvery(key, windowMs) {
+        const map = this._logEvery || (this._logEvery = new Map());
+        const now = this.nowMs();
+        const seen = map.get(key);
+        if (seen && now - seen.at < windowMs) {
+            seen.skipped += 1;
+            return null;
+        }
+        if (map.size > 2000) map.clear();
+        map.set(key, { at: now, skipped: 0 });
+        return seen ? seen.skipped : 0;
+    }
+
     trace(message) {
-        const line = `[ZALI][WEB] ${message}`;
+        const text = String(message);
+        // Та же строка подряд (опрос, повтор сбоя) — не каждая: счётчик и одна сводка,
+        // когда придёт другая строка. Раньше один протухший запрос раз в 2 с давал
+        // сотни одинаковых строк и вытеснял из кольца отчёта всё остальное.
+        const now = this.nowMs();
+        const last = this._traceLast;
+        if (last && last.text === text && now - last.at < 60000) {
+            last.count += 1;
+            return;
+        }
+        if (last?.count) this.emitTrace(`${last.text} (повтор ×${last.count})`);
+        this._traceLast = { text, count: 0, at: now };
+        this.emitTrace(text);
+    }
+
+    emitTrace(text) {
+        const cat = this.traceCategory(text);
+        const level = this.traceLevel(text);
         // Хвост трассы — в диагностический отчёт (diagnostic_reports.js). На
         // браузере и Android это единственное место, где он вообще хранится.
         // Метка — performance.now() в мс: без Date и строки времени на каждый
         // вызов (трасса идёт пачками на горячих путях). В отчёте к ней приложен
         // performance.timeOrigin (collectDiagnosticsSnapshot).
-        this.pushDiagRing('_traceRing', `${Math.round(performance.now())} ${message}`);
+        this.pushDiagRing('_traceRing', `${Math.round(this.nowMs())} ${level === 'WARN' ? 'W ' : ''}${cat} ${text}`);
         this._traceBuffer = this._traceBuffer || [];
-        this._traceBuffer.push(line);
+        this._traceBuffer.push({ level, line: `[ZALI][${cat}] ${text}` });
         if (this._traceBuffer.length >= 64) {
             this.flushTrace();
             return;
@@ -309,9 +487,39 @@ ZaliMixin(ZaliInterface, class {
         const buffer = this._traceBuffer;
         if (!buffer || buffer.length === 0) return;
         this._traceBuffer = [];
-        try {
-            console.log(buffer.length === 1 ? buffer[0] : buffer.join('\n'));
-        } catch (e) {}
+        // Подряд идущие строки одного уровня — одним вызовом: console.warn для WARN,
+        // чтобы шелл (и DevTools) видел уровень, а не одну сплошную простыню log.
+        let i = 0;
+        while (i < buffer.length) {
+            const level = buffer[i].level;
+            const lines = [];
+            while (i < buffer.length && buffer[i].level === level) {
+                const { line } = buffer[i++];
+                lines.push(line);
+                this.mirrorLogToNative(level, line);
+            }
+            try {
+                (level === 'WARN' ? console.warn : console.log)(lines.join('\n'));
+            } catch (e) {}
+        }
+    }
+
+    // Windows-шелл (WebView2) не видит console.* — в отличие от macOS, где консоль
+    // перехватывает consoleHook. Туда строки трассы, журнала и ошибки JS уходят
+    // сообщением моста WEB_LOG пачкой раз в кадр; шелл пишет их в zali-win.log, а
+    // WARN/ERROR — ещё и в zali-win-errors.log (apps/windows/src/main.rs).
+    mirrorLogToNative(level, line) {
+        if (window.__ZALI_NATIVE_PLATFORM !== 'windows') return;
+        const queue = this._nativeLogQueue || (this._nativeLogQueue = []);
+        queue.push({ level, text: String(line).slice(0, 4000) });
+        if (queue.length > 500) queue.splice(0, queue.length - 500);
+        if (this._nativeLogTimer) return;
+        this._nativeLogTimer = setTimeout(() => {
+            this._nativeLogTimer = null;
+            const lines = this._nativeLogQueue;
+            this._nativeLogQueue = [];
+            if (lines?.length) this.postNativeMessage({ type: 'WEB_LOG', lines });
+        }, 250);
     }
 
     // Per-call correlation ID for apiFetch — logged locally and sent as the
@@ -336,6 +544,9 @@ ZaliMixin(ZaliInterface, class {
             return await fn();
         } finally {
             const ms = Math.round(this.nowMs() - t0);
+            // Метки этапов бывают с псевдографикой дерева («  ├ devices.register») — в ключ
+            // сводки только слово.
+            this.noteDuration?.(`stage_${String(label).replace(/[^\w.()-]+/g, '_').replace(/^_+|_+$/g, '')}`, ms);
             this.addLogEntry({ type: ms > 1500 ? 'WARN' : 'INFO', msg: `⏱ ${label}: ${ms} мс`, ts: new Date().toLocaleTimeString() });
         }
     }

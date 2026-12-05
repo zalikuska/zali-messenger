@@ -28,6 +28,7 @@ WS, ошибке JS — web/src/interface/diagnostic_reports.js) и отчёты
 """
 import argparse
 import json
+import re
 import os
 import sys
 import urllib.error
@@ -131,9 +132,31 @@ def cmd_show(args):
     scalars = {k: v for k, v in p.items() if not isinstance(v, list)}
     print(json.dumps(scalars, ensure_ascii=False, indent=2))
     for name, lines in lists.items():
-        print(f'\n── {name} ({len(lines)}) ──')
-        for line in lines:
+        shown = [line for line in lines if keep_line(name, line, args)]
+        if (args.cat or args.warn) and not shown:
+            continue
+        print(f'\n── {name} ({len(shown)}{"" if len(shown) == len(lines) else f" из {len(lines)}"}) ──')
+        for line in shown:
             print(line if isinstance(line, str) else json.dumps(line, ensure_ascii=False))
+
+
+# Строка трассы в отчёте: `<мс> [W ]<категория> <текст>` (web/src/interface/native_bridge.js);
+# журнала — `<время> <ТИП>: <текст>`. Фильтры show: --cat voice|keys|net|msg|update|app|perf|cache,
+# --warn — только сбои (W, ERROR/WARN журнала, JS-ошибки, неудачные запросы).
+TRACE_LINE = re.compile(r'^\d+ (W )?([a-z]+) ')
+
+
+def keep_line(list_name, line, args):
+    if not isinstance(line, str):
+        return not (args.cat or args.warn)
+    m = TRACE_LINE.match(line) if list_name == 'trace' else None
+    if args.cat and (not m or m.group(2) != args.cat):
+        return False
+    if args.warn:
+        if m:
+            return bool(m.group(1))
+        return bool(re.search(r'\b(ERROR|WARN)\b|\[JS-ERROR\]|status=[45]\d\d|err=', line))
+    return True
 
 
 def cmd_bugs(args):
@@ -199,6 +222,8 @@ def main():
     p_show = sub.add_parser('show')
     p_show.add_argument('id')
     p_show.add_argument('--raw', action='store_true')
+    p_show.add_argument('--cat', help='только строки трассы этой категории: voice, keys, net, msg, update, app, perf, cache')
+    p_show.add_argument('--warn', action='store_true', help='только сбои: WARN/ERROR, JS-ошибки, неудачные запросы')
     p_show.set_defaults(fn=cmd_show)
     p_bugs = sub.add_parser('bugs')
     p_bugs.add_argument('--user')

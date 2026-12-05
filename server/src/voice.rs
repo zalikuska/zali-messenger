@@ -772,7 +772,9 @@ async fn join_voice_room(
     channel_id: Option<&str>,
     keepalive: bool,
 ) {
-    info!(
+    // Keepalive — раз в несколько секунд от каждого участника: DEBUG, настоящий вход — INFO.
+    crate::logging::debug_or_info!(
+        keepalive,
         "[VOICE] '{}' joining room {} ({}) keepalive={} device={}",
         username, room_id, room_type, keepalive, device
     );

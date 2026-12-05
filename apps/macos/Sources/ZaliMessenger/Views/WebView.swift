@@ -240,40 +240,54 @@ struct WebView {
         /// Appends a line to zali-debug.log under the shared app-support dir. Fed by the
         /// injected console hook (all JS console.* output) so the full in-app journal is
         /// tail-able from disk. Serialized on a dedicated queue; best-effort, never throws.
+        ///
+        /// Строки уровня WARN/ERROR (console.warn/error: сбои трассы, ошибки журнала,
+        /// исключения JS) пишутся ещё и в zali-errors.log — чтобы причину сбоя не искать
+        /// среди тысяч строк нормальной работы. Формат строки один на все шеллы:
+        /// `[время] УРОВЕНЬ [ZALI][категория] текст` (web/src/interface/native_bridge.js).
         private static let debugLogQueue = DispatchQueue(label: "com.zali.messenger.debuglog")
-        /// Порог ротации: дальше текущий файл становится zali-debug.1.log (прежний
-        /// .1 удаляется). Раньше файл рос без предела всю жизнь установки — 13 МБ на
+        /// Порог ротации: дальше текущий файл становится <имя>.1.log (прежний .1
+        /// удаляется). Раньше файл рос без предела всю жизнь установки — 13 МБ на
         /// живой машине. Проверяется раз в сотню записей, а не на каждой: размер
         /// файла — лишний системный вызов на горячем пути журнала. Та же схема, что
         /// у zali-win.log (apps/windows/src/main.rs).
         private static let debugLogMaxBytes: UInt64 = 8 * 1024 * 1024
-        private static var debugLogWritesSinceCheck = 0
+        private static var logWritesSinceCheck: [String: Int] = [:]
         private static let debugLogDateFormatter = ISO8601DateFormatter()
-        static func appendDebugLog(_ line: String) {
+        static func appendDebugLog(_ line: String, level: String = "LOG") {
             guard let dir = sharedAppSupportDir else { return }
-            let url = dir.appendingPathComponent("zali-debug.log")
             debugLogQueue.async {
                 let stamped = "[\(debugLogDateFormatter.string(from: Date()))] \(line)\n"
                 guard let data = stamped.data(using: .utf8) else { return }
-                debugLogWritesSinceCheck += 1
-                if debugLogWritesSinceCheck >= 100 {
-                    debugLogWritesSinceCheck = 0
-                    let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
-                    if size > debugLogMaxBytes {
-                        let previous = dir.appendingPathComponent("zali-debug.1.log")
-                        try? FileManager.default.removeItem(at: previous)
-                        if (try? FileManager.default.moveItem(at: url, to: previous)) == nil {
-                            try? FileManager.default.removeItem(at: url)
-                        }
+                appendRotating(data, dir: dir, name: "zali-debug")
+                if level == "WARN" || level == "ERROR" {
+                    appendRotating(data, dir: dir, name: "zali-errors")
+                }
+            }
+        }
+
+        /// Только на debugLogQueue.
+        private static func appendRotating(_ data: Data, dir: URL, name: String) {
+            let url = dir.appendingPathComponent("\(name).log")
+            let writes = (logWritesSinceCheck[name] ?? 0) + 1
+            logWritesSinceCheck[name] = writes
+            if writes >= 100 {
+                logWritesSinceCheck[name] = 0
+                let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
+                if size > debugLogMaxBytes {
+                    let previous = dir.appendingPathComponent("\(name).1.log")
+                    try? FileManager.default.removeItem(at: previous)
+                    if (try? FileManager.default.moveItem(at: url, to: previous)) == nil {
+                        try? FileManager.default.removeItem(at: url)
                     }
                 }
-                if let handle = try? FileHandle(forWritingTo: url) {
-                    defer { try? handle.close() }
-                    _ = try? handle.seekToEnd()
-                    try? handle.write(contentsOf: data)
-                } else {
-                    try? data.write(to: url, options: .atomic)
-                }
+            }
+            if let handle = try? FileHandle(forWritingTo: url) {
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: data)
+            } else {
+                try? data.write(to: url, options: .atomic)
             }
         }
 
@@ -613,34 +627,17 @@ struct WebView {
             sendBusEvent(.authResponse, payload: WebView.javascriptLiteral(payload))
         }
 
+        /// Вход и регистрация идут через `API_REQUEST` из веба (схема derived-v1,
+        /// docs/ACCOUNT_KEYS_PLAN.md): пароль не должен попадать в нативный код вовсе.
+        /// Веб на macOS этот запрос и раньше не слал (transport `webkit`), прежний
+        /// обработчик с паролем удалён — отвечаем отказом, а не молчим.
         private func handleAuthRequest(dict: [String: Any]) {
-            let mode = dict["mode"] as? String ?? "login"
-            let username = dict["username"] as? String ?? ""
-            let password = dict["password"] as? String ?? ""
-            let requestId = dict["requestId"] as? String ?? dict["request_id"] as? String ?? UUID().uuidString
-            if username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty || requestId.isEmpty {
-                self.sendAuthResponse([
-                    "requestId": requestId,
-                    "ok": false,
-                    "error": "Не удалось связаться с сервером",
-                ])
-                return
-            }
-
-            NetworkService.shared.performAuthRequest(mode: mode, username: username, password: password, requestId: requestId) { [weak self] success, payload, error in
-                DispatchQueue.main.async {
-                    guard let self = self else { return }
-                    if success, let payload {
-                        self.sendAuthResponse(payload)
-                    } else {
-                        self.sendAuthResponse([
-                            "requestId": requestId,
-                            "ok": false,
-                            "error": error ?? "Не удалось войти",
-                        ])
-                    }
-                }
-            }
+            let requestId = dict["requestId"] as? String ?? dict["request_id"] as? String ?? ""
+            self.sendAuthResponse([
+                "requestId": requestId,
+                "ok": false,
+                "error": "Вход через нативный слой не поддерживается",
+            ])
         }
 
         private func handleContactRequest(dict: [String: Any], add: Bool) {
@@ -1620,8 +1617,19 @@ struct WebView {
                     // JS batches multiple console.* lines per message.body (see
                     // consoleHook) — split back out so each still gets its own
                     // timestamped line on disk.
+                    // Строка пачки начинается с уровня (LOG/INFO/WARN/ERROR — consoleHook);
+                    // строки многострочного вызова (трасса склеивает кадр в один вызов)
+                    // наследуют уровень предыдущей.
+                    var level = "LOG"
                     for line in batch.split(separator: "\n", omittingEmptySubsequences: true) {
-                        Coordinator.appendDebugLog(String(line))
+                        let text = String(line)
+                        if let head = text.split(separator: " ", maxSplits: 1).first,
+                           ["LOG", "INFO", "WARN", "ERROR"].contains(String(head)) {
+                            level = String(head)
+                            Coordinator.appendDebugLog(text, level: level)
+                        } else {
+                            Coordinator.appendDebugLog("\(level) \(text)", level: level)
+                        }
                     }
                 }
                 return
@@ -2206,16 +2214,20 @@ struct WebView {
                     if !quiet {
                         print("[VOICE][BRIDGE][OUT] type=\(voiceType) roomId=\(payload["roomId"] as? String ?? "") roomType=\(payload["roomType"] as? String ?? "") to=\(payload["to"] as? String ?? "") target=\(payload["target"] as? String ?? "")")
                     }
+                    // Успех в журнал не пишется: keepalive комнаты и voice_state уходят раз в
+                    // несколько секунд, и «Голосовое событие отправлено» было самой частой
+                    // строкой zali-debug.log (~2400 за сутки). Пишется только сбой.
                     NetworkService.shared.sendVoiceEvent(payload) { success in
-                        if quiet { return }
+                        if quiet || success { return }
                         DispatchQueue.main.async {
-                            let level = success ? "SUCCESS" : "ERROR"
-                            let text = success ? "Голосовое событие отправлено" : "Не удалось отправить голосовое событие"
-                            self.logToWeb(level: level, text: text)
+                            self.logToWeb(level: "ERROR", text: "Не удалось отправить голосовое событие type=\(voiceType)")
                         }
                     }
                 }
                 
+                // Для Windows (WebView2 не отдаёт console.*): здесь те же строки уже
+                // пришли через consoleHook → zaliLog, второй раз не пишем.
+                case .webLog: break
                 case .saveStyle: do {
                     let css = dict["css"] as? String ?? ""
                     UserDefaults.standard.set(css, forKey: "custom_css")

@@ -855,6 +855,11 @@ pub(crate) struct ResetCompletePayload {
     reset_token: String,
     #[serde(rename = "newPassword")]
     new_password: String,
+    /// derived-v1: в `newPassword` — ключ входа, здесь — новая соль и параметры.
+    /// Связка ключей аккаунта не трогается: открыть её теперь можно только ключом
+    /// восстановления, иначе клиент выпускает новый ключ аккаунта.
+    #[serde(default)]
+    kdf: Option<crate::account_keys::KdfPayload>,
 }
 
 /// `POST /api/auth/password-reset/complete` — новый пароль по токену сброса.
@@ -894,6 +899,28 @@ pub(crate) async fn complete_password_reset(
     if let Some(reason) = password_policy_error(&username, &payload.new_password) {
         return text(StatusCode::BAD_REQUEST, reason);
     }
+    // Сброс переводит и аккаунт со схемой `password` (новый клиент шлёт kdf всегда);
+    // переведённый аккаунт старым клиентом не сбрасывается — он задал бы пароль, а
+    // следующий вход нового клиента прислал бы ключ входа.
+    if let Some(kdf) = &payload.kdf {
+        if let Err(reason) = kdf.validate() {
+            return text(StatusCode::BAD_REQUEST, reason);
+        }
+        if !crate::account_keys::is_auth_key_string(&payload.new_password) {
+            return text(StatusCode::BAD_REQUEST, "Некорректный ключ входа");
+        }
+    } else {
+        match crate::account_keys::load_auth_scheme(&state.db, &username).await {
+            Ok(Some(scheme)) if scheme == crate::account_keys::AUTH_SCHEME_DERIVED => {
+                return crate::account_keys::upgrade_required_response();
+            }
+            Ok(_) => {}
+            Err(e) => {
+                error!("complete_password_reset scheme: {}", e);
+                return internal();
+            }
+        }
+    }
     let new_hash = match hash_password(payload.new_password.clone()).await {
         Ok(hash) => hash,
         Err(e) => {
@@ -928,10 +955,16 @@ pub(crate) async fn complete_password_reset(
         }
     }
     let updated = sqlx::query(
-        "UPDATE users SET password_hash = ?, token_version = token_version + 1
+        "UPDATE users SET password_hash = ?, token_version = token_version + 1,
+                auth_scheme = COALESCE(?, auth_scheme),
+                auth_salt = COALESCE(?, auth_salt),
+                auth_params = COALESCE(?, auth_params)
          WHERE username = ? RETURNING token_version, cloud_vault_sync_enabled",
     )
     .bind(&new_hash)
+    .bind(payload.kdf.as_ref().map(|_| crate::account_keys::AUTH_SCHEME_DERIVED))
+    .bind(payload.kdf.as_ref().map(|kdf| kdf.salt.trim().to_string()))
+    .bind(payload.kdf.as_ref().map(|kdf| kdf.params_json()))
     .bind(&username)
     .fetch_optional(&mut *tx)
     .await;

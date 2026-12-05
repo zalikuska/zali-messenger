@@ -578,16 +578,34 @@ fn init_logging() {
         tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,zali_messenger_win=trace"))
     };
-    match RotatingLog::open(path.clone(), dir.join("zali-win.1.log")) {
-        Ok(log) => {
-            tracing_subscriber::fmt()
-                .with_env_filter(filter())
-                .with_ansi(false)
-                .with_writer(Mutex::new(log))
+    // Два файла: zali-win.log — всё (нативный слой и строки веба, сообщение моста
+    // WEB_LOG), zali-win-errors.log — только WARN/ERROR: причину сбоя видно сразу, не
+    // листая тысячи строк нормальной работы. Ротация у каждого своя. Тот же раздел,
+    // что у macOS (zali-debug.log / zali-errors.log).
+    use tracing_subscriber::prelude::*;
+    match (
+        RotatingLog::open(path.clone(), dir.join("zali-win.1.log")),
+        RotatingLog::open(dir.join("zali-win-errors.log"), dir.join("zali-win-errors.1.log")),
+    ) {
+        (Ok(log), errors) => {
+            let errors_layer = errors.ok().map(|errors| {
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(Mutex::new(errors))
+                    .with_filter(tracing_subscriber::filter::LevelFilter::WARN)
+            });
+            tracing_subscriber::registry()
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(false)
+                        .with_writer(Mutex::new(log))
+                        .with_filter(filter()),
+                )
+                .with(errors_layer)
                 .init();
             info!("logging to {}", path.display());
         }
-        Err(_) => tracing_subscriber::fmt().with_env_filter(filter()).init(),
+        (Err(_), _) => tracing_subscriber::fmt().with_env_filter(filter()).init(),
     }
 }
 

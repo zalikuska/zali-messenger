@@ -52,4 +52,5 @@ enum BridgeProtocolMessageType: String, CaseIterable {
     case stopScreenCapture = "STOP_SCREEN_CAPTURE"
     case uploadAvatarRequest = "UPLOAD_AVATAR_REQUEST"
     case voiceEvent = "VOICE_EVENT"
+    case webLog = "WEB_LOG"
 }

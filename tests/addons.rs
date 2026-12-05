@@ -22,7 +22,7 @@ const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789
 
 /// Приватный ключ ТЕСТОВОГО «официального» издателя. Не секрет: сервер в тестах
 /// принимает именно его публичную часть (ZALI_ADDON_OFFICIAL_PUBKEY).
-const TEST_OFFICIAL_PEM: &str = "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIBCXHEzrDDQR50ht3jb5IIAYKNY9BB678l7vG5G4iL4IoAoGCCqGSM49\nAwEHoUQDQgAEamDET4L1/slDaWLJ5qCgPvEPiyrr4d/gSeGChWTHBIuRXl1nFc1K\nV/vruZwV98OSTH3I4rsBLe9RUnxtFkcUgw==\n-----END EC PRIVATE KEY-----\n";
+const TEST_OFFICIAL_PEM: &str = "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIBCXHEzrDDQR50ht3jb5IIAYKNY9BB678l7vG5G4iL4IoAoGCCqGSM49\nAwEHoUQDQgAEamDET4L1/slDaWLJ5qCgPvEPiyrr4d/gSeGChWTHBIuRXl1nFc1K\nV/vruZwV98OSTH3I4rsBLe9RUnxtFkcUgw==\n-----END EC PRIVATE KEY-----\n"; // gitleaks:allow — тестовый ключ, не официальный
 const TEST_OFFICIAL_PUBLIC: &str = "BGpgxE+C9f7JQ2liyeagoD7xD4sq6+Hf4EnhgoVkxwSLkV5dZxXNSlf767mcFffDkkx9yOK7AS3vUVJ8bRZHFIM=";
 
 fn use_test_official_key() {
@@ -649,4 +649,108 @@ async fn an_android_release_is_published_and_served_per_platform() {
     // Подпись привязана к платформе: та же подпись для windows не принимается.
     let cross = json!({ "platform": "windows", "version": "9.9b1", "notes": "", "downloadUrl": url, "sha256": sha, "signature": signature });
     assert_eq!(operator(&app, Method::POST, "/api/version", Some(cross)).await.0, 400);
+}
+
+#[tokio::test]
+async fn a_critical_release_is_served_as_critical_and_mandatory() {
+    use_test_official_key();
+    let app = spawn_app_with_admin_token(OPERATOR_TOKEN).await;
+    let sha = "ab".repeat(32);
+    let url = "https://msgs.zalikus.org/releases/ZaliMessenger-9.9r2.zip";
+    let signature = release_signature("macos", "9.9r2", &sha, url);
+    let fetch = |path: &'static str| {
+        let app = &app;
+        async move { app.http.get(app.url(path)).send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+
+    // Обычный релиз: не критический и не обязательный.
+    let plain = json!({ "platform": "macos", "version": "9.9r2", "downloadUrl": url, "sha256": sha, "signature": signature });
+    assert_eq!(operator(&app, Method::POST, "/api/version", Some(plain)).await.0, 204);
+    let served = fetch("/api/version?platform=macos&channels=r").await;
+    assert_eq!(served["critical"], false);
+    assert_eq!(served["mandatory"], false);
+
+    // Критический: отдаётся и как обязательный — его видят клиенты, не знающие `critical`.
+    let critical = json!({ "platform": "macos", "version": "9.9r2", "downloadUrl": url, "sha256": sha, "signature": signature, "critical": true });
+    assert_eq!(operator(&app, Method::POST, "/api/version", Some(critical)).await.0, 204);
+    let served = fetch("/api/version?platform=macos&channels=r").await;
+    assert_eq!(served["critical"], true);
+    assert_eq!(served["mandatory"], true);
+    // Старые клиенты (без channels) получают тот же релиз.
+    assert_eq!(fetch("/api/version?platform=macos").await["mandatory"], true);
+}
+
+#[tokio::test]
+async fn a_patch_note_is_validated_stored_and_its_media_served() {
+    use_test_official_key();
+    let app = spawn_app_with_admin_token(OPERATOR_TOKEN).await;
+    let sha = "cd".repeat(32);
+    let url = "https://msgs.zalikus.org/releases/ZaliMessenger-9.9r3.zip";
+    let signature = release_signature("macos", "9.9r3", &sha, url);
+    let release = |patch_notes: Value| {
+        json!({ "platform": "macos", "version": "9.9r3", "downloadUrl": url, "sha256": sha,
+                "signature": signature, "notes": "Коротко", "patchNotes": patch_notes })
+    };
+    let notes = json!({
+        "title": "ZaliMessenger 9.9",
+        "blocks": [
+            { "type": "heading", "text": "Новый экран" },
+            { "type": "text", "text": "Первая строка\nвторая", "junk": "<script>" },
+            { "type": "list", "items": ["Раз", "Два"] },
+            { "type": "image", "src": "9.9r3-hero.png", "caption": "Так он выглядит" },
+            { "type": "video", "src": "9.9r3-demo.mp4", "poster": "9.9r3-hero.png" },
+        ],
+    });
+
+    // Медиа ещё не загружено на сервер — публикация отклоняется с именем файла.
+    let (status, _) = operator(&app, Method::POST, "/api/version", Some(release(notes.clone()))).await;
+    assert_eq!(status, 400);
+
+    let dir = app.data_dir.join("releases").join("notes");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("9.9r3-hero.png"), b"\x89PNG fake image").unwrap();
+    std::fs::write(dir.join("9.9r3-demo.mp4"), b"0123456789abcdef").unwrap();
+
+    // Чужие хосты и пути наружу не проходят.
+    for bad in [
+        json!({ "blocks": [{ "type": "image", "src": "https://evil.example/x.png" }] }),
+        json!({ "blocks": [{ "type": "image", "src": "../ZaliMessenger.exe" }] }),
+        json!({ "blocks": [{ "type": "video", "src": "9.9r3-hero.png" }] }),
+        json!({ "blocks": [{ "type": "iframe", "src": "9.9r3-hero.png" }] }),
+    ] {
+        assert_eq!(operator(&app, Method::POST, "/api/version", Some(release(bad))).await.0, 400);
+    }
+
+    assert_eq!(operator(&app, Method::POST, "/api/version", Some(release(notes))).await.0, 204);
+    let served: Value = app.http.get(app.url("/api/version?platform=macos&channels=r")).send().await.unwrap().json().await.unwrap();
+    let patch = &served["patchNotes"];
+    assert_eq!(patch["title"], "ZaliMessenger 9.9");
+    assert_eq!(patch["blocks"].as_array().unwrap().len(), 5);
+    assert_eq!(patch["blocks"][1]["text"], "Первая строка\nвторая");
+    assert!(patch["blocks"][1].get("junk").is_none(), "незнакомые поля не сохраняются");
+    assert_eq!(patch["blocks"][4]["poster"], "9.9r3-hero.png");
+
+    // Медиа публичное, с типом по расширению и Range (WebKit без него не играет mp4).
+    let image = app.http.get(app.url("/release-notes/9.9r3-hero.png")).send().await.unwrap();
+    assert_eq!(image.status(), 200);
+    assert_eq!(image.headers()["content-type"], "image/png");
+    let part = app
+        .http
+        .get(app.url("/release-notes/9.9r3-demo.mp4"))
+        .header("Range", "bytes=4-7")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(part.status(), 206);
+    assert_eq!(part.headers()["content-type"], "video/mp4");
+    assert_eq!(part.bytes().await.unwrap().as_ref(), b"4567");
+    // Выше каталога notes не выйти.
+    let escape = app.http.get(app.url("/release-notes/..%2FZaliMessenger.exe")).send().await.unwrap();
+    assert_ne!(escape.status(), 200);
+
+    // Релиз без патчноута — null.
+    let plain = json!({ "platform": "macos", "version": "9.9r3", "downloadUrl": url, "sha256": sha, "signature": signature });
+    assert_eq!(operator(&app, Method::POST, "/api/version", Some(plain)).await.0, 204);
+    let served: Value = app.http.get(app.url("/api/version?platform=macos&channels=r")).send().await.unwrap().json().await.unwrap();
+    assert!(served["patchNotes"].is_null());
 }

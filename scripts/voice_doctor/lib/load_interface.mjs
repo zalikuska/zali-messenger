@@ -123,6 +123,7 @@ export function loadZaliInterface(extraGlobals = {}, clock = null, env = {}) {
         queueMicrotask,
         requestAnimationFrame: (fn) => (clock ? clock.setTimeout(() => fn(clock.now), 0) : setTimeout(() => fn(Date.now()), 0)),
         cancelAnimationFrame: clock ? clock.clearTimeout.bind(clock) : clearTimeout,
+        performance: clock ? { now: () => clock.now } : performance,
         URL, URLSearchParams, TextEncoder, TextDecoder,
         btoa, atob, Uint8Array, ArrayBuffer, JSON, Math, Date, Promise, Error, Object, Array, Map, Set, String, Number, Boolean,
         crypto: globalThis.crypto,

@@ -193,6 +193,29 @@ pub(crate) fn handle_addon_request_with_host(host: Arc<dyn AddonHost>, root: &Pa
 
 /// Установка: файл разбирается здесь же, права берутся из его манифеста, а
 /// повышенные подтверждает пользователь в системном диалоге — до записи.
+/// Сведения для списка пришли из JS и не доверены: id и версия в них должны совпадать
+/// с манифестом архива и с адресом установки, иначе список покажет чужую карточку под
+/// этим id. Запуск всё равно перепроверяет сам файл.
+fn check_store_meta(id: &str, meta: &Value, manifest: &Value) -> Result<(), String> {
+    let archive_id = manifest.get("id").and_then(Value::as_str);
+    let archive_version = manifest.get("version").and_then(Value::as_str);
+    let meta_manifest = meta.get("manifest").filter(|m| m.is_object());
+    if let Some(meta_id) = meta_manifest.and_then(|m| m.get("id")).and_then(Value::as_str) {
+        if meta_id != id {
+            return Err("Сведения не от этого аддона".into());
+        }
+    }
+    if archive_id.is_some_and(|v| v != id) {
+        return Err("Архив не от этого аддона".into());
+    }
+    if let Some(meta_version) = meta_manifest.and_then(|m| m.get("version")).and_then(Value::as_str) {
+        if archive_version != Some(meta_version) {
+            return Err("Версия в сведениях не совпадает с архивом".into());
+        }
+    }
+    Ok(())
+}
+
 fn store_put(host: &dyn AddonHost, root: &Path, payload: &Value) -> Result<Value, String> {
     let dir = addon_dir(root, payload)?;
     let id = str_field(payload, "addonId");
@@ -210,6 +233,7 @@ fn store_put(host: &dyn AddonHost, root: &Path, payload: &Value) -> Result<Value
     }
     let sha256 = sha256_hex(&bytes);
     let archive = parse_addon_archive(bytes)?;
+    check_store_meta(id, meta, &archive.manifest)?;
     let elevated = confirm_install(host, &archive, &sha256, &dir)?;
     write_atomic(&dir.join("addon.zali"), &archive.bytes)?;
     write_atomic(&dir.join("meta.json"), &meta_bytes)?;

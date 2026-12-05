@@ -42,7 +42,7 @@
     <link rel="manifest" href="manifest.json">
     <link rel="icon" href="icon.svg" type="image/svg+xml">
     <link rel="apple-touch-icon" href="apple-touch-icon.png">
-    <link rel="stylesheet" href="style.css?v=20261204-bubbletail">
+    <link rel="stylesheet" href="style.css?v=20261205-r100">
     <title>ZaliMessenger</title>
 </head>
 <body data-design-mode="focus">
@@ -1210,6 +1210,17 @@
                                         <div class="email-settings" id="emailSettings"></div>
                                     </section>
 
+                                    <section class="settings-card" id="accountKeysSettingsCard" hidden data-settings-section="account-keys">
+                                        <div class="settings-card-head">
+                                            <div>
+                                                <span class="settings-kicker">Account</span>
+                                                <h3 class="settings-card-title">Ключи аккаунта</h3>
+                                            </div>
+                                        </div>
+                                        <!-- Содержимое рисует account_keys_ui.js (renderAccountKeySettings). -->
+                                        <div class="email-settings account-keys-settings" id="accountKeysSettings"></div>
+                                    </section>
+
                                     <section class="settings-card settings-card--danger" data-settings-section="session">
                                         <div class="settings-card-head">
                                             <div>
@@ -1221,7 +1232,7 @@
                                         <p class="settings-help">Завершите текущий вход, если хотите переключить аккаунт или выйти из гостевого режима.</p>
                                         <div class="change-password" id="changePasswordBox">
                                             <strong>Сменить пароль</strong>
-                                            <p class="settings-help">Пароль — это и парольная фраза ваших ключей в облаке: они перешифровываются автоматически. На других устройствах придётся войти заново.</p>
+                                            <p class="settings-help">Пароль открывает ключи аккаунта и переписки — они перешифровываются автоматически, на сервер пароль не уходит. На других устройствах придётся войти заново.</p>
                                             <input class="settings-input" id="inputCurrentPassword" type="password" autocomplete="current-password" placeholder="Текущий пароль" maxlength="72">
                                             <input class="settings-input" id="inputNewPassword" type="password" autocomplete="new-password" placeholder="Новый пароль (от 8 символов)" maxlength="72">
                                             <input class="settings-input" id="inputNewPasswordRepeat" type="password" autocomplete="new-password" placeholder="Повторите новый пароль" maxlength="72">
@@ -1492,25 +1503,6 @@
                                     </section>
                                 </aside>
                             </div>
-                        </div>
-                    </div>
-                </div>
-
-                <div class="coin-transfer-modal" id="updateAvailableModal" role="dialog" aria-modal="true" aria-labelledby="updateModalVersion" hidden>
-                    <div class="coin-transfer-box">
-                        <div class="coin-transfer-head">
-                            <h2 id="updateModalVersion">Доступно обновление</h2>
-                        </div>
-                        <p id="updateModalNotes"></p>
-                        <p class="coin-transfer-status" id="updateModalError" hidden></p>
-                        <div class="coin-transfer-field" id="updateModalProgressWrap" hidden>
-                            <div style="height:6px;border-radius:999px;background:rgba(127,127,127,0.25);overflow:hidden;">
-                                <div id="updateModalProgressBar" style="height:100%;width:0%;background:currentColor;transition:width 0.2s ease;"></div>
-                            </div>
-                        </div>
-                        <div class="coin-transfer-actions">
-                            <button class="btn-flat" id="updateModalDeclineBtn" type="button">Позже</button>
-                            <button class="auth-btn primary" id="updateModalAcceptBtn" type="button">Обновить</button>
                         </div>
                     </div>
                 </div>
@@ -2109,7 +2101,7 @@
         <button class="a2hs-banner-close" id="a2hsBannerClose" type="button" aria-label="Закрыть">&times;</button>
     </div>
 
-    <script src="app.js?v=20261204-b99"></script>
+    <script src="app.js?v=20261205-r100"></script>
 
 
 </body>

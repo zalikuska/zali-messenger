@@ -101,6 +101,10 @@ ZaliMixin(ZaliInterface, class {
         // цикл выше его не видит — а в нём лежат аватарки и вложения, снятые
         // с сервера, которого больше нет. Удаляется целиком, вместе со схемой.
         try { this.destroyAssetCacheDatabase(); } catch (e) {}
+        // Байты вложений браузера живут в своей базе (attachment_store.js) — без неё
+        // фото старого аккаунта пережили бы сброс.
+        try { window.ZaliAttachmentStore?.destroy?.(); } catch (e) {}
+        this.revokeBrowserAttachmentUrls();
 
         // Injected at document-start from native storage — already in memory by now.
         try { window.__ZALI_SAVED_KEY = ''; } catch (e) {}
@@ -447,6 +451,92 @@ ZaliMixin(ZaliInterface, class {
         return cache;
     }
 
+    // Браузер/PWA: байты вложений лежат в IndexedDB (ZaliAttachmentStore), а не в localStorage.
+    // Загрузка кэша синхронна, IndexedDB — нет, поэтому после первой отрисовки строки без байтов
+    // дозаполняются blob-ссылкой, и лента перерисовывается (сигнатура сообщения учитывает
+    // наличие байтов). Пока читается — фото стоит серой карточкой, как и раньше.
+    async restoreBrowserAttachmentBytes() {
+        if (this.hasNativeBridge() || !window.ZaliAttachmentStore) return 0;
+        const pending = [];
+        for (const store of [this.S.chats, this.S.serverChats]) {
+            for (const msgs of Object.values(store || {})) {
+                for (const msg of msgs || []) {
+                    (msg?.attachments || []).forEach((att, index) => {
+                        if (!att || att.dataUrl || att.data_url) return;
+                        const key = this.attachmentStorageKey(msg, att, index);
+                        if (key) pending.push({ att, key });
+                    });
+                }
+            }
+        }
+        if (!pending.length) return 0;
+        // Пакетами по 24: сотни одновременных чтений IndexedDB на большой истории
+        // занимали бы транзакции и память разом.
+        const gen = this._browserAttachmentGen || 0;
+        let restored = 0;
+        for (let offset = 0; offset < pending.length; offset += 24) {
+            await Promise.all(pending.slice(offset, offset + 24).map(async ({ att, key }) => {
+                const blob = await window.ZaliAttachmentStore.get(key);
+                if (!blob) return;
+                // Выход случился, пока читали: ссылка уже никому не нужна.
+                if ((this._browserAttachmentGen || 0) !== gen) return;
+                // Вложение могло получить байты, пока мы ждали (история досыпалась).
+                if (att.dataUrl) return;
+                const url = URL.createObjectURL(blob);
+                if (!this._browserAttachmentUrls) this._browserAttachmentUrls = new Set();
+                this._browserAttachmentUrls.add(url);
+                att.dataUrl = url;
+                restored += 1;
+            }));
+        }
+        if (restored) {
+            this.trace(`restoreBrowserAttachmentBytes restored=${restored} of=${pending.length}`);
+            this.scheduleRenderMessages();
+        }
+        return restored;
+    }
+
+    // Освобождает blob-ссылки, которые создал restoreBrowserAttachmentBytes. Вызывается
+    // только при выходе и сбросе данных: во время обычной работы ссылки нужны ленте.
+    // Вложения, чьи ссылки освобождены, теряют dataUrl — следующий вход восстановит их заново.
+    revokeBrowserAttachmentUrls() {
+        this._browserAttachmentGen = (this._browserAttachmentGen || 0) + 1;
+        const urls = this._browserAttachmentUrls;
+        if (!urls || !urls.size) return;
+        for (const store of [this.S?.chats, this.S?.serverChats]) {
+            for (const msgs of Object.values(store || {})) {
+                for (const msg of msgs || []) {
+                    for (const att of msg?.attachments || []) {
+                        if (att && urls.has(att.dataUrl)) att.dataUrl = '';
+                    }
+                }
+            }
+        }
+        for (const url of urls) {
+            try { URL.revokeObjectURL(url); } catch (e) {}
+        }
+        urls.clear();
+    }
+
+    // Удаляет из IndexedDB байты вложений этого аккаунта, на которые не ссылается ни один
+    // кешированный чат (удалённые сообщения прошлых сеансов). Чужие аккаунты не трогаем:
+    // база общая, а ключи различаются суффиксом аккаунта.
+    async dropOrphanBrowserAttachments(referenced) {
+        const store = window.ZaliAttachmentStore;
+        if (!store?.keys || !store?.delete) return 0;
+        const prefix = this.attachmentStoragePrefix();
+        let dropped = 0;
+        for (const key of await store.keys()) {
+            if (!key.startsWith(prefix) || referenced.has(key)) continue;
+            // Только что записанные байты ещё могут не иметь сообщения с этим id в ленте.
+            if (store.recentlyPut?.(key)) continue;
+            // Пока читали ключи, сеанс мог смениться — префикс уже чужой.
+            if (this.attachmentStoragePrefix() !== prefix) return dropped;
+            if (await store.delete(key)) dropped += 1;
+        }
+        return dropped;
+    }
+
     // Однократная чистка локальной истории, которой нет в текущем аккаунте на
     // сервере: записи serverChats для серверов, где аккаунт уже не состоит, и
     // старый общий ключ zali_message_cache_v1 из эпохи до разделения по аккаунтам.
@@ -555,6 +645,20 @@ ZaliMixin(ZaliInterface, class {
             for (const attKey of [...this.attachmentStoredKeys()]) {
                 if (!referenced.has(attKey)) this.dropStoredAttachment(attKey);
             }
+        }
+        // Браузер/PWA: байты лежат в IndexedDB, и блок выше их не видит. Ссылки берём из
+        // тех же сообщений, что восстанавливает restoreBrowserAttachmentBytes (entry.msgs).
+        if (full && !this.hasNativeBridge() && window.ZaliAttachmentStore && memo.chats.size + memo.serverChats.size > 0) {
+            const referencedIdb = new Set();
+            for (const store of ['chats', 'serverChats']) {
+                for (const entry of memo[store].values()) {
+                    (Array.isArray(entry.msgs) ? entry.msgs : []).forEach(msg => (msg?.attachments || []).forEach((att, index) => {
+                        const key = this.attachmentStorageKey(msg, att, index);
+                        if (key) referencedIdb.add(key);
+                    }));
+                }
+            }
+            void this.dropOrphanBrowserAttachments(referencedIdb);
         }
         // Nothing rebuilt and nothing removed: the stored copy and the injected object
         // are both still right.

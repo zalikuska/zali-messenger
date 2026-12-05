@@ -386,8 +386,10 @@ ZaliMixin(ZaliInterface, class {
         const sidebarBefore = this.dmSidebarSignature();
         const activeMessagesBefore = this.activeMessagesSignature();
         const currentBefore = this.S.current;
+        // Одна строка в начале и одна в конце (с длительностью); прежняя строка журнала
+        // «Загрузка истории чата» дублировала эту и была второй по частоте в zali-debug.log.
+        const historyStartedAt = this.nowMs();
         this.trace(`loadHistory count=${queue.length}`);
-        this.addLogEntry({ type: 'INFO', msg: `Загрузка истории чата: ${queue.length} сообщений`, ts: new Date().toLocaleTimeString() });
         const touchedPeers = new Set();
         // Snapshot taken once for the whole call (not re-checked per message): a
         // peer's first-ever loadHistory batch can span many messages across several
@@ -557,7 +559,8 @@ ZaliMixin(ZaliInterface, class {
                 this.switchChat(this.S.contacts[0]);
             }
             this.scheduleFlushPendingOutbox(300);
-            this.trace(`loadHistory done current=${this.S.current || 'none'} chats=${Object.keys(this.S.chats).length}`);
+            const historyMs = this.perfMeasure?.('history_dm', historyStartedAt, { slowMs: 1500, details: `count=${queue.length}` }) ?? 0;
+            this.trace(`loadHistory done current=${this.S.current || 'none'} chats=${Object.keys(this.S.chats).length} ms=${historyMs}`);
         };
         processBatch(0);
     }

@@ -64,6 +64,13 @@ enum AddonStore {
                     || b == 0x2e || b == 0x5f || b == 0x2d
             }
             if !ok { throw Failure("недопустимые символы в пути") }
+            // Как в Windows-шелле и вебе: такие имена не создать или не установить на Windows.
+            if segment.hasSuffix(".") { throw Failure("имя заканчивается точкой") }
+            let stem = String(segment.split(separator: ".", omittingEmptySubsequences: false).first ?? "").uppercased()
+            let reserved: Set<String> = ["CON", "PRN", "AUX", "NUL"]
+            let isDevice = (stem.hasPrefix("COM") || stem.hasPrefix("LPT")) && stem.count == 4
+                && (stem.last.map { $0.isASCII && $0.isNumber } ?? false)
+            if reserved.contains(stem) || isDevice { throw Failure("имя, зарезервированное в Windows") }
             segments.append(String(segment))
         }
         return segments

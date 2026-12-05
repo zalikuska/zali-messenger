@@ -185,7 +185,7 @@ ZaliMixin(ZaliInterface, class {
             const kind = tr.sender?.track?.kind || tr.receiver?.track?.kind;
             if (kind !== 'video' || tr.stopped || typeof tr.setCodecPreferences !== 'function') continue;
             try { tr.setCodecPreferences(ordered); } catch (error) {
-                this.voiceTrace('sfu-codec-preferences-failed', { codec, error: error?.message || String(error) }, 'WARN');
+                this.voiceDiag('sfu-codec-preferences-failed', { codec, error: error?.message || String(error) }, 'WARN');
             }
         }
     }
@@ -1092,7 +1092,7 @@ ZaliMixin(ZaliInterface, class {
                 ns.statsLoggedAt = Date.now();
                 this.voiceDiag('sfu-native-screen-stats', {
                     codec: ev.codec || ns.codec, estimate: ev.estimate_kbps, alloc: (ev.alloc_kbps || []).join('/'), sent: (ev.sent_kbps || []).join('/'), wire: ev.wire_kbps, dropped: ev.dropped, connected: ev.connected,
-                }, ev.connected ? 'INFO' : 'WARN');
+                }, ev.connected ? 'INFO' : 'WARN', { everyMs: 60000 });
             }
         } else if (kind === 'load') {
             // Регулятор нагрузки ядра снизил частоту слоёв или выключил верхние: кодировщик
@@ -1179,7 +1179,9 @@ ZaliMixin(ZaliInterface, class {
             const budget = Math.min(16, 1000 / Math.max(30, c.fps || 30));
             const bad = c.limit === 'cpu' || c.ms > budget || c.efficient === false;
             encWorst[c.codec] = encWorst[c.codec] || bad;
-            if (bad) this.voiceTrace('sfu-encode-slow', { codec: c.codec, ms: Math.round(c.ms * 10) / 10, budget, limit: c.limit, efficient: c.efficient }, 'WARN');
+            // Раньше — только в dev-трассу; это и есть основание для бана кодека, поэтому
+            // в журнал всегда (раз в минуту на кодек, сам бан — отдельной строкой WARN).
+            if (bad) this.voiceDiag('sfu-encode-slow', { stream: `enc:${c.codec}`, codec: c.codec, ms: Math.round(c.ms * 10) / 10, budget, limit: c.limit, efficient: c.efficient }, 'WARN', { everyMs: 60000 });
         }
         for (const [codec, bad] of Object.entries(encWorst)) {
             if (judge('encode', codec, bad, 'cpu/encode-time')) republish = true;
@@ -1189,6 +1191,7 @@ ZaliMixin(ZaliInterface, class {
             const dropRate = c.recv > 0 ? c.dropped / c.recv : 0;
             const bad = c.efficient === false || dropRate > 0.15 || c.freezes > 1;
             decWorst[c.codec] = decWorst[c.codec] || bad;
+            if (bad) this.voiceDiag('sfu-decode-slow', { stream: `dec:${c.codec}`, codec: c.codec, recv: c.recv, dropped: c.dropped, freezes: c.freezes, efficient: c.efficient }, 'WARN', { everyMs: 60000 });
         }
         let announce = false;
         for (const [codec, bad] of Object.entries(decWorst)) {
@@ -1245,6 +1248,7 @@ ZaliMixin(ZaliInterface, class {
             if (sfu.pub?.pc) {
                 const stats = await sfu.pub.pc.getStats();
                 transport.pub = transportOf(stats);
+                this.noteMediaCodecs('sfu-pub', stats);
                 stats.forEach(r => {
                     if (r.type !== 'outbound-rtp' || r.kind !== 'video') return;
                     const frames = delta(`of:${r.id}`, r.framesEncoded || 0);
@@ -1272,6 +1276,7 @@ ZaliMixin(ZaliInterface, class {
             if (sfu.sub?.pc) {
                 const stats = await sfu.sub.pc.getStats();
                 transport.sub = transportOf(stats);
+                this.noteMediaCodecs('sfu-sub', stats);
                 stats.forEach(r => {
                     if (r.type !== 'inbound-rtp' || r.kind !== 'video') return;
                     const info = sfu.sub.tracks.get(String(r.mid ?? '')) || {};

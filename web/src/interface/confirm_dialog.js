@@ -79,4 +79,115 @@ ZaliMixin(ZaliInterface, class {
             cancelBtn.focus();
         });
     }
+
+    /**
+     * Диалог с полем ввода (пароль перед сменой ключей аккаунта — account_keys.js).
+     * @returns {Promise<string|null>} введённое значение или null при отмене.
+     */
+    promptAction({ title, message = '', placeholder = '', inputType = 'password', confirmLabel = 'Продолжить', cancelLabel = 'Отмена' } = {}) {
+        const host = document.querySelector('.main') || document.body;
+        if (!host) return Promise.resolve(null);
+        if (this._confirmDialogDismiss) this._confirmDialogDismiss(false);
+        return new Promise((resolve) => {
+            const previousFocus = document.activeElement;
+            const overlay = document.createElement('div');
+            overlay.className = 'coin-transfer-modal confirm-dialog';
+            overlay.innerHTML = `
+                <form class="coin-transfer-box confirm-dialog-box" role="dialog" aria-modal="true" novalidate
+                      aria-labelledby="promptDialogTitle">
+                    <div class="coin-transfer-head"><h2 id="promptDialogTitle"></h2></div>
+                    <p class="confirm-dialog-text" data-prompt-text></p>
+                    <input class="settings-input confirm-dialog-input" data-prompt-input autocomplete="current-password" maxlength="128">
+                    <div class="coin-transfer-actions">
+                        <button class="btn-flat" type="button" data-confirm-cancel></button>
+                        <button class="auth-btn primary" type="submit" data-confirm-ok></button>
+                    </div>
+                </form>`;
+            overlay.querySelector('#promptDialogTitle').textContent = title || '';
+            const textEl = overlay.querySelector('[data-prompt-text]');
+            textEl.textContent = message;
+            textEl.hidden = !message;
+            const input = overlay.querySelector('[data-prompt-input]');
+            input.type = inputType;
+            input.placeholder = placeholder;
+            input.setAttribute('aria-label', placeholder || title || '');
+            overlay.querySelector('[data-confirm-cancel]').textContent = cancelLabel;
+            overlay.querySelector('[data-confirm-ok]').textContent = confirmLabel;
+            const onKey = (e) => {
+                if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(null); }
+            };
+            const finish = (result) => {
+                if (this._confirmDialogDismiss !== dismiss) return;
+                this._confirmDialogDismiss = null;
+                document.removeEventListener('keydown', onKey, true);
+                overlay.remove();
+                try { previousFocus?.focus?.(); } catch (e) { /* элемента уже нет */ }
+                resolve(result);
+            };
+            const dismiss = () => finish(null);
+            this._confirmDialogDismiss = dismiss;
+            overlay.querySelector('[data-confirm-cancel]').addEventListener('click', () => finish(null));
+            overlay.querySelector('form').addEventListener('submit', (e) => {
+                e.preventDefault();
+                finish(String(input.value || ''));
+            });
+            overlay.addEventListener('click', (e) => { if (e.target === overlay) finish(null); });
+            document.addEventListener('keydown', onKey, true);
+            host.appendChild(overlay);
+            input.focus();
+        });
+    }
+
+    /**
+     * Показать секрет один раз (ключ восстановления): крупно, с копированием.
+     * @returns {Promise<void>} после «Я сохранил».
+     */
+    showSecretDialog({ title, message = '', secret = '', doneLabel = 'Я сохранил' } = {}) {
+        const host = document.querySelector('.main') || document.body;
+        if (!host) return Promise.resolve();
+        if (this._confirmDialogDismiss) this._confirmDialogDismiss(false);
+        return new Promise((resolve) => {
+            const previousFocus = document.activeElement;
+            const overlay = document.createElement('div');
+            overlay.className = 'coin-transfer-modal confirm-dialog';
+            overlay.innerHTML = `
+                <div class="coin-transfer-box confirm-dialog-box secret-dialog-box" role="dialog" aria-modal="true"
+                     aria-labelledby="secretDialogTitle">
+                    <div class="coin-transfer-head"><h2 id="secretDialogTitle"></h2></div>
+                    <p class="confirm-dialog-text" data-secret-text></p>
+                    <code class="secret-dialog-code" data-secret-code></code>
+                    <div class="coin-transfer-actions">
+                        <button class="btn-flat" type="button" data-secret-copy>Скопировать</button>
+                        <button class="auth-btn primary" type="button" data-secret-done></button>
+                    </div>
+                </div>`;
+            overlay.querySelector('#secretDialogTitle').textContent = title || '';
+            const textEl = overlay.querySelector('[data-secret-text]');
+            textEl.textContent = message;
+            textEl.hidden = !message;
+            overlay.querySelector('[data-secret-code]').textContent = secret;
+            const copyBtn = overlay.querySelector('[data-secret-copy]');
+            const doneBtn = overlay.querySelector('[data-secret-done]');
+            doneBtn.textContent = doneLabel;
+            const finish = () => {
+                if (this._confirmDialogDismiss !== finish) return;
+                this._confirmDialogDismiss = null;
+                overlay.remove();
+                try { previousFocus?.focus?.(); } catch (e) { /* элемента уже нет */ }
+                resolve();
+            };
+            this._confirmDialogDismiss = finish;
+            copyBtn.addEventListener('click', async () => {
+                try {
+                    await navigator.clipboard.writeText(secret);
+                    copyBtn.textContent = 'Скопировано';
+                } catch (e) {
+                    copyBtn.textContent = 'Не удалось — перепишите вручную';
+                }
+            });
+            doneBtn.addEventListener('click', finish);
+            host.appendChild(overlay);
+            doneBtn.focus();
+        });
+    }
 });

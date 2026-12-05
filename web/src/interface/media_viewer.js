@@ -27,7 +27,7 @@ ZaliMixin(ZaliInterface, class {
             // Видео: кнопка «развернуть» на ролике с панелью или сам GIF-ролик без панели.
             const expand = target?.closest?.('#msgs [data-media-expand]');
             const clip = expand
-                ? expand.parentElement?.querySelector('video.media-video')
+                ? expand.closest('.discord-media-shell')?.querySelector('video.media-video')
                 : target?.closest?.('#msgs video.media-video[data-gif-like="1"]');
             if (clip) {
                 if (clip.classList.contains('compact') || !(clip.currentSrc || clip.src)) return;

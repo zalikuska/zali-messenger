@@ -97,3 +97,6 @@ mail-outbox/
 scripts/voice_doctor/sfu_e2e/node_modules/
 # Локальное состояние wrangler (Cloudflare CLI).
 .wrangler/
+
+# Собранные Android-сборки в корне (по ~110 МБ) — не для git.
+/ZaliMessenger-*.apk

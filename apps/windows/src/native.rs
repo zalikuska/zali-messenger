@@ -52,6 +52,46 @@ fn trace(message: impl AsRef<str>) {
     tracing::trace!("[ZALI][WIN] {}", message.as_ref());
 }
 
+/// Приглушение периодических строк (статистика звонка, опрос, keepalive): `None` —
+/// промолчать, `Some(n)` — писать, n — сколько таких же пропущено с прошлой записи.
+/// Ключ — «что + чьё» (`mic-stats`, `video-stats:<stream>`, `api:GET /api/…`).
+pub(crate) fn log_every(key: &str, window: std::time::Duration) -> Option<u64> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    static SEEN: OnceLock<Mutex<HashMap<String, (Instant, u64)>>> = OnceLock::new();
+    let Ok(mut map) = SEEN.get_or_init(|| Mutex::new(HashMap::new())).lock() else {
+        return Some(0);
+    };
+    let now = Instant::now();
+    if map.len() > 2000 {
+        map.clear();
+    }
+    match map.get_mut(key) {
+        Some((at, skipped)) if now.duration_since(*at) < window => {
+            *skipped += 1;
+            None
+        }
+        Some(entry) => {
+            let skipped = entry.1;
+            *entry = (now, 0);
+            Some(skipped)
+        }
+        None => {
+            map.insert(key.to_string(), (now, 0));
+            Some(0)
+        }
+    }
+}
+
+/// Раз в минуту для периодических строк.
+pub(crate) const LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Суффикс «(+N за минуту)» к строке, если что-то было пропущено.
+pub(crate) fn skipped_note(skipped: u64) -> String {
+    if skipped == 0 { String::new() } else { format!(" (+{skipped} за минуту)") }
+}
+
 const MAX_AVATAR_BYTES: u64 = 2 * 1024 * 1024;
 const BRIDGE_PROTOCOL_JSON: &str = include_str!("../../../web/bridge_protocol.json");
 // The user-facing version, in the app's own MAJOR.MINOR{a|b|r}BUILD scheme
@@ -59,14 +99,21 @@ const BRIDGE_PROTOCOL_JSON: &str = include_str!("../../../web/bridge_protocol.js
 // `version`, which must stay strict SemVer for Cargo itself and no longer tracks
 // this value 1:1. Bump this — and the mirror in scripts/build_app.sh's
 // APP_VERSION — on every release published via POST /api/version.
-const APP_DISPLAY_VERSION: &str = "0.2b99";
+const APP_DISPLAY_VERSION: &str = "0.2b100";
 
 include!(concat!(env!("OUT_DIR"), "/bridge_protocol.rs"));
 
 #[derive(Debug, Clone, Deserialize)]
 struct AuthRequestPayload {
     username: String,
+    /// Устаревшая форма (до 0.2b100): пароль, который оболочка сама клала в тело.
+    #[serde(default)]
     password: String,
+    /// Готовое JSON-тело запроса от веба (вход без пароля на сервере,
+    /// docs/ACCOUNT_KEYS_PLAN.md): в нём ключ входа, а не пароль, — оболочка его не
+    /// разбирает и шлёт как есть.
+    #[serde(default)]
+    body: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1227,6 +1274,22 @@ pub fn handle_ipc_message(
                 guard.clear_all_local_data();
             }
         }
+        BridgeProtocolMessageType::WebLog => {
+            // Строки трассы и журнала веба (native_bridge.js mirrorLogToNative): WebView2
+            // не отдаёт console.* шеллу, без этого их не было в zali-win.log вовсе.
+            // Уровень от веба: WARN/ERROR попадают ещё и в zali-win-errors.log.
+            for line in payload.get("lines").and_then(Value::as_array).into_iter().flatten().take(500) {
+                let text: String = line.get("text").and_then(Value::as_str).unwrap_or("").chars().take(4000).collect();
+                if text.is_empty() {
+                    continue;
+                }
+                match line.get("level").and_then(Value::as_str).unwrap_or("INFO") {
+                    "ERROR" => tracing::error!(target: "web", "{}", text),
+                    "WARN" => tracing::warn!(target: "web", "{}", text),
+                    _ => tracing::info!(target: "web", "{}", text),
+                }
+            }
+        }
         BridgeProtocolMessageType::SaveStyle => {
             if let Some(css) = payload.get("css").and_then(Value::as_str) {
                 if let Ok(mut guard) = state.lock() {
@@ -1394,8 +1457,13 @@ pub fn handle_ipc_message(
                 .trim()
                 .to_string();
 
+            let has_body = auth_payload
+                .body
+                .as_deref()
+                .map(|b| !b.trim().is_empty())
+                .unwrap_or(false);
             if auth_payload.username.trim().is_empty()
-                || auth_payload.password.is_empty()
+                || (auth_payload.password.is_empty() && !has_body)
                 || request_id.is_empty()
             {
                 trace("AUTH_REQUEST skipped: missing username/password/requestId");
@@ -1425,6 +1493,7 @@ pub fn handle_ipc_message(
                     mode,
                     auth_payload.username,
                     auth_payload.password,
+                    auth_payload.body,
                     request_id,
                     proxy,
                 )
@@ -2397,13 +2466,19 @@ pub fn handle_ipc_message(
             let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
             // client_activity (игровой статус), client_idle и client_view (маршрут
             // уведомлений) повторяются раз в ~25–30 с — в трассу звонков не пишутся.
-            if !matches!(event_type, "client_activity" | "client_idle" | "client_view") {
+            // Keepalive комнаты (`voice_join` с keepalive и форсированный `voice_state`
+            // каждые несколько секунд) — раз в минуту со счётом, остальное — каждое.
+            let periodic = event.get("keepalive").and_then(Value::as_bool).unwrap_or(false)
+                || event_type == "voice_state";
+            let skipped = if periodic { log_every(&format!("voice-event:{event_type}"), LOG_EVERY) } else { Some(0) };
+            if let (Some(skipped), false) = (skipped, matches!(event_type, "client_activity" | "client_idle" | "client_view")) {
                 trace(format!(
-                    "VOICE_EVENT queued type={} roomId={} roomType={} to={}",
+                    "VOICE_EVENT queued type={} roomId={} roomType={} to={}{}",
                     event_type,
                     event.get("roomId").and_then(Value::as_str).unwrap_or(""),
                     event.get("roomType").and_then(Value::as_str).unwrap_or(""),
-                    event.get("to").and_then(Value::as_str).unwrap_or("")
+                    event.get("to").and_then(Value::as_str).unwrap_or(""),
+                    skipped_note(skipped)
                 ));
             }
             voice_bridge.send_event(event);

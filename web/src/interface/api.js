@@ -255,10 +255,26 @@ ZaliMixin(ZaliInterface, class {
         }
     }
 
+    // Одна строка на запрос — по ответу, а не две (начало + ответ). Успешный быстрый
+    // ответ — не чаще раза в минуту на метод+путь, со счётом пропущенных: опрос комнаты
+    // (`/voice` раз в 5 с) и списков давал тысячи строк в час и вытеснял из кольца отчёта
+    // всё полезное. Ошибки и медленные (> 1 с) — всегда, как в журнале доступа сервера.
+    traceApiResponse(kind, method, path, requestId, res, startedAt) {
+        const ms = Math.round(this.nowMs() - startedAt);
+        const line = `apiFetch ${kind} method=${method} path=${path} request_id=${requestId} status=${res.status} ok=${res.ok} ms=${ms}`;
+        if (!res.ok || ms >= 1000) {
+            this.trace(line);
+            return;
+        }
+        const skipped = this.logEvery(`api:${method} ${String(path).split('?')[0]}`, 60000);
+        if (skipped === null) return;
+        this.trace(skipped ? `${line} (+${skipped} таких за минуту)` : line);
+    }
+
     async _apiFetchImpl(path, options = {}) {
         const method = String(options?.method || 'GET').toUpperCase();
         const requestId = this.newRequestId();
-        this.trace(`apiFetch request method=${method} path=${path} request_id=${requestId} auth=${!!this.S.session?.token}`);
+        const startedAt = this.nowMs();
         const {
             includeDeviceId = false,
             allowSessionInvalidation = false,
@@ -284,7 +300,7 @@ ZaliMixin(ZaliInterface, class {
                 includeDeviceId,
                 timeoutMs: timeoutMs || API_REQUEST_TIMEOUT_MS,
             });
-            this.trace(`apiFetch native response method=${method} path=${path} request_id=${requestId} status=${res.status} ok=${res.ok}`);
+            this.traceApiResponse('native response', method, path, requestId, res, startedAt);
             if (!res.ok) this.noteFailedRequest({ method, path, status: res.status, requestId });
             if (!deferUnauthorized) this.handleUnauthorizedApiResponse(res, headers, { allowSessionInvalidation });
             return res;
@@ -332,7 +348,7 @@ ZaliMixin(ZaliInterface, class {
                 ...fetchOptions,
                 headers,
             });
-            this.trace(`apiFetch response method=${method} path=${path} request_id=${requestId} status=${res.status} ok=${res.ok}`);
+            this.traceApiResponse('response', method, path, requestId, res, startedAt);
             if (!res.ok) this.noteFailedRequest({ method, path, status: res.status, requestId });
             if (!deferUnauthorized) this.handleUnauthorizedApiResponse(res, headers, { allowSessionInvalidation });
             return res;

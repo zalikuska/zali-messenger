@@ -415,6 +415,7 @@ pub(crate) async fn perform_auth_request(
     mode: String,
     username: String,
     password: String,
+    body: Option<String>,
     request_id: String,
     proxy: EventLoopProxy<AppEvent>,
 ) {
@@ -425,9 +426,21 @@ pub(crate) async fn perform_auth_request(
         "/api/auth/login"
     };
     let url = join_api_url(&api_base_url, endpoint);
-    let payload = json!({
-        "username": username,
-        "password": password,
+    // Готовое тело от веба (схема derived-v1): пароля в нём нет, только ключ входа.
+    // Повтор «регистрация → 409 → вход» делает сам веб — с другим телом, поэтому
+    // здесь его для такого запроса нет.
+    let prebuilt: Option<Value> = body
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .and_then(|b| serde_json::from_str::<Value>(b).ok())
+        .filter(Value::is_object);
+    let has_prebuilt = prebuilt.is_some();
+    let payload = prebuilt.unwrap_or_else(|| {
+        json!({
+            "username": username,
+            "password": password,
+        })
     });
     let client = auth_http_client();
     let http_request_id = new_request_id();
@@ -463,7 +476,7 @@ pub(crate) async fn perform_auth_request(
         }
     };
 
-    if mode_is_register && response.status().as_u16() == 409 {
+    if mode_is_register && !has_prebuilt && response.status().as_u16() == 409 {
         trace(format!(
             "AUTH_REQUEST register_conflict http_request_id={} url={} retry=login",
             http_request_id, url
@@ -512,6 +525,8 @@ pub(crate) async fn perform_auth_request(
             json!({
                 "requestId": request_id,
                 "ok": false,
+                // Веб различает 409 (логин занят) и 426 (аккаунт переведён) по коду.
+                "status": status.as_u16(),
                 "error": if body.trim().is_empty() {
                     format!("{} {}", status.as_u16(), status.canonical_reason().unwrap_or("Error"))
                 } else {
@@ -717,10 +732,7 @@ pub(crate) async fn perform_api_request_with_timeout(
         request = request.timeout(timeout);
     }
 
-    trace(format!(
-        "perform_api_request start http_request_id={} method={} path={}",
-        http_request_id, method_display, path
-    ));
+    let started = std::time::Instant::now();
 
     let response = match request.send().await {
         Ok(response) => response,
@@ -733,13 +745,25 @@ pub(crate) async fn perform_api_request_with_timeout(
         }
     };
     let status = response.status();
-    trace(format!(
-        "perform_api_request done http_request_id={} method={} path={} status={}",
-        http_request_id,
-        method_display,
-        path,
-        status.as_u16()
-    ));
+    // Одна строка на запрос (раньше — start + done). Успешный быстрый ответ — раз в
+    // минуту на метод+путь: опрос комнаты и списков давал ~3000 строк за пару часов.
+    let elapsed_ms = started.elapsed().as_millis();
+    let skipped = if status.is_success() && elapsed_ms < 1000 {
+        crate::native::log_every(&format!("api:{} {}", method_display, path.split('?').next().unwrap_or("")), crate::native::LOG_EVERY)
+    } else {
+        Some(0)
+    };
+    if let Some(skipped) = skipped {
+        trace(format!(
+            "perform_api_request done http_request_id={} method={} path={} status={} ms={}{}",
+            http_request_id,
+            method_display,
+            path,
+            status.as_u16(),
+            elapsed_ms,
+            crate::native::skipped_note(skipped)
+        ));
+    }
     let mut response_headers = serde_json::Map::new();
     for (name, value) in response.headers().iter() {
         if let Ok(text) = value.to_str() {

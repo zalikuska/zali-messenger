@@ -43,7 +43,7 @@ check('.app берёт высоту видимой области', /\.app\s*\{[
 check('каркасу не запрещено быть ниже экрана', /\.app \.main\s*\{[^}]*min-height:\s*0/.test(layer));
 const kbd = method(mobile, 'setupMobileKeyboardAvoidance');
 check('--app-h пишется только при перекрытии раскладки',
-    /const appH = inset > 0 \?/.test(kbd) && /removeProperty\('--app-h'\)/.test(kbd),
+    /const appH = \(?inset > 0(?: \|\| pin\))? \?/.test(kbd) && /removeProperty\('--app-h'\)/.test(kbd),
     'иначе Android пересчитывает стили всего документа на каждом кадре клавиатуры');
 check('переменные клавиатуры не переписываются без изменения',
     /insetValue !== lastInset/.test(kbd) && /appH !== lastAppH/.test(kbd));

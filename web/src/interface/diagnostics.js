@@ -9,7 +9,13 @@ ZaliMixin(ZaliInterface, class {
     addLogEntry({ type, msg, ts }) {
         // Mirror to console so the native console-hook persists the full in-app
         // journal to zali-debug.log on disk (readable without the UI).
-        try { console.log(`[ZALI][JOURNAL] ${type}: ${msg}`); } catch (e) {}
+        // Ошибки журнала — console.warn: шелл кладёт их ещё и в файл ошибок.
+        try {
+            const kind = String(type || '').toUpperCase();
+            const out = kind === 'ERROR' ? console.error : kind === 'WARN' ? console.warn : console.log;
+            out(`[ZALI][journal] ${type}: ${msg}`);
+            this.mirrorLogToNative?.(kind === 'ERROR' ? 'ERROR' : kind === 'WARN' ? 'WARN' : 'INFO', `[ZALI][journal] ${type}: ${msg}`);
+        } catch (e) {}
         // Копия для диагностического отчёта (diagnostic_reports.js): журнал в DOM
         // читать оттуда не годится — его очищают кнопкой и обрезают.
         this.pushDiagRing('_journalRing', `${ts} ${type}: ${msg}`);
@@ -54,7 +60,12 @@ ZaliMixin(ZaliInterface, class {
     // the data is needed — every failed call so far had to be diagnosed from the
     // server's signalling log alone, which cannot see ICE at all. A handful of lines
     // per call; on macOS they land in zali-debug.log via the console mirror.
-    voiceDiag(stage, details = {}, level = 'INFO') {
+    // `everyMs` — периодическая строка (статистика микрофона/видео раз в 10 с): в кольцо
+    // отчёта идёт каждая, в журнал и файл шелла — не чаще раза в everyMs на stage+stream
+    // и уровень. Окно у каждого уровня своё: первая WARN после INFO пишется сразу, повтор
+    // той же WARN — раз в минуту; ERROR — всегда. Раньше час звонка давал ~1500 таких
+    // строк в zali-debug.log.
+    voiceDiag(stage, details = {}, level = 'INFO', { everyMs = 0 } = {}) {
         const ts = new Date().toLocaleTimeString();
         const compact = this.formatVoiceDetails(details);
         const message = compact ? `${stage} ${compact}` : stage;
@@ -63,17 +74,16 @@ ZaliMixin(ZaliInterface, class {
         // voice.traceLines has been wiped by resetVoiceState and the 14-line window
         // was long gone anyway. This ring is the record that survives to be read.
         this.pushVoiceDiagLine({ ts, level, stage, message });
+        if (everyMs > 0 && level !== 'ERROR' && this.logEvery?.(`voice:${stage}:${details?.stream ?? details?.peer ?? ''}:${level}`, everyMs) === null) return;
         if (this.voiceTraceEnabled) {
             // Trace prints the same line with the full detail objects; printing it
             // twice would only double the journal.
             this.voiceTrace(stage, details, level);
             return;
         }
+        // addLogEntry сам зеркалит строку в консоль (а оттуда — в файл шелла); отдельный
+        // console.log('[VOICE]') писал каждую строку звонка в zali-debug.log дважды.
         this.addLogEntry({ type: level, msg: `[VOICE] ${message}`, ts });
-        try {
-            const fn = level === 'ERROR' ? console.error : level === 'WARN' ? console.warn : console.log;
-            fn?.('[VOICE]', message);
-        } catch (e) {}
     }
 
     // One formatter for both voiceDiag and voiceTrace, so a line reads the same
@@ -286,11 +296,58 @@ ZaliMixin(ZaliInterface, class {
                 muted: !!this.voice.muted,
                 deafened: !!this.voice.deafened,
                 candTypes: snapshot.candTypes || '',
-            }, (healthy || !live) ? 'INFO' : 'WARN');
+            }, (healthy || !live) ? 'INFO' : 'WARN', { everyMs: 60000 });
             this.reportVoiceVideoHealth(peer, entry, stats, { rtt, availableOut });
+            this.noteMediaCodecs(`p2p:${peer}`, stats);
         } catch (error) {
             this.voiceDiag('audio-health-failed', { peer, error: error?.message || String(error) }, 'WARN');
         }
+    }
+
+    /**
+     * Переключения кодеков — строкой на КАЖДОЕ изменение, без опроса раз в N секунд.
+     * По каждому идущему потоку (направление × вид × rid/ssrc) запоминаем «паспорт»:
+     * кодек с параметрами (fmtp: profile-level-id, packetization-mode, useinbandfec),
+     * реализацию кодировщика/декодера (libvpx, VideoToolbox, ExternalEncoder…) и признак
+     * аппаратного (powerEfficient). Изменился — `codec change …` с было/стало. Отдельно
+     * — причина ограничения качества кодировщика: ушла в cpu/bandwidth — WARN, вернулась
+     * в none — INFO. Вызывается из уже идущих getStats (audio-health, SFU) — свой
+     * опрос не нужен.
+     */
+    noteMediaCodecs(scope, stats) {
+        if (!stats?.forEach) return;
+        const seen = this._mediaCodecSeen || (this._mediaCodecSeen = new Map());
+        stats.forEach(r => {
+            if (r.type !== 'outbound-rtp' && r.type !== 'inbound-rtp') return;
+            const kind = r.kind || r.mediaType || '';
+            if (kind !== 'audio' && kind !== 'video') return;
+            const dir = r.type === 'outbound-rtp' ? 'out' : 'in';
+            const codec = stats.get?.(r.codecId);
+            if (!codec) return;
+            const name = String(codec.mimeType || '').replace(/^(audio|video)\//i, '');
+            const fmtp = String(codec.sdpFmtpLine || '').replace(/\s+/g, '');
+            const impl = dir === 'out' ? (r.encoderImplementation || '') : (r.decoderImplementation || '');
+            const hw = dir === 'out' ? r.powerEfficientEncoder : r.powerEfficientDecoder;
+            const passport = `${name}${fmtp ? `(${fmtp})` : ''}${impl ? ` impl=${impl}` : ''}${hw === undefined ? '' : ` hw=${hw}`}`;
+            const key = `${scope}|${dir}|${kind}|${r.rid || r.ssrc || r.mid || ''}`;
+            const prev = seen.get(key);
+            const limit = dir === 'out' && kind === 'video' ? String(r.qualityLimitationReason || 'none') : '';
+            if (!prev || prev.passport !== passport) {
+                this.voiceDiag('codec', {
+                    scope, dir, kind, rid: r.rid || '',
+                    from: prev ? prev.passport : '', to: passport,
+                    res: r.frameWidth ? `${r.frameWidth}x${r.frameHeight}` : '',
+                }, 'INFO');
+            }
+            if (limit && prev && prev.limit !== limit) {
+                this.voiceDiag('codec-quality-limit', {
+                    scope, rid: r.rid || '', from: prev.limit, to: limit,
+                    res: r.frameWidth ? `${r.frameWidth}x${r.frameHeight}` : '', fps: Math.round(r.framesPerSecond || 0),
+                }, limit === 'none' ? 'INFO' : 'WARN');
+            }
+            seen.set(key, { passport, limit: limit || prev?.limit || '' });
+        });
+        if (seen.size > 400) seen.clear();
     }
 
     // То же для видео (камера, демонстрация экрана) — из того же getStats, без второго

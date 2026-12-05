@@ -56,6 +56,7 @@
         STOP_SCREEN_CAPTURE: "STOP_SCREEN_CAPTURE",
         UPLOAD_AVATAR_REQUEST: "UPLOAD_AVATAR_REQUEST",
         VOICE_EVENT: "VOICE_EVENT",
+        WEB_LOG: "WEB_LOG",
     });
 
     window.ZaliNativeMessageTypes = ZaliNativeMessageTypes;

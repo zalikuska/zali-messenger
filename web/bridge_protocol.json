@@ -132,6 +132,7 @@
         "mode",
         "username",
         "password",
+        "body",
         "requestId"
       ]
     },
@@ -362,6 +363,11 @@
     },
     "GALLERY_OPEN_SETTINGS": {
       "fields": []
+    },
+    "WEB_LOG": {
+      "fields": [
+        "lines"
+      ]
     }
   }
 }

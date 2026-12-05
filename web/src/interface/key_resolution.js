@@ -60,7 +60,7 @@ ZaliMixin(ZaliInterface, class {
                     await this.syncCloudVaultPackage({ passphrase: recoveredVaultPassphrase, reason: `resolveConversationCryptoKey:${reason}` });
                 }
             }
-            await this.syncIncomingKeyEnvelopes({ reason: `resolveConversationCryptoKey:${reason}`, triggerRefresh: false });
+            await this.syncIncomingKeyEnvelopes({ reason: `resolveConversationCryptoKey:${reason}`, triggerRefresh: false, force: true });
 
             // A timed-out/dropped vault or envelope fetch above looks identical to "this
             // conversation genuinely has no key yet" — both just leave the scope unresolved.
@@ -112,7 +112,7 @@ ZaliMixin(ZaliInterface, class {
                     if (recoveredVaultPassphrase) {
                         await this.syncCloudVaultPackage({ passphrase: recoveredVaultPassphrase, reason: `resolveConversationCryptoKey:${reason}:retry${attempt}` });
                     }
-                    await this.syncIncomingKeyEnvelopes({ reason: `resolveConversationCryptoKey:${reason}:retry${attempt}`, triggerRefresh: false });
+                    await this.syncIncomingKeyEnvelopes({ reason: `resolveConversationCryptoKey:${reason}:retry${attempt}`, triggerRefresh: false, force: true });
                     if (knownCanonical && !this.getStoredConversationKey(scope)) {
                         await this.promoteCanonicalConversationKey(scope, knownCanonical, { reason: `${reason}:retry${attempt}` });
                     }
@@ -429,7 +429,21 @@ ZaliMixin(ZaliInterface, class {
         return this.randomBase64(32).replace(/[+/=]/g, '');
     }
 
+    // Один вывод на всех: ключи устройства создаются при первом обращении, а
+    // обращаются сюда параллельно (рассылка конвертов, их приём, регистрация).
+    // Две одновременные генерации дали бы две разные пары, и одна из них
+    // разошлась бы по серверу без закрытой половины на устройстве.
     async ensureDeviceCryptoIdentity() {
+        if (this._deviceIdentityInFlight) return this._deviceIdentityInFlight;
+        this._deviceIdentityInFlight = this._ensureDeviceCryptoIdentityImpl();
+        try {
+            return await this._deviceIdentityInFlight;
+        } finally {
+            this._deviceIdentityInFlight = null;
+        }
+    }
+
+    async _ensureDeviceCryptoIdentityImpl() {
         let identity = this.loadDeviceIdentity();
         if (identity?.deviceId && !identity.deviceSecret) {
             // Устройства, заведённые до появления секрета: сервер закрепит его при
@@ -439,7 +453,7 @@ ZaliMixin(ZaliInterface, class {
         }
         const e2ee = identity?.keyPackage?.e2ee;
         if (e2ee?.publicJwk && identity?.privateKeyJwk && e2ee?.alg === 'ECDH-P-256+A256GCM') {
-            return identity;
+            return await this.ensureDevicePqKeys(identity);
         }
         if (!window.crypto?.subtle) {
             throw new Error('WebCrypto недоступен для E2E ключей устройства');
@@ -469,7 +483,7 @@ ZaliMixin(ZaliInterface, class {
         };
         this.saveDeviceIdentity(next);
         this.S.deviceTrust.current = next;
-        return next;
+        return await this.ensureDevicePqKeys(next);
     }
 
     devicePublicJwk(device) {
@@ -514,10 +528,118 @@ ZaliMixin(ZaliInterface, class {
         );
     }
 
+    // Конверты v2 (только ECDH, без подписи) — совместимость с клиентами до
+    // пост-квантовых ключей. Окно закрывается датой, а не версией: см. константу ниже.
+    //
+    // Дату сверяем по времени СЕРВЕРА (GET /api/time): часы устройства переводятся,
+    // и окно продлевалось бы простым переводом часов назад. Часы устройства могут окно
+    // только закрыть раньше, но не продлить — иначе его держал бы открытым сервер, а
+    // неподписанный v2 с чужим ключом подложить может как раз он. Окно открыто, лишь
+    // пока ОБА времени до даты. Время сервера неизвестно (нет сети, старый сервер без
+    // маршрута) — окно считается закрытым: отказ безопаснее отката на v2.
+    async legacyEnvelopesAllowed() {
+        const cutoff = ZaliInterface.LEGACY_ENVELOPE_V2_UNTIL_MS;
+        if (Date.now() >= cutoff) return false;
+        const serverNow = await this.serverNowMs().catch(() => null);
+        return Number.isFinite(serverNow) && serverNow < cutoff;
+    }
+
+    // Время сервера: опорная точка из /api/time плюс прошедшее по монотонным часам
+    // (performance.now — их не переводят, в отличие от Date.now). Опора живёт
+    // SERVER_CLOCK_TTL_MS, параллельные вызовы делят один запрос.
+    async serverNowMs() {
+        const mono = () => performance.now();
+        const clock = this._serverClock;
+        if (clock && mono() - clock.mono < ZaliInterface.SERVER_CLOCK_TTL_MS) {
+            return clock.server + (mono() - clock.mono);
+        }
+        if (this._serverClockInFlight) return this._serverClockInFlight;
+        this._serverClockInFlight = (async () => {
+            const sentAt = mono();
+            const res = await this.apiFetch(this.apiRoutes.time, { timeoutMs: 10000 });
+            if (!res.ok) throw new Error(`время сервера: HTTP ${res.status}`);
+            const now = Number((await res.json())?.now);
+            if (!Number.isFinite(now) || now <= 0) throw new Error('время сервера: нет поля now');
+            // Ответ сформирован где-то посреди запроса — середина точнее любого края.
+            const at = (sentAt + mono()) / 2;
+            this._serverClock = { server: now, mono: at };
+            return now + (mono() - at);
+        })();
+        try {
+            return await this._serverClockInFlight;
+        } finally {
+            this._serverClockInFlight = null;
+        }
+    }
+
+    // Один раз за сеанс на устройство: кому ключ не ушёл, потому что тот не обновился.
+    noteRecipientNeedsUpdate(owner, device) {
+        const who = String(owner || '').trim();
+        const deviceId = String(device?.deviceId || '');
+        if (!this._needsUpdateWarned) this._needsUpdateWarned = new Set();
+        const mark = `${who.toLowerCase()}|${deviceId}`;
+        if (this._needsUpdateWarned.has(mark)) return;
+        this._needsUpdateWarned.add(mark);
+        this.trace(`encryptConversationKeyEnvelope refused=v2 peer=${who} device=${deviceId || '?'} reason=needs_update`);
+        const own = who.toLowerCase() === String(this.myName() || '').trim().toLowerCase();
+        const label = String(device?.label || '').trim();
+        this.showToast?.(own
+            ? {
+                title: 'Устройство нужно обновить',
+                text: `${label ? `«${label}»` : 'Одно из ваших устройств'} на старой версии ZaliMessenger и не получит ключи новых переписок, пока его не обновят.`,
+                tone: 'warning',
+            }
+            : {
+                title: `${who} нужно обновить приложение`,
+                text: `У ${who} старая версия ZaliMessenger — новые сообщения будут недоступны, пока приложение не обновят.`,
+                tone: 'warning',
+            });
+    }
+
     async encryptConversationKeyEnvelope({ scope, key, recipientDevice, peer }) {
         const identity = await this.ensureDeviceCryptoIdentity();
+        // Гибридный конверт v3 — всем, кто опубликовал ML-KEM и подпись (и подпись
+        // сходится); v2 — только устройствам без них, и только пока такое устройство
+        // не было замечено с ключом подписи (иначе это откат, его отвергаем).
+        const owner = String(peer || '').trim();
+        const pq = await this.verifiedDevicePqKeys(owner, recipientDevice);
+        if (pq === 'invalid') {
+            throw new Error(`Ключи устройства ${recipientDevice?.deviceId || '?'} (${owner}) не подписаны его же ключом`);
+        }
+        const pin = this.checkAndPinDevice(owner, recipientDevice?.deviceId, pq ? pq.signingKey : '');
+        if (!pin.ok) {
+            this.warnDevicePinMismatch(owner, recipientDevice?.deviceId, pin.reason);
+            throw new Error(`Устройство ${recipientDevice?.deviceId || '?'} (${owner}) отвергнуто: ${pin.reason}`);
+        }
+        if (pq && identity?.keyPackage?.sig?.publicKey && identity?.signingPrivateJwk) {
+            this.countStat?.('keys.env_seal_v3');
+            return await this.sealConversationKeyEnvelopeV3({ scope, key, recipientDevice, peer: owner, pq, identity });
+        }
+        // После LEGACY_ENVELOPE_V2_UNTIL_MS v2 не запечатывается совсем: устройство без
+        // PQ-ключей — это либо необновлённый клиент, либо сервер, вырезавший ключи из
+        // keyPackage, чтобы конверт ушёл без пост-квантовой защиты. Отличить нельзя,
+        // поэтому ключ не уходит, а отправитель видит, кому нужно обновиться.
+        if (!(await this.legacyEnvelopesAllowed())) {
+            this.countStat?.('keys.env_seal_refused_v2');
+            this.noteRecipientNeedsUpdate(owner, recipientDevice);
+            const err = new Error(`Устройство ${recipientDevice?.deviceId || '?'} (${owner}) без пост-квантовых ключей — нужна новая версия приложения`);
+            err.code = 'needs_update';
+            throw err;
+        }
+        // До даты откат на v2 (только ECDH) — намеренный: у старых клиентов нет PQ-ключей,
+        // и отказ сломал бы им переписку. Пишем его в диагностику один раз на устройство
+        // за сеанс, чтобы было видно, у кого конверт идёт без пост-квантовой защиты.
+        if (!pq) {
+            const downgradeKey = `${owner}|${recipientDevice?.deviceId || ''}`;
+            if (!this._pqDowngradeTraced) this._pqDowngradeTraced = new Set();
+            if (!this._pqDowngradeTraced.has(downgradeKey)) {
+                this._pqDowngradeTraced.add(downgradeKey);
+                this.trace(`encryptConversationKeyEnvelope downgrade=v2 peer=${owner} device=${recipientDevice?.deviceId || '?'} reason=no_pq_keys`);
+            }
+        }
         const recipientJwk = this.devicePublicJwk(recipientDevice);
         if (!recipientJwk) throw new Error('Устройство получателя без E2E public key');
+        this.countStat?.('keys.env_seal_v2');
         const recipientPublicKey = await this.importEcdhPublicKey(recipientJwk);
         const ephemeral = await crypto.subtle.generateKey(
             { name: 'ECDH', namedCurve: 'P-256' },
@@ -552,15 +674,62 @@ ZaliMixin(ZaliInterface, class {
         });
     }
 
-    async decryptConversationKeyEnvelope(encryptedKey) {
-        const identity = await this.ensureDeviceCryptoIdentity();
+    // `attestedSender` — отправитель по записи сервера (кто POST'ил конверт), а не
+    // по содержимому. Без него (проверки примитивов) берётся поле конверта.
+    // `pins` — снимок закреплений на начало синхронизации: закрепление, появившееся
+    // посреди пачки (v3-строка того же устройства раньше в списке), не должно
+    // превращать его же старые v2-строки в «откат».
+    // Счёт вскрытых конвертов по версиям и причинам отказа — в минутную сводку
+    // `stats keys env_open_v3=… env_open_v2_fail_needs_update=…` (native_bridge.js
+    // countStat): видно, сколько ещё ходит v2 и чем кончаются неудачи.
+    async decryptConversationKeyEnvelope(encryptedKey, options = {}) {
+        let version = '?';
+        try { version = JSON.parse(String(encryptedKey || ''))?.version ?? '?'; } catch (e) { /* разберёт и отвергнет тело ниже */ }
+        try {
+            const payload = await this.openConversationKeyEnvelopeAnyVersion(encryptedKey, options);
+            this.countStat?.(`keys.env_open_v${version}`);
+            return payload;
+        } catch (e) {
+            this.countStat?.(`keys.env_open_v${version}_fail${e?.code ? `_${e.code}` : ''}`);
+            throw e;
+        }
+    }
+
+    async openConversationKeyEnvelopeAnyVersion(encryptedKey, { attestedSender = '', pins = null } = {}) {
         const envelope = JSON.parse(String(encryptedKey || ''));
-        if (envelope?.version !== 2 || envelope?.kind !== 'zali-conversation-key-envelope') {
+        if (envelope?.kind !== 'zali-conversation-key-envelope' || ![2, 3, 4].includes(envelope?.version)) {
             throw new Error('Неподдерживаемый key envelope');
         }
+        // v4 адресован аккаунту, а не устройству (account_keys.js).
+        if (envelope.version === 4) {
+            return await this.openConversationKeyEnvelopeV4(envelope, attestedSender);
+        }
+        const identity = await this.ensureDeviceCryptoIdentity();
         if (String(envelope.recipientDeviceId || '') !== String(identity.deviceId || '')) {
             throw new Error('Envelope предназначен другому устройству');
         }
+        if (envelope.version === 3) {
+            return await this.openConversationKeyEnvelopeV3(envelope, identity, attestedSender);
+        }
+        // После даты v2 не вскрывается, даже старый: дату ЗАПИСИ конверта сервер может
+        // поставить любую, а неподписанный v2 с чужим ключом сделает кто угодно. Дата
+        // сверяется по времени сервера и часам устройства вместе (legacyEnvelopesAllowed).
+        // Невскрытый ключ вернётся иначе: сбой расшифровки
+        // просит переотправку (key_republish_request), и обновлённый отправитель шлёт v3.
+        if (!(await this.legacyEnvelopesAllowed())) {
+            const err = new Error('Конверт v2 больше не принимается — отправителю нужна новая версия приложения');
+            err.code = 'needs_update';
+            throw err;
+        }
+        // v2 без подписи от устройства, которое уже подписывало конверты. Отвергать
+        // сразу нельзя: сервер конверты не удаляет, и законные v2 того же устройства,
+        // отправленные до его обновления, лежат там навсегда. Поэтому только помечаем —
+        // syncIncomingKeyEnvelopes примет такой конверт, лишь если ключ в нём уже
+        // известен (то есть он ничего не меняет). Новый ключ через v2 от подписывающего
+        // устройства не принимается: так его мог бы подложить только сервер.
+        const v2Owner = String(attestedSender || envelope.sender || '').trim();
+        const v2Pins = pins || this.loadDevicePins();
+        const downgraded = !!v2Pins[this.devicePinKey(v2Owner, envelope.senderDeviceId)]?.sig;
         const privateKey = await this.importEcdhPrivateKey(identity.privateKeyJwk);
         const ephemeralPublicKey = await this.importEcdhPublicKey(envelope.ephemeralPublicJwk);
         const aesKey = await this.deriveEnvelopeAesKey(privateKey, ephemeralPublicKey, ['decrypt']);
@@ -574,6 +743,357 @@ ZaliMixin(ZaliInterface, class {
             scope: String(payload.scope || envelope.scope || '').trim(),
             key: String(payload.key || '').trim(),
             sender: String(payload.sender || envelope.sender || '').trim(),
+            senderDeviceId: String(envelope.senderDeviceId || ''),
+            version: 2,
+            downgraded,
+        };
+    }
+
+    // ---- Постквантовые конверты (v3) и подписи устройств -------------------
+    //
+    // Устройство держит, кроме ECDH P-256:
+    //   * ML-KEM-768 (pq_kem.js) — закрытая часть как 64-байтный сид `pqSeed`;
+    //   * ECDSA P-256 для подписи — `signingPrivateJwk`.
+    // Открытые части едут в keyPackage (pq, sig) вместе с `binding` — подписью
+    // ключом устройства над (владелец, deviceId, ECDH, ML-KEM, ключ подписи).
+    // В keyPackage, а не в publicKey/signingKey: смену тех полей сервер считает
+    // подменой ключей и снимает с устройства одобрение (server/src/devices.rs).
+    //
+    // Конверт v3: общий секрет = HKDF-SHA256(ML-KEM ‖ ECDH, соль = хэш
+    // всего обмена) → AES-256-GCM, заголовок — AAD, весь конверт подписан ключом
+    // устройства-отправителя. Взлом одного из двух обменов ключ не открывает.
+    //
+    // Ключ подписи каждого чужого устройства закрепляется при первой встрече
+    // (devicePins). Смена ключа подписи у того же deviceId и неподписанный v2 от
+    // устройства, которое уже подписывало, — отвергаются. Чего это НЕ закрывает:
+    // новое устройство собеседника, которого мы ещё не видели, принимается на веру
+    // (TOFU) — подтвердить его мог бы только перекрёстная подпись его же старыми
+    // устройствами, её нет.
+
+    devicePinsStorageKey() {
+        return `zali_device_key_pins_v1${this._userSuffix()}`;
+    }
+
+    devicePinKey(owner, deviceId) {
+        return `${String(owner || '').trim().toLowerCase()}\u0001${String(deviceId || '').trim()}`;
+    }
+
+    loadDevicePins() {
+        try {
+            const raw = localStorage.getItem(this.devicePinsStorageKey());
+            if (this._devicePinsRaw === raw && this._devicePins) return this._devicePins;
+            const parsed = raw ? JSON.parse(raw) : {};
+            this._devicePinsRaw = raw;
+            this._devicePins = parsed && typeof parsed === 'object' ? parsed : {};
+            return this._devicePins;
+        } catch (e) {
+            return {};
+        }
+    }
+
+    // Синхронно от чтения до записи — без await посередине, поэтому параллельные
+    // проверки не теряют закрепления друг друга.
+    checkAndPinDevice(owner, deviceId, signingKey) {
+        const id = String(deviceId || '').trim();
+        if (!String(owner || '').trim() || !id) return { ok: true, pinned: false };
+        const pins = this.loadDevicePins();
+        const pinKey = this.devicePinKey(owner, id);
+        const pin = pins[pinKey];
+        const sig = String(signingKey || '').trim();
+        if (!sig) return pin?.sig ? { ok: false, reason: 'downgrade' } : { ok: true, pinned: false };
+        if (pin?.sig) return pin.sig === sig ? { ok: true, pinned: true } : { ok: false, reason: 'signing_key_changed' };
+        const next = { ...pins, [pinKey]: { sig, at: new Date().toISOString() } };
+        try {
+            const raw = JSON.stringify(next);
+            localStorage.setItem(this.devicePinsStorageKey(), raw);
+            this._devicePinsRaw = raw;
+            this._devicePins = next;
+        } catch (e) {}
+        return { ok: true, pinned: true };
+    }
+
+    warnDevicePinMismatch(owner, deviceId, reason) {
+        const mark = `${this.devicePinKey(owner, deviceId)}|${reason}`;
+        if (!this._devicePinWarned) this._devicePinWarned = new Set();
+        if (this._devicePinWarned.has(mark)) return;
+        this._devicePinWarned.add(mark);
+        const what = reason === 'downgrade'
+            ? 'прислало конверт без подписи, хотя раньше подписывало'
+            : 'сменило ключ подписи';
+        this.addLogEntry({
+            type: 'WARN',
+            msg: `Ключи: устройство ${String(deviceId || '').slice(0, 16)} пользователя ${owner} ${what} — его ключи не принимаются`,
+            ts: new Date().toLocaleTimeString(),
+        });
+        this.trace(`devicePin mismatch owner=${owner} device=${deviceId} reason=${reason}`);
+    }
+
+    deviceKeyBindingBytes(owner, deviceId, ecdhJwk, pqPublicKey, signingKey) {
+        return new TextEncoder().encode(JSON.stringify([
+            'zali-device-keys-v1',
+            String(owner || '').trim().toLowerCase(),
+            String(deviceId || '').trim(),
+            `${ecdhJwk?.crv || ''}:${ecdhJwk?.x || ''}:${ecdhJwk?.y || ''}`,
+            String(pqPublicKey || ''),
+            String(signingKey || ''),
+        ]));
+    }
+
+    async importSigningPublicKey(base64) {
+        return await crypto.subtle.importKey(
+            'raw', this.bytesFromBase64(base64), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']
+        );
+    }
+
+    async signWithDeviceKey(identity, bytes) {
+        if (!this._signingKeyCache || this._signingKeyCache.jwk !== identity.signingPrivateJwk) {
+            const key = await crypto.subtle.importKey(
+                'jwk', identity.signingPrivateJwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']
+            );
+            this._signingKeyCache = { jwk: identity.signingPrivateJwk, key };
+        }
+        const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, this._signingKeyCache.key, bytes);
+        return this.base64FromBytes(new Uint8Array(sig));
+    }
+
+    async verifyDeviceSignature(signingKey, signature, bytes) {
+        try {
+            const key = await this.importSigningPublicKey(signingKey);
+            return await crypto.subtle.verify(
+                { name: 'ECDSA', hash: 'SHA-256' }, key, this.bytesFromBase64(signature), bytes
+            );
+        } catch (e) {
+            return false;
+        }
+    }
+
+    // Дополняет identity ключом ML-KEM и ключом подписи. Нужен владелец (он входит в
+    // подпись привязки), поэтому до входа ничего не делает. Ключ подписи не
+    // меняется никогда — даже при сбросе ключей шифрования: по нему собеседники
+    // узнают это устройство, и новый ключ под тем же deviceId они отвергли бы.
+    async ensureDevicePqKeys(identity) {
+        const owner = String(this.myName() || '').trim().toLowerCase();
+        const ecdhJwk = identity?.keyPackage?.e2ee?.publicJwk;
+        if (!owner || !identity?.deviceId || !ecdhJwk) return identity;
+        if (typeof ZaliMlKem768 === 'undefined' || !crypto?.subtle) return identity;
+        const kp = identity.keyPackage || {};
+        const bindingFor = this.deviceKeyBindingBytes(owner, identity.deviceId, ecdhJwk, kp.pq?.publicKey, kp.sig?.publicKey);
+        const bindingId = new TextDecoder().decode(bindingFor);
+        if (identity.pqSeed && identity.signingPrivateJwk && kp.binding && identity.pqBoundTo === bindingId) {
+            return identity;
+        }
+        let signingPrivateJwk = identity.signingPrivateJwk;
+        let signingKey = kp.sig?.publicKey;
+        if (!signingPrivateJwk || !signingKey) {
+            const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+            signingPrivateJwk = await crypto.subtle.exportKey('jwk', pair.privateKey);
+            signingKey = this.base64FromBytes(new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)));
+        }
+        let pqSeed = identity.pqSeed;
+        let pqPublicKey = kp.pq?.publicKey;
+        if (!pqSeed || !pqPublicKey) {
+            const pair = ZaliMlKem768.keyGen();
+            pqSeed = this.base64FromBytes(pair.seed);
+            pqPublicKey = this.base64FromBytes(pair.publicKey);
+        }
+        const bytes = this.deviceKeyBindingBytes(owner, identity.deviceId, ecdhJwk, pqPublicKey, signingKey);
+        const next = {
+            ...identity,
+            pqSeed,
+            signingPrivateJwk,
+            pqBoundTo: new TextDecoder().decode(bytes),
+            keyPackage: {
+                ...kp,
+                version: 3,
+                pq: { alg: 'ML-KEM-768', publicKey: pqPublicKey },
+                sig: { alg: 'ECDSA-P-256-SHA256', publicKey: signingKey },
+                binding: '',
+            },
+        };
+        next.keyPackage.binding = await this.signWithDeviceKey(next, bytes);
+        this.saveDeviceIdentity(next);
+        if (this.S.deviceTrust) this.S.deviceTrust.current = next;
+        this.trace(`ensureDevicePqKeys device=${identity.deviceId} upgraded=true`);
+        return next;
+    }
+
+    devicePqSecretKey(identity) {
+        const seed = String(identity?.pqSeed || '');
+        if (!seed) return null;
+        if (this._pqSecretCache?.seed !== seed) {
+            this._pqSecretCache = { seed, secretKey: ZaliMlKem768.keyGenFromSeed(this.bytesFromBase64(seed)).secretKey };
+        }
+        return this._pqSecretCache.secretKey;
+    }
+
+    // null — устройство без постквантовых ключей (старый клиент); 'invalid' — ключи
+    // есть, но подпись привязки не сходится (подмена или порча — не откатываться на
+    // v2 молча). Проверка запоминается: рассылка идёт на одно устройство по всем
+    // перепискам подряд.
+    async verifiedDevicePqKeys(owner, device) {
+        const kp = device?.keyPackage && typeof device.keyPackage === 'object' ? device.keyPackage : {};
+        if (!kp.pq && !kp.sig && !kp.binding) return null;
+        if (typeof ZaliMlKem768 === 'undefined') return null;
+        const ecdhJwk = this.devicePublicJwk(device);
+        if (kp.pq?.alg !== 'ML-KEM-768' || kp.sig?.alg !== 'ECDSA-P-256-SHA256'
+            || !kp.pq?.publicKey || !kp.sig?.publicKey || !kp.binding || !ecdhJwk) {
+            return 'invalid';
+        }
+        const bytes = this.deviceKeyBindingBytes(owner, device.deviceId, ecdhJwk, kp.pq.publicKey, kp.sig.publicKey);
+        const memoKey = `${new TextDecoder().decode(bytes)}|${kp.binding}`;
+        if (!this._devicePqVerified) this._devicePqVerified = new Map();
+        const memo = this._devicePqVerified.get(memoKey);
+        if (memo) return memo;
+        let result = 'invalid';
+        try {
+            const ek = this.bytesFromBase64(kp.pq.publicKey);
+            if (ZaliMlKem768.publicKeyIsValid(ek)
+                && await this.verifyDeviceSignature(kp.sig.publicKey, kp.binding, bytes)) {
+                result = { ek, ecdhJwk, signingKey: kp.sig.publicKey };
+            }
+        } catch (e) {}
+        this._devicePqVerified.set(memoKey, result);
+        if (this._devicePqVerified.size > 512) this._devicePqVerified.delete(this._devicePqVerified.keys().next().value);
+        return result;
+    }
+
+    envelopeV3HeaderBytes(h) {
+        return new TextEncoder().encode(JSON.stringify([
+            h.version, h.kind, h.alg, h.sigAlg, h.scope, h.sender, h.senderDeviceId, h.recipientDeviceId, h.createdAt,
+        ]));
+    }
+
+    envelopeV3SignedBytes(e) {
+        return new TextEncoder().encode(JSON.stringify([
+            'zali-key-envelope-v3', new TextDecoder().decode(this.envelopeV3HeaderBytes(e)),
+            e.eph, e.kem, e.iv, e.ciphertext, e.senderSigningKey,
+        ]));
+    }
+
+    // `label` — 20 байт ASCII: 'zali-key-envelope-v3' или '-v4' (конверт аккаунту,
+    // account_keys.js) — разные версии не дают одинаковых ключей из одного обмена.
+    async deriveEnvelopeV3Key({ kemShared, ecdhShared, ephRaw, kemCiphertext, recipientEk, headerBytes, usages, label = 'zali-key-envelope-v3' }) {
+        const ikm = new Uint8Array(64);
+        ikm.set(kemShared, 0);
+        ikm.set(ecdhShared, 32);
+        const labelBytes = new TextEncoder().encode(label);
+        if (labelBytes.length !== 20) throw new Error('label конверта — 20 байт');
+        const transcript = new Uint8Array(20 + ephRaw.length + kemCiphertext.length + 32);
+        transcript.set(labelBytes, 0);
+        transcript.set(ephRaw, 20);
+        transcript.set(kemCiphertext, 20 + ephRaw.length);
+        transcript.set(ZaliMlKem768.sha3_256(recipientEk), 20 + ephRaw.length + kemCiphertext.length);
+        const salt = new Uint8Array(await crypto.subtle.digest('SHA-256', transcript));
+        const base = await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveKey']);
+        return await crypto.subtle.deriveKey(
+            { name: 'HKDF', hash: 'SHA-256', salt, info: headerBytes },
+            base,
+            { name: 'AES-GCM', length: 256 },
+            false,
+            usages
+        );
+    }
+
+    async sealConversationKeyEnvelopeV3({ scope, key, recipientDevice, peer, pq, identity }) {
+        const recipientPublicKey = await this.importEcdhPublicKey(pq.ecdhJwk);
+        const ephemeral = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+        const ecdhShared = new Uint8Array(await crypto.subtle.deriveBits(
+            { name: 'ECDH', public: recipientPublicKey }, ephemeral.privateKey, 256
+        ));
+        const ephRaw = new Uint8Array(await crypto.subtle.exportKey('raw', ephemeral.publicKey));
+        const { sharedKey, ciphertext: kemCiphertext } = ZaliMlKem768.encapsulate(pq.ek);
+        const header = {
+            version: 3,
+            kind: 'zali-conversation-key-envelope',
+            alg: 'ECDH-P-256+ML-KEM-768+HKDF-SHA256+A256GCM',
+            sigAlg: 'ECDSA-P-256-SHA256',
+            scope,
+            sender: this.myName(),
+            senderDeviceId: identity.deviceId,
+            recipientDeviceId: recipientDevice.deviceId,
+            createdAt: new Date().toISOString(),
+        };
+        const headerBytes = this.envelopeV3HeaderBytes(header);
+        const aesKey = await this.deriveEnvelopeV3Key({
+            kemShared: sharedKey, ecdhShared, ephRaw, kemCiphertext, recipientEk: pq.ek, headerBytes, usages: ['encrypt'],
+        });
+        const iv = new Uint8Array(12);
+        crypto.getRandomValues(iv);
+        const plain = new TextEncoder().encode(JSON.stringify({
+            scope,
+            key,
+            sender: this.myName(),
+            peer,
+            senderDeviceId: identity.deviceId,
+            recipientDeviceId: recipientDevice.deviceId,
+            createdAt: header.createdAt,
+        }));
+        const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: headerBytes }, aesKey, plain);
+        const envelope = {
+            ...header,
+            eph: this.base64FromBytes(ephRaw),
+            kem: this.base64FromBytes(kemCiphertext),
+            iv: this.base64FromBytes(iv),
+            ciphertext: this.base64FromBytes(new Uint8Array(ciphertext)),
+            senderSigningKey: identity.keyPackage.sig.publicKey,
+        };
+        envelope.signature = await this.signWithDeviceKey(identity, this.envelopeV3SignedBytes(envelope));
+        return JSON.stringify(envelope);
+    }
+
+    async openConversationKeyEnvelopeV3(envelope, identity, attestedSender = '') {
+        if (envelope.alg !== 'ECDH-P-256+ML-KEM-768+HKDF-SHA256+A256GCM' || envelope.sigAlg !== 'ECDSA-P-256-SHA256') {
+            throw new Error('Неподдерживаемый алгоритм key envelope v3');
+        }
+        const claimed = String(envelope.sender || '').trim();
+        const attested = String(attestedSender || '').trim();
+        if (attested && claimed.toLowerCase() !== attested.toLowerCase()) {
+            throw new Error('Отправитель в конверте не совпадает с отправителем по серверу');
+        }
+        const owner = attested || claimed;
+        const signingKey = String(envelope.senderSigningKey || '');
+        if (!(await this.verifyDeviceSignature(signingKey, String(envelope.signature || ''), this.envelopeV3SignedBytes(envelope)))) {
+            throw new Error('Подпись key envelope не сходится');
+        }
+        const pin = this.checkAndPinDevice(owner, envelope.senderDeviceId, signingKey);
+        if (!pin.ok) {
+            this.warnDevicePinMismatch(owner, envelope.senderDeviceId, pin.reason);
+            throw new Error(`Конверт от устройства с другим ключом подписи (${pin.reason})`);
+        }
+        const secretKey = this.devicePqSecretKey(identity);
+        const ownEk = identity?.keyPackage?.pq?.publicKey;
+        if (!secretKey || !ownEk) throw new Error('У этого устройства нет ключа ML-KEM');
+        const kemCiphertext = this.bytesFromBase64(envelope.kem);
+        const ephRaw = this.bytesFromBase64(envelope.eph);
+        const kemShared = ZaliMlKem768.decapsulate(secretKey, kemCiphertext);
+        // Ключ сохранён с key_ops ["deriveKey"] (так его создавал v2), а WebCrypto
+        // сверяет key_ops с запрошенным использованием — для v3 нужен deriveBits.
+        const { key_ops: _ops, ...ecdhJwk } = identity.privateKeyJwk || {};
+        const privateKey = await crypto.subtle.importKey(
+            'jwk', ecdhJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']
+        );
+        const ephPublic = await crypto.subtle.importKey('raw', ephRaw, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+        const ecdhShared = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: ephPublic }, privateKey, 256));
+        const headerBytes = this.envelopeV3HeaderBytes(envelope);
+        const aesKey = await this.deriveEnvelopeV3Key({
+            kemShared, ecdhShared, ephRaw, kemCiphertext, recipientEk: this.bytesFromBase64(ownEk), headerBytes, usages: ['decrypt'],
+        });
+        const plain = await crypto.subtle.decrypt(
+            { name: 'AES-GCM', iv: this.bytesFromBase64(envelope.iv), additionalData: headerBytes },
+            aesKey,
+            this.bytesFromBase64(envelope.ciphertext)
+        );
+        const payload = JSON.parse(new TextDecoder().decode(new Uint8Array(plain)));
+        if (String(payload.scope || '') !== String(envelope.scope || '')
+            || String(payload.recipientDeviceId || '') !== String(identity.deviceId || '')) {
+            throw new Error('Содержимое key envelope не совпадает с заголовком');
+        }
+        return {
+            scope: String(payload.scope || '').trim(),
+            key: String(payload.key || '').trim(),
+            sender: owner,
+            senderDeviceId: String(envelope.senderDeviceId || ''),
+            version: 3,
         };
     }
 
@@ -927,3 +1447,12 @@ ZaliMixin(ZaliInterface, class {
         }
     }
 });
+
+// Последний момент, когда конверт ключа v2 (без пост-квантовой защиты и подписи)
+// ещё запечатывается и вскрывается. После него — только v3/v4: старые клиенты
+// (до пост-квантовых ключей) ключей новых переписок не получают и просят обновиться.
+// Сдвигать только вперёд и только до релиза, в котором окно задумано; после даты —
+// удалить ветки v2 целиком (encryptConversationKeyEnvelope, decryptConversationKeyEnvelope).
+ZaliInterface.LEGACY_ENVELOPE_V2_UNTIL_MS = Date.UTC(2027, 0, 15);
+// Сколько живёт опорная точка времени сервера (serverNowMs).
+ZaliInterface.SERVER_CLOCK_TTL_MS = 10 * 60 * 1000;

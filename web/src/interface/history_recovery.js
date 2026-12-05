@@ -161,7 +161,7 @@ ZaliMixin(ZaliInterface, class {
         };
         if (status === 'fulfilled') {
             try {
-                await this.syncIncomingKeyEnvelopes({ reason: 'history_recovery' });
+                await this.syncIncomingKeyEnvelopes({ reason: 'history_recovery', force: true });
             } catch (e) {
                 this.trace(`historyRecovery sync failed error=${e?.message || e}`);
             }

@@ -3,7 +3,7 @@
 
     python3 scripts/release_sign.py --platform windows --version 0.2b51 \
         --file dist/ZaliMessenger.exe --url https://msgs.zalikus.org/releases/ZaliMessenger-0.2b51.exe \
-        [--notes "…"] [--mandatory] [--key ops/keys/addon-official-private.pem] [--publish]
+        [--notes "…"] [--patch-notes notes.md] [--mandatory] [--critical] [--key ops/keys/addon-official-private.pem] [--publish]
 
 Зачем: `/api/version` отдаёт ссылку и SHA-256 одним ответом, поэтому без подписи
 скомпрометированный сервер раздал бы клиентам любой бинарник. Клиент
@@ -30,6 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import addon_sign  # noqa: E402
+import patch_notes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_KEY = ROOT / "ops" / "keys" / "addon-official-private.pem"
@@ -48,6 +49,51 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+class ReleaseError(Exception):
+    pass
+
+
+def signed_release(platform, version, url, *, file=None, sha256=None, notes="", patch_notes_path=None,
+                   mandatory=False, critical=False, key=DEFAULT_KEY):
+    """Тело `POST /api/version` с подписью и список медиафайлов патчноута (пути)."""
+    sha256 = (sha256_file(file) if file else (sha256 or "")).strip().lower()
+    if len(sha256) != 64 or any(c not in "0123456789abcdef" for c in sha256):
+        raise ReleaseError("SHA-256 — 64 hex-символа.")
+    if not url.startswith("https://"):
+        raise ReleaseError("ссылка на артефакт должна быть https://.")
+    try:
+        pem = Path(key).read_bytes()
+    except OSError as e:
+        raise ReleaseError(f"не прочитан ключ {key}: {e}")
+    if addon_sign.public_key_b64(pem) != addon_sign.OFFICIAL_PUBLIC_KEY:
+        raise ReleaseError("ключ не совпадает с официальным публичным ключом в приложении.")
+    notes_doc, media_paths = None, []
+    if patch_notes_path:
+        try:
+            notes_doc, media = patch_notes.load(patch_notes_path)
+        except (OSError, patch_notes.PatchNotesError) as e:
+            raise ReleaseError(f"патчноут: {e}")
+        base = Path(patch_notes_path).resolve().parent
+        media_paths = [base / name for name in media]
+    message = release_message(platform, version, sha256, url)
+    signature = base64.b64encode(addon_sign.sign_message(pem, message)).decode()
+    if not addon_sign.verify_message(addon_sign.OFFICIAL_PUBLIC_KEY, message, signature):
+        raise ReleaseError("подпись не прошла самопроверку.")
+    body = {
+        "platform": platform,
+        "version": version,
+        "notes": notes,
+        "downloadUrl": url,
+        "sha256": sha256,
+        "mandatory": bool(mandatory or critical),
+        "critical": bool(critical),
+        "signature": signature,
+    }
+    if notes_doc:
+        body["patchNotes"] = notes_doc
+    return body, media_paths
+
+
 def main():
     parser = argparse.ArgumentParser(description="Подпись релиза ZaliMessenger.")
     parser.add_argument("--platform", required=True, choices=PLATFORMS)
@@ -57,41 +103,31 @@ def main():
     group.add_argument("--file", help="артефакт: SHA-256 считается с него")
     group.add_argument("--sha256", help="готовый SHA-256 (64 hex)")
     parser.add_argument("--notes", default="")
+    parser.add_argument(
+        "--patch-notes",
+        help="патчноут в Markdown с картинками и видео (scripts/patch_notes.py); медиа — рядом с .md",
+    )
     parser.add_argument("--mandatory", action="store_true")
+    parser.add_argument(
+        "--critical",
+        action="store_true",
+        help="критическое обновление: клиент закрывает приложение алым экраном до установки "
+        "(подразумевает --mandatory). Публиковать в каждый канал, где оно нужно.",
+    )
     parser.add_argument("--key", default=str(DEFAULT_KEY), help="приватный ключ разработчиков (PEM)")
     parser.add_argument("--publish", action="store_true", help="отправить на ZALI_API_URL")
     args = parser.parse_args()
 
-    sha256 = (sha256_file(args.file) if args.file else args.sha256).strip().lower()
-    if len(sha256) != 64 or any(c not in "0123456789abcdef" for c in sha256):
-        print("Ошибка: SHA-256 — 64 hex-символа.", file=sys.stderr)
-        return 1
-    if not args.url.startswith("https://"):
-        print("Ошибка: ссылка на артефакт должна быть https://.", file=sys.stderr)
-        return 1
     try:
-        pem = Path(args.key).read_bytes()
-    except OSError as e:
-        print(f"Ошибка: не прочитан ключ {args.key}: {e}", file=sys.stderr)
+        body, media = signed_release(
+            args.platform, args.version, args.url, file=args.file, sha256=args.sha256, notes=args.notes,
+            patch_notes_path=args.patch_notes, mandatory=args.mandatory, critical=args.critical, key=args.key,
+        )
+    except ReleaseError as e:
+        print(f"Ошибка: {e}", file=sys.stderr)
         return 1
-    if addon_sign.public_key_b64(pem) != addon_sign.OFFICIAL_PUBLIC_KEY:
-        print("Ошибка: ключ не совпадает с официальным публичным ключом в приложении.", file=sys.stderr)
-        return 1
-
-    message = release_message(args.platform, args.version, sha256, args.url)
-    signature = base64.b64encode(addon_sign.sign_message(pem, message)).decode()
-    if not addon_sign.verify_message(addon_sign.OFFICIAL_PUBLIC_KEY, message, signature):
-        print("Ошибка: подпись не прошла самопроверку.", file=sys.stderr)
-        return 1
-    body = {
-        "platform": args.platform,
-        "version": args.version,
-        "notes": args.notes,
-        "downloadUrl": args.url,
-        "sha256": sha256,
-        "mandatory": bool(args.mandatory),
-        "signature": signature,
-    }
+    if media:
+        print(patch_notes.upload_hint(args.patch_notes, [m.name for m in media]), file=sys.stderr)
     if not args.publish:
         print(json.dumps(body, ensure_ascii=False, indent=2))
         return 0

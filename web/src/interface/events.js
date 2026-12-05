@@ -839,10 +839,6 @@ ZaliMixin(ZaliInterface, class {
             e.preventDefault();
             this.closeCoinTransferModal();
         });
-        const updateModalDeclineBtn = document.getElementById('updateModalDeclineBtn');
-        const updateModalAcceptBtn = document.getElementById('updateModalAcceptBtn');
-        if (updateModalDeclineBtn) updateModalDeclineBtn.addEventListener('click', () => this.declineAppUpdate());
-        if (updateModalAcceptBtn) updateModalAcceptBtn.addEventListener('click', () => this.acceptAppUpdate());
         const coinTransferAmountInput = document.getElementById('coinTransferAmountInput');
         if (coinTransferAmountInput) {
             coinTransferAmountInput.addEventListener('keydown', (e) => {
@@ -2388,5 +2384,6 @@ ZaliMixin(ZaliInterface, class {
         this.setupSmoothWheel?.();
         // Фото из ленты на весь экран по тапу и альбомный поворот только для медиа.
         this.setupMediaViewer?.();
+        this.setupMediaPlayer?.();
     }
 });

@@ -119,6 +119,8 @@ ZaliMixin(ZaliInterface, class {
     // «Доступно обновление» (красная alpha / жёлтая beta / лаймовая release), при
     // скачивании «Загрузка… N%» тем же цветом, после — «Установить обновление».
     renderTitlebarUpdate() {
+        // Экран обновления (update_screen.js) — первым: на телефоне заголовка окна может не быть.
+        this.renderUpdateScreen?.();
         const el = document.getElementById('tbBrand');
         if (!el) return;
         const status = this.S.updateStatus || {};
@@ -132,19 +134,20 @@ ZaliMixin(ZaliInterface, class {
             this.renderUpdateStrip();
             return;
         }
-        const channel = this.updateChannelOf(status.version);
-        let text = 'Доступно обновление';
-        let hint = `Версия ${status.version}: нажмите, чтобы скачать в фоне`;
+        const channel = status.critical ? 'critical' : this.updateChannelOf(status.version);
+        // Критическое — своей алой надписью (update_screen.js закрывает приложение экраном).
+        let text = status.critical ? 'Критически Важное Обновление' : 'Доступно обновление';
+        let hint = `Версия ${status.version}: нажмите, чтобы посмотреть и обновить`;
         if (status.readyToInstall) {
             text = 'Установить обновление';
-            hint = 'Загружено — нажмите, чтобы перезапустить и установить';
+            hint = 'Загружено — нажмите, чтобы установить';
         } else if (status.downloading) {
             text = `Загрузка… ${Math.round((status.progress || 0) * 100)}%`;
             hint = `Скачиваем версию ${status.version}`;
         } else if (status.error) {
             hint = status.error;
         }
-        el.className = `tb-brand is-update${status.downloading ? ' is-downloading' : ''}`;
+        el.className = `tb-brand is-update${status.critical ? ' is-critical' : ''}${status.downloading ? ' is-downloading' : ''}`;
         el.setAttribute('data-channel', channel);
         el.setAttribute('role', 'button');
         el.setAttribute('tabindex', '0');
@@ -214,16 +217,13 @@ ZaliMixin(ZaliInterface, class {
         else this.handleTitlebarUpdateClick();
     }
 
-    // Клик по ярлыку: скачать в фоне → (по готовности) установить. Про неподписанный
-    // релиз и ошибки — модалка с объяснением: тихо молчать нельзя.
+    // Клик по ярлыку (и по полосе на телефоне) — экран обновления.
     handleTitlebarUpdateClick() {
         const status = this.S.updateStatus || {};
-        if (!status.available || status.downloading) return;
-        if (!status.readyToInstall && (!status.downloadUrl || !status.releaseSigned)) {
-            this.openUpdateModal();
-            return;
-        }
-        void this.acceptAppUpdate();
+        if (!status.available) return;
+        // Экран обновления (update_screen.js): версия, что нового, загрузка и установка —
+        // там же. Раньше клик сразу качал в фоне, и узнать, что за версия, было негде.
+        this.openUpdateModal();
     }
 
     // App version scheme: MAJOR.MINOR{a|b|r}BUILD[.K], e.g. "0.2b9" or "0.2a48.1" (r=release >
@@ -313,15 +313,14 @@ ZaliMixin(ZaliInterface, class {
             // Сервер хранит последнюю сборку КАЖДОГО канала и отдаёт самую новую среди
             // запрошенных, так что выключенная alpha не мешает получить свежий release.
             const allowed = Object.entries(this.loadUpdateChannels()).filter(([, on]) => on).map(([id]) => id);
-            if (!allowed.length) {
-                this.S.updateStatus = null;
-                this.renderTitlebarUpdate();
-                this.renderHub();
-                return true;
-            }
-            const res = await this.apiFetch(`/api/version?platform=${encodeURIComponent(platform)}&channels=${allowed.join(',')}`);
+            // Все каналы выключены — обычные обновления не предлагаются, но критическое
+            // release-канала отключением не обойти: спрашиваем его и берём только критическое.
+            const requested = allowed.length ? allowed : ['r'];
+            const res = await this.apiFetch(`/api/version?platform=${encodeURIComponent(platform)}&channels=${requested.join(',')}`);
             // 404 — в разрешённых каналах ничего не опубликовано: это не сбой, обновления нет.
             if (res.status === 404) {
+                this._appUpdateAnswered = true;
+                this.clearCriticalUpdate();
                 this.S.updateStatus = null;
                 this.renderTitlebarUpdate();
                 this.renderHub();
@@ -329,6 +328,10 @@ ZaliMixin(ZaliInterface, class {
             }
             if (!res.ok) return;
             const data = await res.json();
+            // Определённый ответ сервера: запомненное с прошлого запуска (restoreCriticalUpdate)
+            // больше не применяется, ниже статус и запись пересобираются по нему.
+            this._appUpdateAnswered = true;
+            const critical = !!data?.critical;
             const latestVersion = String(data?.version || '').trim();
             const publishedAt = Number(data?.publishedAt) || 0;
             const isLegacyMigrationBump = latestVersion
@@ -341,12 +344,15 @@ ZaliMixin(ZaliInterface, class {
             if (!latestVersion || this.compareVersions(latestVersion, currentVersion) <= 0) {
                 // We are running it — any earlier failed-install bookkeeping is stale.
                 this.clearUpdateInstallAttempts();
+                this.clearCriticalUpdate();
                 this.S.updateStatus = null;
                 this.renderTitlebarUpdate();
                 return true;
             }
             // Канал выключен в настройках — обновление не предлагается и не скачивается.
-            if (!this.updateChannelAllowed(latestVersion)) {
+            // Критическое — исключение: блокировку нельзя снять галочкой канала.
+            if (!critical && (!allowed.length || !this.updateChannelAllowed(latestVersion))) {
+                this.clearCriticalUpdate();
                 this.trace(`checkForAppUpdate channel disabled version=${latestVersion}`);
                 this.S.updateStatus = null;
                 this.renderTitlebarUpdate();
@@ -368,16 +374,37 @@ ZaliMixin(ZaliInterface, class {
             if (!releaseSigned) {
                 this.trace(`checkForAppUpdate unsigned release version=${latestVersion}`);
             }
+            // Блокирует только подписанный релиз: неподписанный поставить нельзя, и экран
+            // без выхода стал бы вечным замком по одному слову сервера.
+            const blocking = critical && releaseSigned;
+            // Патчноут (картинки, видео, текст) — экран обновления, update_screen.js.
+            const patchNotes = this.sanitizePatchNotes?.(data?.patchNotes) || null;
+            if (blocking) {
+                this.saveCriticalUpdate({
+                    platform,
+                    version: latestVersion,
+                    notes: String(data?.notes || ''),
+                    patchNotes,
+                    downloadUrl: String(data?.downloadUrl || ''),
+                    sha256: String(data?.sha256 || ''),
+                    signature: String(data?.signature || ''),
+                });
+            } else {
+                if (critical) this.trace(`checkForAppUpdate critical release not signed version=${latestVersion}: not blocking`);
+                this.clearCriticalUpdate();
+            }
             this.S.updateStatus = {
                 available: true,
                 version: latestVersion,
                 notes: String(data?.notes || ''),
+                patchNotes,
                 // Без подписи ссылка не выдаётся вовсе: acceptAppUpdate нечего качать.
                 downloadUrl: releaseSigned ? String(data?.downloadUrl || '') : '',
                 sha256: String(data?.sha256 || ''),
                 signature: String(data?.signature || ''),
                 releaseSigned,
-                mandatory: !!data?.mandatory,
+                mandatory: !!data?.mandatory || blocking,
+                critical: blocking,
                 downloading: false,
                 progress: 0,
                 readyToInstall: false,
@@ -391,6 +418,8 @@ ZaliMixin(ZaliInterface, class {
             };
             this.renderHub();
             this.renderTitlebarUpdate();
+            // Критическое: экран блокировки уже показан (renderTitlebarUpdate) — окно не нужно.
+            if (blocking) return true;
             if (installKeepsFailing) {
                 this.trace(`checkForAppUpdate install keeps failing version=${latestVersion} attempts=${attempts.count}`);
                 return true;
@@ -454,16 +483,15 @@ ZaliMixin(ZaliInterface, class {
         setTimeout(() => el.classList.remove('is-arrived'), 2200);
     }
 
+    // Окно обновления — экран update_screen.js (тот же, что у критического, но
+    // закрываемый). Имена прежние: их зовут ярлык, хаб, полоса на телефоне и сбои загрузки.
     openUpdateModal() {
-        const modal = document.getElementById('updateAvailableModal');
-        if (!modal || !this.S.updateStatus?.available) return;
-        this.renderUpdateModal();
-        modal.hidden = false;
+        if (!this.S.updateStatus?.available) return;
+        this.openUpdateScreen();
     }
 
     closeUpdateModal() {
-        const modal = document.getElementById('updateAvailableModal');
-        if (modal) modal.hidden = true;
+        this.closeUpdateScreen?.();
     }
 
     declineAppUpdate() {
@@ -475,39 +503,9 @@ ZaliMixin(ZaliInterface, class {
         this.closeUpdateModal();
     }
 
+    // Перерисовка ярлыка, полосы и экрана — всё из S.updateStatus (renderTitlebarUpdate).
     renderUpdateModal() {
         this.renderTitlebarUpdate();
-        const modal = document.getElementById('updateAvailableModal');
-        if (!modal) return;
-        const status = this.S.updateStatus || {};
-        const titleEl = modal.querySelector('#updateModalVersion');
-        const notesEl = modal.querySelector('#updateModalNotes');
-        const progressWrap = modal.querySelector('#updateModalProgressWrap');
-        const progressBar = modal.querySelector('#updateModalProgressBar');
-        const errorEl = modal.querySelector('#updateModalError');
-        const acceptBtn = modal.querySelector('#updateModalAcceptBtn');
-        const declineBtn = modal.querySelector('#updateModalDeclineBtn');
-        if (titleEl) titleEl.textContent = `Доступно обновление v${status.version || ''}`;
-        if (notesEl) notesEl.textContent = status.notes || 'Новая версия готова к загрузке.';
-        if (errorEl) {
-            errorEl.hidden = !status.error;
-            errorEl.textContent = status.error || '';
-        }
-        if (declineBtn) declineBtn.hidden = !!status.downloading || !!status.readyToInstall || !!status.mandatory;
-        if (progressWrap) progressWrap.hidden = !status.downloading;
-        if (progressBar) progressBar.style.width = `${Math.round((status.progress || 0) * 100)}%`;
-        if (acceptBtn) {
-            if (status.readyToInstall) {
-                acceptBtn.textContent = 'Перезапустить и установить';
-                acceptBtn.disabled = false;
-            } else if (status.downloading) {
-                acceptBtn.textContent = `Загрузка… ${Math.round((status.progress || 0) * 100)}%`;
-                acceptBtn.disabled = true;
-            } else {
-                acceptBtn.textContent = 'Обновить';
-                acceptBtn.disabled = false;
-            }
-        }
     }
 
     async acceptAppUpdate() {

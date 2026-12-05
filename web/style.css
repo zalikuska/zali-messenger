@@ -6290,10 +6290,18 @@ span.msg-sender:hover {
     max-width: min(380px, 74%);
 }
 
+/* Несколько вложений — столбиком с зазором, как пузыри одной реплики. Картинки и
+   видео — своей ширины у своего края, плитки файлов и аудио — на всю ширину столбца. */
 .msg.gif-only .msg-attachments {
-    display: block;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+    justify-items: start;
     margin-top: 0;
     max-width: 100%;
+}
+.msg.out.gif-only .msg-attachments {
+    justify-items: end;
 }
 
 .msg.gif-only .discord-media-shell {
@@ -6313,13 +6321,70 @@ span.msg-sender:hover {
     max-width: min(420px, 74%);
 }
 
+/* minmax(0, 1fr): иначе колонка грида не уже своего содержимого, и видео с
+   inline-шириной (videoShellCss) вылезало за пузырь подписи. */
 .image-caption-media {
-    display: block;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+    min-width: 0;
 }
 
 .image-caption-media .discord-media-shell {
     display: block;
     width: 100%;
+}
+
+/* Вложение без картинки (файл, аудио, ещё не догруженное) стоит само по себе, как
+   фото: плитка со своей подложкой цвета входящего пузыря — одинаковая у своих и
+   чужих сообщений, как рамка фото, — а не строка внутри пузыря. Раньше файл сидел в
+   лаймовом пузыре, а рядом с фото — в серой карточке, подпись была над ним. */
+:is(.media-only, .image-caption-media) :is(.file-message, .media-audio, .media-unknown) {
+    box-sizing: border-box;
+    display: flex;
+    width: 100%;
+    min-width: min(240px, 64vw);
+    max-width: min(360px, 72vw);
+    margin: 0;
+    padding: 8px 14px 8px 8px;
+    text-decoration: none;
+    border: 0;
+    /* Радиус облачка: плитка файла — это и есть облачко сообщения; иконка 44 r10
+       внутри при отступе 8 — концентрично (18 − 8). */
+    border-radius: var(--r-msg);
+    background: var(--f-fill, rgba(var(--ink-rgb),.065));
+    color: var(--text);
+    justify-self: stretch;
+}
+:is(.media-only, .image-caption-media) .media-audio {
+    flex-direction: column;
+    padding: 8px 10px 9px;
+}
+/* Своё сообщение — цвета своего облачка (лайм схемы с тёмным текстом), как текстовый
+   пузырь рядом: файл, который отправил я, читается как «моё». */
+.msg.out :is(.media-only, .image-caption-media) :is(.file-message, .media-audio, .media-unknown) {
+    background: rgb(var(--accent-rgb));
+    color: var(--f-on-accent, var(--on-accent));
+}
+.msg.out :is(.media-only, .image-caption-media) :is(.file-message-size, .media-audio-size) {
+    color: inherit;
+    opacity: .7;
+}
+:is(.media-only, .image-caption-media) .media-unknown {
+    color: var(--text2);
+}
+.image-caption-wrap :is(.file-message, .media-audio, .media-unknown) {
+    max-width: none;
+}
+:is(.media-only, .image-caption-media) .file-message :is(.file-message-name, .file-message-size) {
+    text-decoration: none;
+}
+:is(.media-only, .image-caption-media) .file-message:hover .file-message-name {
+    text-decoration: underline;
+}
+/* Прямые нижние углы — только у последней плитки: она стыкуется с подписью. После
+   правила плитки и с `.msg.image-caption` — иначе у файла/аудио побеждало скругление. */
+.msg.image-caption .image-caption-media > :last-child {
     border-bottom-left-radius: 0;
     border-bottom-right-radius: 0;
 }
@@ -6876,6 +6941,390 @@ span.msg-sender:hover {
 .media-expand:hover { background: rgba(52, 55, 62, .96); }
 @media (hover: none) { .media-expand { opacity: .9; } }
 
+/* ── Свой плеер видео в ленте (media_player.js) ─────────────────────────────
+   В языке просмотра на весь экран: поверх кадра — чёрно-белый литерал (UI_GUIDELINES),
+   до первого запуска — круглая кнопка и длительность в углу, после — плавающая
+   плашка снизу (play, время, перемотка, длительность, звук, громкость, развернуть).
+   Плашка видна на паузе и 2,5 с после движения. */
+.vp {
+    --vp-p: 0;
+    --vp-b: 0;
+    position: relative;
+    isolation: isolate;
+    user-select: none;
+    -webkit-user-select: none;
+}
+.vp > video {
+    cursor: pointer;
+}
+/* Подложка рамки — прозрачная, как у фото: чёрная под полупрозрачной рамкой (14 %
+   чернил) на скруглении давала жирный тёмный клин в углах. Чёрное поле вокруг кадра
+   рисует сам <video> (background: #000), его срезает overflow рамки. */
+.discord-media-shell.discord-media-shell-video {
+    background: transparent;
+    box-shadow: none;
+}
+/* Рамка плеера — одно кольцо поверх кадра, а не border вокруг него: у <video> было
+   своё скругление 12 при внутреннем срезе рамки 11, и два радиуса в углу утолщали
+   линию («углы разжиряются»). Кадр срезает сама рамка (overflow), без своего радиуса. */
+html body .discord-media-shell.vp,
+html body[data-design-mode] #viewChat .discord-media-shell.vp {
+    border: 0;
+}
+html body .discord-media-shell.vp > video,
+html body[data-design-mode] #viewChat .discord-media-shell.vp > video.media,
+html body[data-design-mode] #viewChat .image-caption-media > .discord-media-shell.vp:last-child > video.media {
+    border-radius: 0;
+}
+.vp::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    border-radius: inherit;
+    box-shadow: inset 0 0 0 1px rgba(var(--ink-rgb),.14);
+    pointer-events: none;
+}
+.msg.image-caption .image-caption-media > .vp:last-child::before {
+    box-shadow: inset 1px 0 0 rgba(var(--ink-rgb),.14), inset -1px 0 0 rgba(var(--ink-rgb),.14), inset 0 1px 0 rgba(var(--ink-rgb),.14);
+}
+/* Большая кнопка по центру, пока ролик стоит, — как .mv-big просмотра, на ступень меньше. */
+.vp-big {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    z-index: 2;
+    width: 56px;
+    height: 56px;
+    margin: -28px 0 0 -28px;
+    /* Без отступа: треугольник play уже нарисован по оптическому центру (центр масс в
+       центре сетки), лишний сдвиг уводил его вправо. */
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    background: rgba(20, 22, 26, .88);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, .45);
+    cursor: pointer;
+    transition: opacity .16s var(--ease-out, ease-out), transform .16s var(--ease-out, ease-out), background-color .15s var(--ease-out, ease-out);
+}
+.vp-big svg { width: 26px; height: 26px; }
+/* Треугольник play: центр масс в центре кнопки — геометрически ровно, но на глаз чуть
+   левее; +0,6 px — как у системных значков. Раньше сверху стоял отступ 2–4 px, и
+   треугольник уезжал вправо. */
+.vp-big svg, .mp-ic-play svg, .mv-big .mv-ic-play svg, .mv-big > svg { transform: translateX(.6px); }
+.vp-big:hover { background: rgba(52, 55, 62, .96); }
+.vp-big:focus-visible:where([data-kbd-focus] *) { outline: 2px solid #fff; outline-offset: 2px; }
+/* После первого запуска play — на плашке; большая кнопка на маленьком ролике
+   налезала бы на неё. */
+.vp.is-started .vp-big,
+.vp.is-playing .vp-big,
+.vp.is-waiting .vp-big,
+.vp.is-error .vp-big {
+    opacity: 0;
+    pointer-events: none;
+    transform: scale(.9);
+}
+.vp-spinner {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    z-index: 2;
+    width: 34px;
+    height: 34px;
+    margin: -17px 0 0 -17px;
+    border-radius: 50%;
+    border: 3px solid rgba(255,255,255,.28);
+    border-top-color: #fff;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .16s var(--ease-out, ease-out);
+}
+.vp.is-waiting .vp-spinner {
+    opacity: 1;
+    animation: vp-spin .8s linear infinite;
+}
+@keyframes vp-spin { to { transform: rotate(360deg); } }
+.vp-badge {
+    position: absolute;
+    left: 8px;
+    top: 8px;
+    z-index: 2;
+    padding: 4px 8px;
+    border-radius: 8px;
+    background: rgba(20, 22, 26, .88);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.2;
+    pointer-events: none;
+    transition: opacity .16s var(--ease-out, ease-out);
+}
+.vp-badge:empty,
+.vp.is-started .vp-badge { opacity: 0; }
+.vp.is-error::after {
+    content: "Не удалось воспроизвести";
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: rgba(255,255,255,.8);
+    font-size: 13px;
+    font-weight: 600;
+    background: rgba(0,0,0,.55);
+    pointer-events: none;
+}
+
+/* Плашка плеера — та же, что .mv-dock--player просмотра: плавает над кадром снизу,
+   непрозрачная тёмная подложка с тенью, кнопки 32 r8 (концентрично: 12 − поле 4),
+   белые ползунки .mv-range. До первого запуска её нет — только кнопка и длительность. */
+.vp-dock {
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    bottom: 8px;
+    z-index: 3;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px 4px 4px;
+    border-radius: 12px;
+    color: #fff;
+    background: rgba(20, 22, 26, .88);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, .45);
+    opacity: 0;
+    transform: translateY(4px);
+    pointer-events: none;
+    transition: opacity .18s var(--ease-out, ease-out), transform .18s var(--ease-out, ease-out);
+    container: vp-dock / inline-size;
+}
+.vp.is-started:not(.is-playing) .vp-dock,
+.vp.is-started.is-active .vp-dock,
+.vp.is-seeking .vp-dock,
+.vp.is-error .vp-dock,
+.vp.is-started:focus-within .vp-dock {
+    opacity: 1;
+    transform: none;
+    pointer-events: auto;
+}
+.vp.is-playing:not(.is-active):not(:focus-within) > video { cursor: none; }
+.vp-sep {
+    flex: none;
+    width: 1px;
+    height: 18px;
+    background: rgba(255, 255, 255, .14);
+}
+.mp-btn {
+    flex: none;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 0;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    background: transparent;
+    cursor: pointer;
+    transition: background-color .15s var(--ease-out, ease-out), opacity .15s var(--ease-out, ease-out);
+}
+.mp-btn:hover { background: rgba(52, 55, 62, .96); }
+.mp-btn:active { opacity: .7; }
+.mp-btn:focus-visible:where([data-kbd-focus] *) { outline: 2px solid #fff; outline-offset: 1px; }
+.mp-btn svg { width: 20px; height: 20px; }
+.mp-btn > span, .ap-play > span { display: inline-flex; }
+.mp-time {
+    flex: none;
+    font-size: 12px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.vp .mp-time { min-width: 32px; color: rgba(255, 255, 255, .62); }
+.vp .mp-time-cur { text-align: right; color: #fff; }
+.vp .mp-seek { flex: 1 1 auto; }
+.vp .mp-vol { flex: 0 0 64px; }
+/* Значки-переключатели: пауза вместо play, перечёркнутый динамик без звука. */
+[data-mp] .mp-ic-pause,
+[data-mp] .mp-ic-muted,
+[data-mp].is-playing .mp-ic-play,
+[data-mp].is-muted .mp-ic-vol { display: none; }
+[data-mp].is-playing .mp-ic-pause,
+[data-mp].is-muted .mp-ic-muted { display: inline-flex; }
+/* Узкий ролик: сначала уходит громкость (звук — кнопкой), потом длительность, потом
+   текущее время. Контейнер — плашка: её ширину задают left/right, не содержимое. */
+@container vp-dock (max-width: 360px) {
+    .mp-vol, .vp-sep-vol { display: none; }
+}
+@container vp-dock (max-width: 250px) {
+    .mp-time-dur { display: none; }
+}
+@container vp-dock (max-width: 190px) {
+    .mp-time-cur { display: none; }
+}
+@media (hover: none) {
+    .mp-vol, .vp-sep-vol { display: none; }
+}
+
+/* ── Свой аудиоплеер (media_player.js) ──────────────────────────────────────
+   Та же сетка, что у плитки файла рядом: отступ 8, слот 44×44 на месте иконки,
+   зазор 12, высота 60 — имя аудио стоит ровно под именами файлов. В слоте — play
+   без подложки (квадрат поверх облачка был лишним предметом), цвета текста плитки.
+   Справа две строки по 20 px = высота слота:
+     имя · размер ............ [1×]
+     0:00 ━━━━━━━━━━━━━━━━━━━ 0:25
+   Левые края имени и текущего времени — одна линия, правые края скорости и
+   длительности — другая; перемотка тянется между временами, как в просмотрщике. */
+:is(.media-only, .image-caption-media) .media-audio.ap {
+    flex-direction: row;
+    align-items: center;
+    gap: 12px;
+    /* 64vw, а не 72: колонка облачка на телефоне — 74 % ленты (≈ 69vw), и при 72vw
+       своя плитка вылезала за правый край. */
+    min-width: min(280px, 64vw);
+    padding: 8px 12px 8px 8px;
+}
+.ap > audio { display: none; }
+.ap-play {
+    flex: none;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: 0;
+    border-radius: 10px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: inherit;
+    background: transparent;
+    cursor: pointer;
+    transition: opacity .15s var(--ease-out, ease-out), transform .16s var(--ease-out, ease-out);
+}
+.ap-play svg { width: 32px; height: 32px; }
+.ap-play:hover { opacity: .72; }
+.ap-play:active { transform: scale(.92); }
+.ap-play:focus-visible:where([data-kbd-focus] *) { outline: 2px solid currentColor; outline-offset: -2px; }
+.ap-body {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+.ap-head, .ap-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    height: 20px;
+}
+.ap .media-audio-name {
+    flex: 0 1 auto;
+    min-width: 0;
+    font-size: 14px;
+    font-weight: 700;
+    line-height: 20px;
+}
+.ap .media-audio-size {
+    flex: 1 0 auto;
+    font-size: 12px;
+    line-height: 20px;
+}
+.ap-time {
+    flex: none;
+    min-width: 30px;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 20px;
+    opacity: .72;
+}
+.ap-time-cur { text-align: left; }
+.ap-time-dur { text-align: right; }
+.ap-rate {
+    flex: none;
+    min-width: 30px;
+    height: 20px;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 6px;
+    color: inherit;
+    background: color-mix(in srgb, currentColor 12%, transparent);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 700;
+    line-height: 20px;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    transition: background-color .15s var(--ease-out, ease-out);
+}
+.ap-rate:hover { background: color-mix(in srgb, currentColor 20%, transparent); }
+/* Телефон: размер уступает место имени — длину и так говорит длительность, а иначе
+   от «Голосовое сообщение.wav» оставалось «Голосовое …». */
+@media (max-width: 760px) {
+    .ap .media-audio-size { display: none; }
+    .ap .media-audio-name { flex: 1 1 auto; }
+}
+.ap-rate:focus-visible:where([data-kbd-focus] *) { outline: 2px solid currentColor; outline-offset: 1px; }
+/* Ползунок аудио — форма .mv-range, цвет — текст плитки. */
+.ap-seek {
+    --p: 0%;
+    appearance: none;
+    -webkit-appearance: none;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 20px;
+    margin: 0;
+    padding: 0;
+    color: inherit;
+    background: transparent;
+    cursor: pointer;
+}
+.ap-seek:focus { outline: none; }
+.ap-seek::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 2px;
+    background: linear-gradient(to right, currentColor var(--p), color-mix(in srgb, currentColor 20%, transparent) var(--p));
+}
+.ap-seek::-moz-range-track { height: 4px; border-radius: 2px; background: color-mix(in srgb, currentColor 20%, transparent); }
+.ap-seek::-moz-range-progress { height: 4px; border-radius: 2px; background: currentColor; }
+.ap-seek::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 12px;
+    height: 12px;
+    margin-top: -4px;
+    border: 0;
+    border-radius: 50%;
+    background: currentColor;
+    transform: scale(0);
+    transition: transform .12s var(--ease-out, ease-out);
+}
+.ap-seek::-moz-range-thumb {
+    width: 12px;
+    height: 12px;
+    border: 0;
+    border-radius: 50%;
+    background: currentColor;
+    transform: scale(0);
+    transition: transform .12s var(--ease-out, ease-out);
+}
+.ap:hover .ap-seek::-webkit-slider-thumb, .ap-seek:active::-webkit-slider-thumb,
+.ap.is-started .ap-seek::-webkit-slider-thumb,
+.ap-seek:focus-visible:where([data-kbd-focus] *)::-webkit-slider-thumb { transform: scale(1); }
+.ap:hover .ap-seek::-moz-range-thumb, .ap-seek:active::-moz-range-thumb,
+.ap.is-started .ap-seek::-moz-range-thumb,
+.ap-seek:focus-visible:where([data-kbd-focus] *)::-moz-range-thumb { transform: scale(1); }
+@media (hover: none) {
+    .ap-seek::-webkit-slider-thumb { transform: scale(1); }
+    .ap-seek::-moz-range-thumb { transform: scale(1); }
+}
+
 
 .discord-media-shell-video video {
     width: 100%;
@@ -6954,50 +7403,66 @@ span.msg-sender:hover {
     color: var(--text2);
 }
 
-/* Format-specific icon shown when there's no richer preview for an attachment
-   (a .pdf, .docx, .zip, ...): a sheet-of-paper shape (taller than wide, like
-   an actual page, not a generic square) with a folded top-right corner, so it
-   reads as "a document" even when the extension text is empty (no dot in the
-   filename). One flat neutral fill for every type — no per-category color —
-   and the fill is opaque, so the icon's own (fixed, not inherited) dark text
-   stays legible whether it lands in a dark incoming bubble or a light
-   outgoing one; inheriting the bubble's text color doesn't work once the fill
-   itself stops being translucent. */
+/* Иконка файла без предпросмотра (renderFileIcon): квадрат 44 r10 цвета категории
+   (PDF, текст, таблица, архив, код…) и один белый значок 24 строго по центру — тип
+   читается с одного взгляда, как в файловых менеджерах. Расширение — в строке под
+   именем («PDF · 117 KB»): подпись разной длины внутри квадрата ломала компоновку.
+   Цвета сплошные, значок контрастен к заливке (белый при ≥ 3:1, иначе тёмный).
+   Неизвестный тип — нейтральная заливка чернилами и значок цвета текста. */
 .file-icon {
+    --fi-bg: rgba(var(--ink-rgb),.14);
+    --fi-fg: currentColor;
     position: relative;
-    display: flex;
+    display: inline-flex;
     flex: none;
-    align-items: flex-end;
+    align-items: center;
     justify-content: center;
-    width: 32px;
-    height: 40px;
-    padding-bottom: 5px;
-    border-radius: 5px;
-    background: rgba(235,236,240,.92);
-    color: rgba(30,32,38,.72);
-    font-size: 8px;
-    font-weight: 900;
-    letter-spacing: .3px;
+    width: 44px;
+    height: 44px;
+    border-radius: 10px;
+    background: var(--fi-bg);
+    color: var(--fi-fg);
     line-height: 1;
     overflow: hidden;
 }
-
-.file-icon::after {
-    content: "";
-    position: absolute;
-    top: 0;
-    right: 0;
-    width: 0;
-    height: 0;
-    border-style: solid;
-    border-width: 0 13px 13px 0;
-    border-color: transparent rgba(30,32,38,.16) transparent transparent;
+/* Значок 28 в квадрате 44 (≈ 0,64): на 24 он терялся в заливке. */
+.file-icon-glyph {
+    display: block;
+    width: 28px;
+    height: 28px;
+    flex: none;
 }
+.file-icon-pdf     { --fi-bg: #e5484d; --fi-fg: #fff; }
+.file-icon-doc     { --fi-bg: #3e63dd; --fi-fg: #fff; }
+.file-icon-sheet   { --fi-bg: #2b9a66; --fi-fg: #fff; }
+.file-icon-slides  { --fi-bg: #ef5f00; --fi-fg: #fff; }
+.file-icon-archive { --fi-bg: #a07553; --fi-fg: #fff; }
+.file-icon-audio   { --fi-bg: #8e4ec6; --fi-fg: #fff; }
+.file-icon-video   { --fi-bg: #d6409f; --fi-fg: #fff; }
+.file-icon-image   { --fi-bg: #0d9488; --fi-fg: #fff; }
+.file-icon-code    { --fi-bg: #5b5bd6; --fi-fg: #fff; }
+.file-icon-text    { --fi-bg: #60656c; --fi-fg: #fff; }
+.file-icon-app     { --fi-bg: #353a42; --fi-fg: #fff; }
+.file-icon-book    { --fi-bg: #a35829; --fi-fg: #fff; }
+.file-icon-font    { --fi-bg: #6e56cf; --fi-fg: #fff; }
+.file-icon-secure  { --fi-bg: #e2a336; --fi-fg: #2a1a00; }
+.file-icon-contact { --fi-bg: #0b74d0; --fi-fg: #fff; }
+.file-icon-torrent { --fi-bg: #218358; --fi-fg: #fff; }
+.file-icon-model   { --fi-bg: #7c66dc; --fi-fg: #fff; }
+/* .zali — тёмный холст логотипа и лаймовый штрих: лаймовая плитка пропала бы
+   в своём (лаймовом) облачке. */
+.file-icon-zali    { --fi-bg: #16191e; --fi-fg: #cbff00; }
 
 .file-chip.compact .file-icon,
 .draft-att .file-icon {
-    width: 28px;
-    height: 35px;
+    width: 36px;
+    height: 36px;
+    border-radius: 9px;
+}
+.file-chip.compact .file-icon-glyph,
+.draft-att .file-icon-glyph {
+    width: 23px;
+    height: 23px;
 }
 
 .file-chip {
@@ -15774,6 +16239,43 @@ body[data-design-mode="focus"] .auth-network.is-open .auth-input {
     line-height: 1.5;
 }
 
+/* Поле ввода (promptAction) и секрет, показанный один раз (showSecretDialog) —
+   ключ восстановления аккаунта, account_keys.js. */
+.confirm-dialog-input { width: 100%; box-sizing: border-box; }
+
+.secret-dialog-code {
+    display: block;
+    padding: 14px 16px;
+    border-radius: 14px;
+    background: var(--f-fill-strong, rgba(var(--ink-rgb),.11));
+    color: var(--text);
+    font: 600 17px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    text-align: center;
+    word-spacing: .3em;
+    user-select: all;
+    overflow-wrap: anywhere;
+}
+
+/* Код безопасности (account_keys_ui.js): 12 групп по 5 цифр, сетка 4×3 — читается
+   вслух построчно. На телефоне — 3 колонки. */
+.safety-code {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px 12px;
+    padding: 14px 16px;
+    border-radius: 14px;
+    background: var(--f-fill-strong, rgba(var(--ink-rgb),.11));
+    color: var(--text);
+    font: 600 17px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+    user-select: all;
+}
+
+@media (max-width: 760px) {
+    .safety-code { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
 .auth-btn.primary.is-danger {
     background: var(--red);
     color: #fff;
@@ -23815,6 +24317,17 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
             height: var(--app-h, 100dvh);
         }
     }
+    /* iOS, клавиатура открыта (класс ставит mobile.js): каркас прибит к видимой области —
+       документ, который iOS двигает к полю, его не сдвигает. Без этого поле ввода уходило под
+       клавиатуру, а каждый сдвиг документа перекладывал экран (дрожание при вводе). */
+    html body.kbd-pinned .app {
+        position: fixed;
+        left: 0;
+        right: 0;
+        top: var(--app-top, 0px);
+        bottom: auto;
+        height: var(--app-h, 100dvh);
+    }
     html body .app > .body,
     html body .app .main {
         min-height: 0;
@@ -24232,14 +24745,17 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
         border-radius: var(--m-r-md);
     }
     /* Подпись приклеена к фото: без зазора и со стыком в ноль, иначе это две карточки. */
-    html body[data-design-mode] #viewChat .image-caption-media .discord-media-shell,
-    html body[data-design-mode] #viewChat .image-caption-media .discord-media-shell > .media {
+    html body[data-design-mode] #viewChat :is(.media-only, .image-caption-media) :is(.file-message, .media-audio, .media-unknown) {
+        border-radius: var(--m-bubble-r);
+    }
+    html body[data-design-mode] #viewChat .image-caption-media > :last-child,
+    html body[data-design-mode] #viewChat .image-caption-media > .discord-media-shell:last-child > .media {
         border-radius: var(--m-bubble-r) var(--m-bubble-r) 0 0;
     }
     html body[data-design-mode] #viewChat .msg.image-caption .bubble.image-caption-text {
         border-top-left-radius: 0;
         border-top-right-radius: 0;
-        margin-top: 0;
+        margin-top: -1px;
     }
 }
 
@@ -26445,6 +26961,22 @@ html[data-appearance="light"] .msg.out .msg-time {
         background: rgb(var(--surface-rgb));
         box-shadow: var(--l-shadow-1);
     }
+}
+
+/* Плитка файла/аудио без пузыря — тон входящего пузыря (на телефоне — лист с тенью). */
+html[data-appearance="light"] :is(.media-only, .image-caption-media) :is(.file-message, .media-audio, .media-unknown) {
+    background: rgb(var(--bg-rgb));
+}
+@media (max-width: 760px) {
+    html[data-appearance="light"] body :is(.media-only, .image-caption-media) :is(.file-message, .media-audio, .media-unknown) {
+        background: rgb(var(--surface-rgb));
+        box-shadow: var(--l-shadow-1);
+    }
+}
+html[data-appearance="light"] body .msg.out :is(.media-only, .image-caption-media) :is(.file-message, .media-audio, .media-unknown) {
+    background: var(--bubble-out);
+    color: var(--bubble-out-on);
+    box-shadow: inset 0 0 0 1px rgba(var(--ink-rgb),.03);
 }
 
 html[data-appearance="light"] .bubble.media-card,
@@ -29746,6 +30278,8 @@ html.look-vt::view-transition-new(root) { z-index: 2; }
 
 [data-settings-section="email"] { order: 41; }
 body[data-design-mode="focus"] [data-settings-section="email"] { order: 41; }
+[data-settings-section="account-keys"] { order: 41; }
+body[data-design-mode="focus"] [data-settings-section="account-keys"] { order: 41; }
 
 /* «Забыли пароль?» — тихая ссылка у поля пароля, не третья плитка в подвале. */
 .auth-forgot {
@@ -30308,6 +30842,30 @@ body[data-design-mode="focus"] .auth-overlay.is-flow[data-flow-kind="reset"] .au
     font-weight: 700;
 }
 
+/* ── Настройки → «Ключи аккаунта» (account_keys_ui.js; ряды — рецепт .email-row) ── */
+
+.account-key-fingerprint { font-variant-numeric: tabular-nums; }
+
+.account-key-actions { display: flex; gap: 6px; }
+
+.account-keys-settings .account-key-error { margin: 0; color: var(--red); }
+
+@media (max-width: 760px) {
+    .account-keys-settings .email-row:has(.account-key-actions) { grid-template-columns: 36px minmax(0, 1fr); }
+    .account-keys-settings .account-key-actions { grid-column: 2; }
+}
+
+/* Шапка личного чата: ключ собеседника сменился — кнопка, ведёт в профиль. */
+.chat-hdr-key.account-key-changed {
+    padding: 0;
+    border: 0;
+    background: none;
+    cursor: pointer;
+    text-align: left;
+}
+
+.chat-hdr-key.account-key-changed:hover { text-decoration: underline; }
+
 /* ── Диалог смены почты (каркас .coin-transfer-modal) ──────────────────── */
 
 .email-dialog .email-dialog-box { width: min(100%, 440px); }
@@ -30453,6 +31011,7 @@ body[data-design-mode="focus"] .auth-overlay.is-flow[data-flow-kind="reset"] .au
 
 .zali-toast.is-success .zali-toast-mark { background: var(--lime); }
 .zali-toast.is-error .zali-toast-mark { background: var(--red); }
+.zali-toast.is-warning .zali-toast-mark { background: var(--warn-fg); }
 
 .zali-toast-body { min-width: 0; }
 
@@ -31079,7 +31638,8 @@ body[data-design-mode="focus"] .raffle-modal {
     width: 72px;
     height: 72px;
     margin: -36px 0 0 -36px;
-    padding: 0 0 0 4px;
+    /* Без отступа: треугольник уже по оптическому центру (см. .mp-ic-play ниже по файлу). */
+    padding: 0;
     border: 0;
     border-radius: 50%;
     color: var(--mv-ink);
@@ -32049,7 +32609,7 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
 .ps-ava img, .ps-ava .avatar-img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .ps-ava.is-editable { cursor: pointer; }
 .ps-ava.is-editable:hover { filter: brightness(1.06); }
-.ps-ava.is-editable:focus-visible { outline: 0; box-shadow: 0 0 0 5px var(--ps-solid), var(--f-ring, 0 0 0 3px rgba(var(--accent-rgb), .22)); }
+.ps-ava.is-editable:focus-visible:where([data-kbd-focus] *) { outline: 0; box-shadow: 0 0 0 5px var(--ps-solid), var(--f-ring, 0 0 0 3px rgba(var(--accent-rgb), .22)); }
 .ps-name { max-width: 100%; font-size: 21px; font-weight: 700; line-height: 1.2; overflow-wrap: anywhere; }
 .ps-login {
     padding: 2px 0;
@@ -32101,6 +32661,7 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
     color: var(--text2, rgba(var(--ink-rgb),.65));
 }
 .ps-tile .zali-sign { width: 20px; height: 20px; }
+.ps-tile.is-warn { color: var(--warn-fg); }
 .ps-tile-letter { color: var(--text); font-size: 15px; font-weight: 800; }
 .ps-tile-art { overflow: hidden; background: var(--ps-fill-strong); }
 .ps-tile-art img { width: 100%; height: 100%; object-fit: cover; display: block; }
@@ -32151,7 +32712,7 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
     user-select: none;
 }
 .ps-site:hover { background: var(--ps-fill-hover); }
-.ps-site:focus-visible { outline: 0; box-shadow: var(--f-ring, 0 0 0 3px rgba(var(--accent-rgb), .22)); }
+.ps-site:focus-visible:where([data-kbd-focus] *) { outline: 0; box-shadow: var(--f-ring, 0 0 0 3px rgba(var(--accent-rgb), .22)); }
 .ps-site-img { width: 24px; height: 24px; object-fit: contain; border-radius: 5px; display: block; }
 .ps-empty { margin: 0; padding: 4px 8px; text-align: center; font-size: 13px; line-height: 1.45; opacity: var(--meta-55, .55); }
 .ps-error { margin: 0; font-size: 13px; color: var(--danger-fg); }
@@ -32599,6 +33160,177 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
     .mn { transition: none; }
 }
 
+/* Экран обновления (update_screen.js) на каркасе .mn, поверх всех окон (10060).
+   Обычное — акцентом (знак, шкала, главная кнопка), закрывается «Позже»/Escape.
+   Критическое ([data-mode="critical"]) — закрыть нельзя, только обновиться; алый
+   (--critical-rgb) — у знака, заголовка, точек «нельзя», шкалы и главной кнопки.
+   Плитки и группы — те же тоном, что у экрана меры (§2 п. 1). */
+:root { --critical-rgb: 255,36,0; }
+:root[data-appearance="light"] { --critical-rgb: 214,28,0; }
+
+.mn.cu {
+    z-index: 10070;
+    --cu-rgb: var(--accent-rgb);
+    --tier-rgb: var(--cu-rgb);
+}
+
+.mn.cu[data-mode="critical"] { --cu-rgb: var(--critical-rgb); }
+
+/* Обычное: знак — акцентным текстом темы (на бумаге лайм как текст не читается). */
+.mn.cu .cu-sign { color: var(--accent-fg); }
+
+.mn.cu[data-mode="critical"] .cu-sign,
+.mn.cu[data-mode="critical"] .mn-hero h1 { color: rgb(var(--critical-rgb)); }
+
+.cu-meter {
+    height: 6px;
+    margin-top: 22px;
+    overflow: hidden;
+    border-radius: 999px;
+    background: rgba(var(--ink-rgb),.1);
+}
+
+.cu-meter > i {
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+    background: rgb(var(--cu-rgb));
+    transition: width .25s var(--ease-out);
+}
+
+.cu-meter.is-idle > i { width: 0 !important; }
+
+.cu-state {
+    margin-top: 10px;
+    color: var(--text2);
+    font-size: 13px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+.cu-error {
+    padding: 16px 18px;
+    border-radius: 14px;
+    background: var(--mn-fill);
+}
+
+.cu-error strong {
+    display: block;
+    color: rgb(var(--critical-rgb));
+    font-size: 14px;
+    font-weight: 700;
+}
+
+.cu-error span {
+    display: block;
+    margin-top: 3px;
+    color: var(--text2);
+    font-size: 13px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+}
+
+.mn.cu[data-mode="critical"] .mn-actions .auth-btn.primary {
+    background: rgb(var(--critical-rgb));
+    color: #fff;
+}
+
+.mn.cu .mn-actions .auth-btn.primary:disabled {
+    opacity: .78;
+    cursor: progress;
+}
+
+.mn.cu .mn-grid.is-single { grid-template-columns: minmax(0, 1fr); }
+
+/* Патчноут (update_screen.js, patchNoteHTML) — статья под плитками, поверхность тоном,
+   медиа во всю ширину со скруглением плитки. Подписи и мета — --text2. */
+.cu-patch {
+    margin-top: 12px;
+    padding: 24px 26px 26px;
+    border-radius: var(--f-radius-l, 16px);
+    background: var(--mn-surface);
+    color: var(--text);
+}
+
+.cu-patch h2 {
+    margin: 0 0 6px;
+    font-size: 22px;
+    font-weight: 800;
+    line-height: 1.2;
+    letter-spacing: -.01em;
+}
+
+.cu-patch h3 {
+    margin: 22px 0 0;
+    font-size: 17px;
+    font-weight: 700;
+    line-height: 1.3;
+}
+
+.cu-patch p {
+    margin: 10px 0 0;
+    font-size: 15px;
+    line-height: 1.6;
+    overflow-wrap: anywhere;
+}
+
+.cu-patch strong { font-weight: 700; }
+
+.cu-patch ul {
+    display: grid;
+    gap: 8px;
+    margin: 12px 0 0;
+    padding: 0;
+    list-style: none;
+}
+
+.cu-patch li {
+    position: relative;
+    padding-left: 20px;
+    font-size: 15px;
+    line-height: 1.5;
+}
+
+.cu-patch li::before {
+    content: "";
+    position: absolute;
+    left: 3px;
+    top: .6em;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: rgb(var(--cu-rgb));
+}
+
+.cu-patch-media { margin: 18px 0 0; }
+
+.cu-patch-media img,
+.cu-patch-media video {
+    display: block;
+    width: 100%;
+    max-height: 70vh;
+    object-fit: contain;
+    border-radius: 14px;
+    background: var(--mn-fill);
+}
+
+.cu-patch-media figcaption {
+    margin-top: 8px;
+    color: var(--text2);
+    font-size: 13px;
+    line-height: 1.45;
+}
+
+.cu-patch-media.is-broken { display: none; }
+
+@media (max-width: 760px) {
+    .cu-patch { padding: 18px 18px 20px; }
+    .cu-patch h2 { font-size: 20px; }
+}
+
+/* Надпись в заголовке окна — тем же алым, что и экран. */
+body .tb-brand.is-update.is-critical { color: rgb(var(--critical-rgb)); }
+
 /* iOS, приложение с домашнего экрана (PWA): нижний безопасный отступ — 34 pt под жестовую полоску.
    Поле ввода и док целиком стояли над ним, то есть в 42–44 pt от края экрана: «сильный отступ снизу»
    (репорты 2026-11-27/30). Полоска занимает нижние ~13 pt, поэтому все, что прижато к низу
@@ -32645,8 +33377,45 @@ html body[data-design-mode]:not([data-msg-side="one"]) #viewChat .msg.out.group-
 html body[data-design-mode] #viewChat .msg.image-caption .bubble.image-caption-text {
     border-top-left-radius: 0 !important;
     border-top-right-radius: 0 !important;
-    border-bottom-left-radius: var(--m-bubble-tip, 8px);
+    /* Нижние углы — общие правила хвостика выше: у входящих острый левый, у своих —
+       правый. Здесь левый острился всем, и у своей подписи было два острых угла. */
+    /* −1 px: подпись заходит на вложение и закрывает волосок фона, который иначе
+       просвечивает на стыке при дробной высоте вложения. */
+    margin-top: -1px;
+    /* Без прозрачной рамки облачка: кромка (inset-тень) рисуется внутри рамки и
+       шла на 1 px правее кромки вложения над ней — у плитки, видео и фото кромка по
+       самому краю. Стык обводок выходил ступенькой. */
+    border-width: 0 !important;
+}
+
+/* Тёмная тема: фон входящего облачка полупрозрачный (--f-fill), и в полосе наложения
+   −1 px он ложился дважды — светлая полоска на стыке. Там без наложения: обе кромки
+   в одной точке, волоска нет. */
+html:not([data-appearance="light"]) body[data-design-mode] #viewChat .msg.in.image-caption .bubble.image-caption-text {
     margin-top: 0;
+}
+
+/* Вложение + подпись — один блок без шва (жалоба 2026-12-05). Всё, что рисовало линию
+   на стыке, убрано только там: рамка фото/видео снизу, кромка своего облачка в светлой
+   теме (inset 1 px по всему контуру у обоих → двойная линия) и кольцо-тень входящего
+   на телефоне (кольцо подписи ложилось на низ вложения). Кромка остаётся по внешнему
+   контуру блока: у вложения — слева, справа, сверху; у подписи — слева, справа, снизу. */
+html body[data-design-mode] #viewChat .msg.image-caption .image-caption-media > .discord-media-shell:last-child {
+    border-bottom-width: 0;
+}
+html[data-appearance="light"] body #viewChat .msg.out.image-caption .image-caption-media > :last-child:is(.file-message, .media-audio, .media-unknown) {
+    box-shadow: inset 1px 0 0 rgba(var(--ink-rgb),.03), inset -1px 0 0 rgba(var(--ink-rgb),.03), inset 0 1px 0 rgba(var(--ink-rgb),.03);
+}
+html[data-appearance="light"] body #viewChat .msg.out.image-caption .bubble.image-caption-text {
+    box-shadow: inset 1px 0 0 rgba(var(--ink-rgb),.03), inset -1px 0 0 rgba(var(--ink-rgb),.03), inset 0 -1px 0 rgba(var(--ink-rgb),.03);
+}
+@media (max-width: 760px) {
+    html[data-appearance="light"] body #viewChat .msg.in.image-caption .image-caption-media > :last-child:is(.file-message, .media-audio, .media-unknown) {
+        box-shadow: -1px 0 0 rgba(var(--ink-rgb),.035), 1px 0 0 rgba(var(--ink-rgb),.035), 0 -1px 0 rgba(var(--ink-rgb),.035);
+    }
+    html[data-appearance="light"] body #viewChat .msg.in.image-caption .bubble.image-caption-text {
+        box-shadow: -1px 0 0 rgba(var(--ink-rgb),.035), 1px 0 0 rgba(var(--ink-rgb),.035), 0 1px 0 rgba(var(--ink-rgb),.035), 0 2px 2px rgba(var(--ink-rgb),.07);
+    }
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -32731,6 +33500,46 @@ html body :is(.tr-seg, .appearance-seg) > button {
 
 }
 
+/* Рамки фото и видео в ленте — тот же суперэллипс, что у кнопок (жалоба 2026-12-05:
+   «добавь сглаживание» угла видео): угол — плавная кривая, а не дуга, приклеенная к
+   прямой. Радиус ×1,42, как у кнопок (12 → 17, телефон 16 → 23, стык с подписью
+   20 → 28): у суперэллипса угол при том же радиусе выглядит меньше. Кольцо рамки
+   плеера (.vp::before) — той же формы. В WebKit — прежняя дуга. */
+@supports (corner-shape: squircle) {
+    html body #viewChat .discord-media-shell,
+    html body #viewChat .discord-media-shell.vp::before {
+        corner-shape: squircle;
+    }
+    html body[data-design-mode] #viewChat .discord-media-shell {
+        border-radius: 17px;
+    }
+    /* Квадрат иконки файла и кнопка аудио — тот же суперэллипс (10 → 14, 9 → 13). */
+    html body .file-icon {
+        corner-shape: squircle;
+        border-radius: 14px;
+    }
+    html body :is(.file-chip.compact, .draft-att) .file-icon {
+        border-radius: 13px;
+    }
+    /* Срезает рамка (overflow); своё скругление у содержимого давало бы в углу
+       вторую, другую кривую. */
+    html body[data-design-mode] #viewChat .discord-media-shell > .media,
+    html body[data-design-mode] #viewChat .image-caption-media > .discord-media-shell:last-child > .media {
+        border-radius: 0;
+    }
+    html body[data-design-mode] #viewChat .msg.image-caption .image-caption-media > .discord-media-shell:last-child {
+        border-radius: 17px 17px 0 0;
+    }
+    @media (max-width: 760px) {
+        html body[data-design-mode] #viewChat .discord-media-shell {
+            border-radius: 23px;
+        }
+        html body[data-design-mode] #viewChat .msg.image-caption .image-caption-media > .discord-media-shell:last-child {
+            border-radius: 28px 28px 0 0;
+        }
+    }
+}
+
 /* Однострочные поля той же формы, что кнопки рядом: строка «поле + список +
    кнопка» (одна высота 44) читается одним предметом. Многострочные — как были. */
 html body :is(.settings-input, .auth-input, .ps-input, .rb-input, .tr-input, .zc-input):is(input, select) {
@@ -32787,3 +33596,31 @@ html body :is(
 #hubSegmentNav .zseg-over { color: var(--f-on-accent, var(--on-accent)) !important; }
 /* Палец, ведущий ползунок вбок, не должен уводить страницу; вертикальная прокрутка остаётся. */
 :is(.voice-picker-seg, .sp-seg, .store-seg, .rb-seg, .tr-seg, .appearance-seg, .gif-picker-tabs, #hubSegmentNav) { touch-action: pan-y; }
+
+/* ── Углы вложений — как у облачков (жалоба 2026-12-05: «нет острых углов у некоторых
+   облачек»). Плитки файлов и аудио, рамки фото и видео стояли со всеми четырьмя
+   круглыми углами, а текстовые облачки рядом — с хвостиком и стыками группы. Правило
+   то же: со стороны отправителя (входящие и «все с одной стороны» — слева, свои —
+   справа) нижний угол — хвостик/стык всегда, верхний — стык внутри группы. Несколько
+   вложений одного сообщения стыкуются между собой так же, как облачки одной реплики.
+   Нижний угол последнего вложения над подписью остаётся прямым (там стык с подписью). */
+html body[data-design-mode] #viewChat .msg.in:not(.sticker-only).gif-only .msg-attachments > *,
+html body[data-design-mode][data-msg-side="one"] #viewChat .msg.out:not(.sticker-only).gif-only .msg-attachments > *,
+html body[data-design-mode] #viewChat .msg.in.image-caption .image-caption-media > :not(:last-child),
+html body[data-design-mode][data-msg-side="one"] #viewChat .msg.out.image-caption .image-caption-media > :not(:last-child) {
+    border-bottom-left-radius: var(--m-bubble-tip, 8px);
+}
+html body[data-design-mode]:not([data-msg-side="one"]) #viewChat .msg.out:not(.sticker-only).gif-only .msg-attachments > *,
+html body[data-design-mode]:not([data-msg-side="one"]) #viewChat .msg.out.image-caption .image-caption-media > :not(:last-child) {
+    border-bottom-right-radius: var(--m-bubble-tip, 8px);
+}
+html body[data-design-mode] #viewChat .msg.in:not(.sticker-only):is(.gif-only, .image-caption) :is(.msg-attachments, .image-caption-media) > :not(:first-child),
+html body[data-design-mode] #viewChat .msg.in:not(.sticker-only):is(.group-mid, .group-end):is(.gif-only, .image-caption) :is(.msg-attachments, .image-caption-media) > :first-child,
+html body[data-design-mode][data-msg-side="one"] #viewChat .msg.out:not(.sticker-only):is(.gif-only, .image-caption) :is(.msg-attachments, .image-caption-media) > :not(:first-child),
+html body[data-design-mode][data-msg-side="one"] #viewChat .msg.out:not(.sticker-only):is(.group-mid, .group-end):is(.gif-only, .image-caption) :is(.msg-attachments, .image-caption-media) > :first-child {
+    border-top-left-radius: var(--m-bubble-join, 8px);
+}
+html body[data-design-mode]:not([data-msg-side="one"]) #viewChat .msg.out:not(.sticker-only):is(.gif-only, .image-caption) :is(.msg-attachments, .image-caption-media) > :not(:first-child),
+html body[data-design-mode]:not([data-msg-side="one"]) #viewChat .msg.out:not(.sticker-only):is(.group-mid, .group-end):is(.gif-only, .image-caption) :is(.msg-attachments, .image-caption-media) > :first-child {
+    border-top-right-radius: var(--m-bubble-join, 8px);
+}

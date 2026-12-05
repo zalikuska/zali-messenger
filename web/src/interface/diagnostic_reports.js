@@ -296,6 +296,7 @@ ZaliMixin(ZaliInterface, class {
             const text = this.scrubDiagnosticText(String(message || '')).slice(0, 500);
             if (!text) return;
             this.pushDiagRing('_traceRing', `[JS-ERROR] ${text}`);
+            this.mirrorLogToNative?.('ERROR', `[ZALI][js] ${text}`);
             void this.sendDiagnosticReport('js_error', {
                 error: text,
                 stack: this.scrubDiagnosticText(String(stack || '')).slice(0, 4000),

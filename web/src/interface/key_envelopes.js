@@ -32,10 +32,14 @@ ZaliMixin(ZaliInterface, class {
         )).slice(0, ZaliInterface.MAX_REPUBLISH_CANDIDATES);
         if (!this.S.session?.token || !target || !scoped || !secrets.length) return false;
         try {
+            // Ключи аккаунта получателя (accountEnvelopeRoute ниже) — параллельно со списком
+            // устройств, а не после него: иначе каждая раздача ключа ждала лишний круг до
+            // сервера. accountKeysOf кэширует сам промис, поэтому второй вызов его подхватит.
+            this.accountKeysOf?.(target)?.catch?.(() => {});
             await this.ensureDeviceCryptoIdentity();
             const devices = await this.fetchPublicDevicesOf(target, deviceDirectory);
             const selfDeviceId = String(this.currentDeviceId() || '');
-            const usable = Array.isArray(devices)
+            let usable = Array.isArray(devices)
                 ? devices.filter(device => !device?.revoked
                     && this.devicePublicJwk(device)
                     // Publishing to ourselves would be a no-op envelope this very
@@ -43,15 +47,32 @@ ZaliMixin(ZaliInterface, class {
                     // account's own devices.
                     && !(excludeCurrentDevice && String(device?.deviceId || '') === selfDeviceId))
                 : [];
-            if (!usable.length) {
-                this.trace(`publishConversationKeyEnvelopes skipped reason=${reason} recipient=${target} devices=0`);
-                return 'no_devices';
-            }
             // Non-secret SHA-256 fingerprint — the same id the registry stores, never
             // the key. It is part of the envelope row's identity on the server, so
             // several candidate keys for one scope reach one device as several
             // envelopes instead of overwriting each other down to the last one.
             const keyIds = await Promise.all(secrets.map(secret => this.conversationKeyId(secret)));
+            // Ключ аккаунта (account_keys.js): один конверт v4 на аккаунт получателя
+            // вместо одного на каждое его устройство; по устройствам — только старым
+            // клиентам, известным с тех пор, как ключа аккаунта у него не было.
+            const route = await this.accountEnvelopeRoute(target, usable);
+            usable = route.devices;
+            let accountPublished = 0;
+            if (route.account) {
+                accountPublished = await this.publishAccountEnvelopes({
+                    recipient: target, scope: scoped, secrets, keyIds, info: route.account, reason,
+                });
+            } else if (route.status && route.status !== 'none') {
+                this.trace(`publishConversationKeyEnvelopes account route=${route.status} recipient=${target}`);
+            }
+            if (!usable.length) {
+                if (accountPublished) {
+                    this.trace(`publishConversationKeyEnvelopes reason=${reason} recipient=${target} account=v4 keys=${secrets.length}`);
+                    return true;
+                }
+                this.trace(`publishConversationKeyEnvelopes skipped reason=${reason} recipient=${target} devices=0`);
+                return 'no_devices';
+            }
             const jobs = [];
             for (const device of usable) {
                 secrets.forEach((secret, i) => jobs.push({ device, secret, keyId: keyIds[i] }));
@@ -77,7 +98,7 @@ ZaliMixin(ZaliInterface, class {
                 });
                 if (!post.ok) throw new Error(await post.text().catch(() => 'Не удалось сохранить key envelope'));
             }));
-            const succeeded = results.filter(r => r.status === 'fulfilled').length;
+            const succeeded = results.filter(r => r.status === 'fulfilled').length + accountPublished;
             if (!succeeded) {
                 const firstErr = results.find(r => r.status === 'rejected')?.reason;
                 throw new Error(firstErr?.message || 'Не удалось опубликовать ни один key envelope');
@@ -450,13 +471,56 @@ ZaliMixin(ZaliInterface, class {
     // locking, so a freshly generated local key from _resolveConversationCryptoKeyImpl
     // could be silently clobbered by whichever save landed last. Dedup to a single
     // in-flight run, mirroring _resolveKeyInFlight/_restoreVaultInFlight.
+    openedEnvelopeStampsStorageKey() {
+        return `zali_opened_envelopes_v1${this._userSuffix()}`;
+    }
+
+    // envelopeId|createdAt → { scope, keyId }: что этот конверт нёс, в виде отпечатка.
+    loadOpenedEnvelopeStamps() {
+        const seen = new Map();
+        try {
+            const raw = localStorage.getItem(this.openedEnvelopeStampsStorageKey());
+            const parsed = raw ? JSON.parse(raw) : [];
+            if (Array.isArray(parsed)) {
+                for (const row of parsed) {
+                    if (Array.isArray(row) && row.length === 3 && row.every(v => typeof v === 'string' && v)) {
+                        seen.set(row[0], { scope: row[1], keyId: row[2] });
+                    }
+                }
+            }
+        } catch (e) {}
+        return seen;
+    }
+
+    saveOpenedEnvelopeStamps(seen) {
+        try {
+            const rows = Array.from(seen.entries()).map(([stamp, memo]) => [stamp, memo.scope, memo.keyId]);
+            localStorage.setItem(this.openedEnvelopeStampsStorageKey(), JSON.stringify(rows));
+        } catch (e) {
+            this.trace(`saveOpenedEnvelopeStamps failed error=${e?.name || e?.message || e}`);
+        }
+    }
+
+    async keyStoreHoldsKeyId(stored, scope, keyId) {
+        if (!scope || !keyId) return false;
+        for (const candidate of this.conversationKeyCandidates(stored, scope)) {
+            if (await this.conversationKeyId(candidate) === keyId) return true;
+        }
+        return false;
+    }
+
+    // Один проход на всех: параллельный вызов получает тот же промис. Проход, закончившийся
+    // меньше 3 с назад, тоже не повторяем — кроме force: вызовам, которым нужны свежие
+    // конверты (WS-событие, сбой расшифровки, пропавший ключ), передают force:true.
     async syncIncomingKeyEnvelopes(opts = {}) {
         if (this._syncEnvelopesInFlight) return this._syncEnvelopesInFlight;
+        if (!opts.force && this._syncEnvelopesFinishedAt && Date.now() - this._syncEnvelopesFinishedAt < 3000) return 0;
         this._syncEnvelopesInFlight = this._syncIncomingKeyEnvelopesImpl(opts);
         try {
             return await this._syncEnvelopesInFlight;
         } finally {
             this._syncEnvelopesInFlight = null;
+            this._syncEnvelopesFinishedAt = Date.now();
         }
     }
 
@@ -471,7 +535,7 @@ ZaliMixin(ZaliInterface, class {
             // against 689 fetches, 465 of the fetches (67%) timing out behind them.
             // Recovery was queued behind the storm it was supposed to end, so a device
             // holding the wrong key stayed that way and its messages stayed unreadable.
-            const res = await this.apiFetch(this.apiRoutes.keyEnvelopes.list(identity.deviceId), {
+            const res = await this.apiFetch(this.apiRoutes.keyEnvelopes.list(identity.deviceId, { account: !!this.loadAccountState() }), {
                 includeDeviceId: true,
                 interactive: true,
             });
@@ -509,11 +573,15 @@ ZaliMixin(ZaliInterface, class {
             // A row with no id or no timestamp is never memoised: a missing field must
             // degrade to "open it again", never to "skip everything".
             //
-            // In memory only, so a relaunch re-imports the lot — that is the recovery
-            // path for a device whose key store was wiped, and it must not be memoised
-            // away.
-            if (!this._openedEnvelopeStamps) this._openedEnvelopeStamps = new Map();
+            // Persisted (openedEnvelopeStampsStorageKey), because with hybrid v3
+            // envelopes each open is also an ML-KEM decapsulation, and every relaunch
+            // used to re-open the whole set. That does not weaken the recovery path
+            // for a wiped key store: the memo holds a key FINGERPRINT, and a row is
+            // skipped only while the key store still has a key with that fingerprint
+            // for that scope — wipe the store and every row is opened again.
+            if (!this._openedEnvelopeStamps) this._openedEnvelopeStamps = this.loadOpenedEnvelopeStamps();
             const seen = this._openedEnvelopeStamps;
+            let seenChanged = false;
 
             // Opened OUTSIDE the write lock, on a snapshot of the key store used only
             // to answer "would re-opening this row tell us anything new?".
@@ -526,6 +594,7 @@ ZaliMixin(ZaliInterface, class {
             // covers; the decrypted results are applied to a freshly loaded map inside
             // it, so nothing is decided from the snapshot.
             const snapshot = this.loadStoredConversationKeys();
+            const pinsAtStart = { ...this.loadDevicePins() };
             let decryptFailed = 0;
             let skippedKnown = 0;
             const opened = [];
@@ -537,15 +606,25 @@ ZaliMixin(ZaliInterface, class {
                     // updated envelope misses the memo and is opened again.
                     const stamp = (envelopeId && createdAt) ? `${envelopeId}|${createdAt}` : '';
                     const memo = stamp ? seen.get(stamp) : null;
-                    if (memo && this.conversationKeyCandidates(snapshot, memo.scope).includes(memo.key)) {
+                    if (memo && await this.keyStoreHoldsKeyId(snapshot, memo.scope, memo.keyId)) {
                         skippedKnown += 1;
                         continue;
                     }
-                    const payload = await this.decryptConversationKeyEnvelope(record?.encryptedKey);
+                    const payload = await this.decryptConversationKeyEnvelope(record?.encryptedKey, {
+                        attestedSender: String(record?.sender || '').trim(),
+                        pins: pinsAtStart,
+                    });
                     if (!payload.scope || !payload.key) continue;
                     // The sender may predate canonicalConversationScope, so fold
                     // its scope before it is used as a storage/registry key.
                     const scope = this.canonicalConversationScope(String(payload.scope));
+                    // Неподписанный v2 от устройства, которое подписывает конверты:
+                    // годится, только если ничего не приносит (см. decryptConversationKeyEnvelope).
+                    if (payload.downgraded && !this.conversationKeyCandidates(snapshot, scope).includes(payload.key)) {
+                        decryptFailed += 1;
+                        this.warnDevicePinMismatch(String(record?.sender || payload.sender || ''), payload.senderDeviceId, 'downgrade');
+                        continue;
+                    }
                     // Отправителя подтверждает сервер (record.sender), а не содержимое
                     // конверта — его пишет кто угодно. Личный ключ принимаем только от
                     // участника этой переписки: иначе посторонний подкладывал свой ключ к
@@ -564,8 +643,9 @@ ZaliMixin(ZaliInterface, class {
                     // Remember exactly what this row was carrying, so the check
                     // above can prove the re-open would be a no-op before skipping.
                     if (stamp) {
-                        seen.set(stamp, { scope, key: payload.key });
-                        if (seen.size > 4000) seen.delete(seen.keys().next().value);
+                        seen.set(stamp, { scope, keyId: await this.conversationKeyId(payload.key) });
+                        if (seen.size > 2000) seen.delete(seen.keys().next().value);
+                        seenChanged = true;
                     }
                     opened.push({ scope, payload });
                 } catch (e) {
@@ -573,6 +653,7 @@ ZaliMixin(ZaliInterface, class {
                     this.trace(`syncIncomingKeyEnvelopes decrypt failed reason=${reason} error=${e?.message || e}`);
                 }
             }
+            if (seenChanged) this.saveOpenedEnvelopeStamps(seen);
 
             // The load-mutate-save below must not race promoteCanonicalConversationKey
             // or the "generate a new key" write in _resolveConversationCryptoKeyImpl —
@@ -657,6 +738,13 @@ ZaliMixin(ZaliInterface, class {
         // in-memory identity might never have been mirrored to the native per-user file yet.
         this.persistDeviceIdentityToNative(identity);
         try {
+            // Ключ аккаунта ручается за ключи устройства (keyPackage.account): без этой
+            // подписи собеседники с новым клиентом конвертов сюда не шлют.
+            const signed = await this.ensureDeviceAccountSignature(identity).catch(() => identity);
+            if (signed !== identity) {
+                Object.assign(identity, signed);
+                this.S.deviceTrust.current = identity;
+            }
             const res = await this.timeStage('  ├ devices.register(POST)', () => this.apiFetch(this.apiRoutes.devices.list, {
                 method: 'POST',
                 includeDeviceId: true,
@@ -702,6 +790,7 @@ ZaliMixin(ZaliInterface, class {
         // The key store is about to be emptied, so every envelope has to be openable
         // again — the memo would otherwise skip exactly the rows that refill it.
         this._openedEnvelopeStamps = null;
+        try { localStorage.removeItem(this.openedEnvelopeStampsStorageKey()); } catch (e) {}
         // The user explicitly asked for new keys, so the sweep that fans them out
         // must not sit out retryPublishConversationKeys' coalescing window.
         this._lastKeyPublishSweepAt = 0;
@@ -739,11 +828,17 @@ ZaliMixin(ZaliInterface, class {
         // 3. Regenerate ECDH keypair — strip e2ee from identity, let ensureDeviceCryptoIdentity rebuild it
         const identity = this.loadDeviceIdentity();
         const stripped = { ...identity, privateKeyJwk: undefined };
+        // ML-KEM — тоже новый. Ключ подписи остаётся: по нему собеседники узнают это
+        // устройство, а новый под тем же deviceId они бы отвергли (devicePins).
         if (stripped.keyPackage && typeof stripped.keyPackage === 'object') {
             stripped.keyPackage = { ...stripped.keyPackage };
             delete stripped.keyPackage.e2ee;
+            delete stripped.keyPackage.pq;
+            delete stripped.keyPackage.binding;
         }
         delete stripped.privateKeyJwk;
+        delete stripped.pqSeed;
+        delete stripped.pqBoundTo;
         this.saveDeviceIdentity(stripped);
 
         // 4. Generate new ECDH keypair and push new public key to server
@@ -897,6 +992,7 @@ ZaliMixin(ZaliInterface, class {
             if (!res.ok) throw new Error(await res.text().catch(() => 'Не удалось отозвать устройство'));
             this.S.deviceTrust.status = 'Устройство отозвано, сервер создал новую эпоху device group.';
             await this.refreshDeviceTrust();
+            void this.offerAccountKeyRotationAfterRevoke?.();
         } catch (e) {
             this.S.deviceTrust.status = `Отзыв не выполнен: ${e?.message || e}`;
             this.renderDeviceTrustPanel();
@@ -968,8 +1064,15 @@ ZaliMixin(ZaliInterface, class {
         // собеседника (game_activity.js).
         // Нет игры — «печатает…» (typing.js), иначе «в сети» / «неактивен 20 мин» (presence.js).
         this.updateChatHeaderPresence?.();
+        // Ключ аккаунта собеседника сменился без подписи прежним — это важнее
+        // «в сети»: до подтверждения ключи переписки ему не уходят.
+        if (peer) {
+            this.bindAccountKeyNoticeEvents?.();
+            this.checkPeerAccountKey?.(peer);
+        }
+        const keyNotice = peer ? (this.accountKeyHeaderNoticeHTML?.(peer) || '') : '';
         chatHdrSub.innerHTML = key
-            ? (peer ? (this.gameActivityLineHTML(peer) || this.typingHeaderHTML(peer) || this.chatHeaderPresenceHTML(peer)) : '')
+            ? (peer ? (keyNotice || this.gameActivityLineHTML(peer) || this.typingHeaderHTML(peer) || this.chatHeaderPresenceHTML(peer)) : '')
             : `<span class="chat-hdr-key is-missing">Ключ не задан: сообщения не расшифруются</span>`;
     }
 

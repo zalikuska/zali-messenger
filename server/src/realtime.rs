@@ -275,18 +275,8 @@ pub(crate) async fn send_json_to_user(
     let json = payload.to_string();
     if let Some(mut conns) = state.user_connections.get_mut(username) {
         conns.retain(|conn| !conn.is_closed());
-        if event_type.starts_with("voice_") {
-            info!(
-                "[VOICE][SEND] to={} type={} active_ws={} roomId={} roomType={} target={} inviter={}",
-                username,
-                event_type,
-                conns.len(),
-                payload["roomId"].as_str().unwrap_or_default(),
-                payload["roomType"].as_str().unwrap_or_default(),
-                payload["target"].as_str().unwrap_or_default(),
-                payload["inviter"].as_str().unwrap_or_default()
-            );
-        }
+        // Одна строка на отправку (ниже, с delivered), а не две: active_ws — в ней же.
+        let active_ws = conns.len();
         drop(conns);
         let sent = send_payload_to_user(state, username, json, "send_json_to_user").await;
         // The count, not just the attempt. "We sent the offer" and "the offer
@@ -306,12 +296,16 @@ pub(crate) async fn send_json_to_user(
                 );
             } else {
                 info!(
-                    "[VOICE][SEND] to={} type={} delivered={} roomId={} signalType={}",
+                    "[VOICE][SEND] to={} type={} delivered={}/{} roomId={} roomType={} signalType={} target={} inviter={}",
                     username,
                     event_type,
                     sent,
+                    active_ws,
                     payload["roomId"].as_str().unwrap_or_default(),
-                    payload["signal"]["type"].as_str().unwrap_or_default()
+                    payload["roomType"].as_str().unwrap_or_default(),
+                    payload["signal"]["type"].as_str().unwrap_or_default(),
+                    payload["target"].as_str().unwrap_or_default(),
+                    payload["inviter"].as_str().unwrap_or_default()
                 );
             }
         }
@@ -483,7 +477,12 @@ pub(crate) async fn handle_socket(
                         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
                             if let Some(event_type) = value["type"].as_str() {
                                 if event_type.starts_with("voice_") {
-                                    info!(
+                                    // Keepalive комнаты и voice_state приходят от каждого участника
+                                    // раз в несколько секунд — это DEBUG; события звонка — INFO.
+                                    let periodic = value["keepalive"].as_bool().unwrap_or(false)
+                                        || event_type == "voice_state";
+                                    crate::logging::debug_or_info!(
+                                        periodic,
                                         "[VOICE][WS-IN] user={} type={} roomId={} roomType={} to={} target={} inviter={} participants={}",
                                         username,
                                         event_type,

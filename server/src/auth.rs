@@ -50,6 +50,7 @@ impl axum::extract::FromRequestParts<Arc<AppState>> for AuthenticatedUser {
         {
             return Err((StatusCode::FORBIDDEN, code));
         }
+        crate::logging::note_user(&parts.extensions, &username);
         Ok(AuthenticatedUser(username))
     }
 }
@@ -75,7 +76,22 @@ impl axum::extract::FromRequestParts<Arc<AppState>> for VerifiedUser {
         {
             return Err((StatusCode::FORBIDDEN, code));
         }
+        crate::logging::note_user(&parts.extensions, &username);
         Ok(VerifiedUser(username))
+    }
+}
+
+/// Предупреждение об отвергнутом токене — не чаще раза в 5 минут на IP: клиент с
+/// протухшим токеном опрашивает сервер каждые несколько секунд и раньше давал
+/// сотни одинаковых строк в минуту. `repeats` — сколько таких же было подавлено.
+fn warn_throttled(parts: &axum::http::request::Parts, kind: &str, message: &str) {
+    let ip = parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip().to_string())
+        .unwrap_or_default();
+    if let Some(repeats) = crate::logging::throttled(&format!("{kind}:{ip}"), std::time::Duration::from_secs(300)) {
+        warn!(ip = %ip, repeats, "{message}");
     }
 }
 
@@ -117,7 +133,7 @@ async fn authenticate_parts(
                     match validate_token(token, state).await {
                         Ok(username) => return Ok(username),
                         Err(_) => {
-                            warn!("Получен невалидный JWT-токен");
+                            warn_throttled(parts, "jwt", "Получен невалидный JWT-токен");
                             return Err((StatusCode::UNAUTHORIZED, "Invalid or expired token"));
                         }
                     }
@@ -145,7 +161,7 @@ async fn authenticate_parts(
                     match validate_token(token, state).await {
                         Ok(username) => return Ok(username),
                         Err(_) => {
-                            warn!("Получен невалидный JWT-cookie");
+                            warn_throttled(parts, "jwt-cookie", "Получен невалидный JWT-cookie");
                             return Err((StatusCode::UNAUTHORIZED, "Invalid or expired token"));
                         }
                     }
@@ -179,7 +195,7 @@ async fn authenticate_parts(
                         if let Some(username) = take_valid_ws_ticket(state, value) {
                             return Ok(username);
                         }
-                        warn!("Получен невалидный ws-ticket");
+                        warn_throttled(parts, "ws-ticket", "Получен невалидный ws-ticket");
                         return Err((StatusCode::UNAUTHORIZED, "Invalid or expired token"));
                     }
                 }
@@ -674,6 +690,24 @@ pub(crate) async fn register(
         return (StatusCode::BAD_REQUEST, "Этот логин зарезервирован").into_response();
     }
 
+    // Регистрация сразу в derived-v1: в `password` — ключ входа, политику пароля
+    // проверил клиент (сервер пароля не видит). Без ключа аккаунта и связки такой
+    // аккаунт не создаётся — иначе первое устройство осталось бы без ключей.
+    let derived = match (&payload.kdf, &payload.account) {
+        (None, None) => None,
+        (Some(kdf), Some(account)) => {
+            if let Err(reason) = kdf.validate() {
+                return (StatusCode::BAD_REQUEST, reason).into_response();
+            }
+            if payload.auth_scheme.as_deref() != Some(crate::account_keys::AUTH_SCHEME_DERIVED)
+                || !crate::account_keys::is_auth_key_string(&payload.password)
+            {
+                return (StatusCode::BAD_REQUEST, "Некорректный ключ входа").into_response();
+            }
+            Some((kdf.clone(), account.clone()))
+        }
+        _ => return (StatusCode::BAD_REQUEST, "Нужны и параметры ключа, и ключ аккаунта").into_response(),
+    };
     if let Some(reason) = password_policy_error(username, &payload.password) {
         warn!("Регистрация отклонена: username '{}' — пароль не прошёл политику", username);
         return (StatusCode::BAD_REQUEST, reason).into_response();
@@ -716,16 +750,48 @@ pub(crate) async fn register(
 
     // Проверка регистра выше — до bcrypt, и два одновременных запроса `Alice`/`alice`
     // проходили её оба. Окончательная проверка — в самой вставке, одним оператором.
-    match sqlx::query(
-        "INSERT INTO users (username, password_hash)
-         SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM users WHERE lower(username) = ?)",
+    let mut tx = match state.db.begin().await {
+        Ok(tx) => tx,
+        Err(e) => {
+            error!("Регистрация: ошибка транзакции: {}", e);
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let (scheme, salt, params) = match &derived {
+        Some((kdf, _)) => (
+            crate::account_keys::AUTH_SCHEME_DERIVED,
+            Some(kdf.salt.trim().to_string()),
+            Some(kdf.params_json()),
+        ),
+        None => (crate::account_keys::AUTH_SCHEME_PASSWORD, None, None),
+    };
+    let inserted = sqlx::query(
+        "INSERT INTO users (username, password_hash, auth_scheme, auth_salt, auth_params)
+         SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM users WHERE lower(username) = ?)",
     )
         .bind(username)
         .bind(&hashed)
+        .bind(scheme)
+        .bind(salt)
+        .bind(params)
         .bind(username.to_lowercase())
-        .execute(&state.db)
-        .await
-    {
+        .execute(&mut *tx)
+        .await;
+    if let (Ok(done), Some((_, account))) = (&inserted, &derived) {
+        if done.rows_affected() == 1 {
+            if let Err(e) = crate::account_keys::store_account_key_bundle(&mut tx, username, account).await {
+                return e.into_response("Регистрация: связка ключей");
+            }
+        }
+    }
+    let inserted = match inserted {
+        Ok(done) => match tx.commit().await {
+            Ok(()) => Ok(done),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
+    match inserted {
         Ok(done) if done.rows_affected() == 0 => {
             (StatusCode::CONFLICT, "Такой логин уже занят").into_response()
         }
@@ -867,7 +933,9 @@ pub(crate) async fn login(
 
     let row =
         sqlx::query(
-            "SELECT username, password_hash, token_version, cloud_vault_sync_enabled FROM users WHERE username = ?",
+            "SELECT username, password_hash, token_version, cloud_vault_sync_enabled,
+                    COALESCE(auth_scheme, 'password') AS auth_scheme
+             FROM users WHERE username = ?",
         )
             .bind(&payload.username)
             .fetch_optional(&state.db)
@@ -879,6 +947,15 @@ pub(crate) async fn login(
             let hash: String = r.get("password_hash");
             let token_version: i64 = r.get::<i64, _>("token_version");
             let cloud_vault_sync_enabled: i64 = r.get::<i64, _>("cloud_vault_sync_enabled");
+            let auth_scheme: String = r.get("auth_scheme");
+            if auth_scheme == crate::account_keys::AUTH_SCHEME_DERIVED
+                && payload.auth_scheme.as_deref() != Some(crate::account_keys::AUTH_SCHEME_DERIVED)
+            {
+                // Старый клиент шлёт пароль, а в базе хэш ключа входа: «неверный пароль»
+                // был бы неправдой. Это не попытка подбора — слот неудачи возвращаем.
+                release_reservation();
+                return crate::account_keys::upgrade_required_response();
+            }
 
             let valid = match verify_password(payload.password.clone(), hash).await {
                 Ok(valid) => valid,
@@ -934,6 +1011,12 @@ pub(crate) struct ChangePasswordPayload {
     current_password: String,
     #[serde(rename = "newPassword")]
     new_password: String,
+    /// derived-v1: новая соль и параметры (пароли — ключи входа), и связка,
+    /// перезавёрнутая новым ключом хранилища (`wrapVault` + `expectedRevision`).
+    #[serde(default)]
+    kdf: Option<crate::account_keys::KdfPayload>,
+    #[serde(default)]
+    account: Option<crate::account_keys::AccountKeyPayload>,
 }
 
 /// `POST /api/auth/password` — смена пароля вошедшим.
@@ -980,14 +1063,18 @@ pub(crate) async fn change_password(
         return (StatusCode::BAD_REQUEST, "Новый пароль совпадает с текущим").into_response();
     }
 
-    let row = sqlx::query("SELECT password_hash, cloud_vault_sync_enabled FROM users WHERE username = ?")
+    let row = sqlx::query(
+        "SELECT password_hash, cloud_vault_sync_enabled, COALESCE(auth_scheme, 'password') AS auth_scheme
+         FROM users WHERE username = ?",
+    )
         .bind(&username)
         .fetch_optional(&state.db)
         .await;
-    let (hash, cloud_vault_sync_enabled) = match row {
+    let (hash, cloud_vault_sync_enabled, derived) = match row {
         Ok(Some(row)) => (
             row.get::<String, _>("password_hash"),
             row.get::<i64, _>("cloud_vault_sync_enabled") != 0,
+            row.get::<String, _>("auth_scheme") == crate::account_keys::AUTH_SCHEME_DERIVED,
         ),
         Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
         Err(e) => {
@@ -1007,6 +1094,28 @@ pub(crate) async fn change_password(
         }
     }
 
+    // derived-v1: соль меняется вместе с паролем, и связку обязательно перезавернуть
+    // новым ключом хранилища в той же транзакции — иначе после смены её не открыть.
+    // Схема `password` переводится только через /api/auth/upgrade.
+    let derived_change = match (derived, &payload.kdf, &payload.account) {
+        (false, None, None) => None,
+        (true, Some(kdf), Some(account)) => {
+            if let Err(reason) = kdf.validate() {
+                return (StatusCode::BAD_REQUEST, reason).into_response();
+            }
+            if !crate::account_keys::is_auth_key_string(&payload.new_password)
+                || account.wrapVault.as_deref().unwrap_or("").trim().is_empty()
+                || account.publicKey.is_some()
+            {
+                return (StatusCode::BAD_REQUEST, "Некорректная смена ключа входа").into_response();
+            }
+            Some((kdf.clone(), account.clone()))
+        }
+        (true, _, _) => return crate::account_keys::upgrade_required_response(),
+        (false, _, _) => {
+            return (StatusCode::CONFLICT, "Сначала переведите аккаунт на новый вход").into_response()
+        }
+    };
     let new_hash = match hash_password(payload.new_password.clone()).await {
         Ok(hash) => hash,
         Err(e) => {
@@ -1014,13 +1123,23 @@ pub(crate) async fn change_password(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
+    let mut tx = match state.db.begin().await {
+        Ok(tx) => tx,
+        Err(e) => {
+            error!("Смена пароля: транзакция {}: {}", username, e);
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
     let new_version: Result<i64, sqlx::Error> = sqlx::query_scalar(
-        "UPDATE users SET password_hash = ?, token_version = token_version + 1
+        "UPDATE users SET password_hash = ?, token_version = token_version + 1,
+                auth_salt = COALESCE(?, auth_salt), auth_params = COALESCE(?, auth_params)
          WHERE username = ? RETURNING token_version",
     )
     .bind(&new_hash)
+    .bind(derived_change.as_ref().map(|(kdf, _)| kdf.salt.trim().to_string()))
+    .bind(derived_change.as_ref().map(|(kdf, _)| kdf.params_json()))
     .bind(&username)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await;
     let new_version = match new_version {
         Ok(version) => version,
@@ -1029,6 +1148,15 @@ pub(crate) async fn change_password(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
+    if let Some((_, account)) = &derived_change {
+        if let Err(e) = crate::account_keys::store_account_key_bundle(&mut tx, &username, account).await {
+            return e.into_response("Смена пароля: связка");
+        }
+    }
+    if let Err(e) = tx.commit().await {
+        error!("Смена пароля: commit {}: {}", username, e);
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     // Подписки на пуши и билеты WS прежних сеансов больше не нужны.
     state.ws_tickets.retain(|_, record| record.username != username);
     // Живые сокеты прежних сеансов тоже гасим: WS проверяет токен только на хендшейке.

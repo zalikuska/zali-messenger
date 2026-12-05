@@ -1363,7 +1363,12 @@ impl SfuSession {
                         c.bitrates = list;
                         c.fps = fps;
                     }
-                    "stats" | "closed" | "connected" => tracing::info!("[ZALI][WIN] media screen sfu stream={stream} {text}"),
+                    "stats" => {
+                        if let Some(skipped) = crate::native::log_every(&format!("screen-sfu-stats:{stream}"), crate::native::LOG_EVERY) {
+                            tracing::info!("[ZALI][WIN] media screen sfu stream={stream} {text}{}", crate::native::skipped_note(skipped));
+                        }
+                    }
+                    "closed" | "connected" => tracing::info!("[ZALI][WIN] media screen sfu stream={stream} {text}"),
                     _ => {}
                 }
                 events.emit(json!({ "event": "sfu", "stream": stream, "sfu": ev }));

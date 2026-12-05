@@ -55,9 +55,13 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
 
       - uses: ./.github/actions/rust-cache
         with:
@@ -79,7 +83,7 @@ jobs:
       # CI не имеет локального сертификата «ZaliMessenger Local», бандл подписан
       # ad-hoc: уведомления в таком билде не заработают, для публикации
       # macOS-релиз по-прежнему собирается на Mac разработчика.
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           path: ${{ steps.pkg.outputs.file }}
           archive: false
@@ -90,10 +94,13 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
           targets: x86_64-pc-windows-msvc
 
       # ~/.cargo/registry, ~/.cargo/git и apps/windows/target по ключу Cargo.lock —
@@ -107,7 +114,7 @@ jobs:
           workspaces: "apps/windows -> target"
           key: release
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.x"
 
@@ -124,7 +131,7 @@ jobs:
           cp dist/windows/ZaliMessenger.exe "dist/windows/ZaliMessenger-$VER.exe"
           echo "exe=dist/windows/ZaliMessenger-$VER.exe" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           path: ${{ steps.pkg.outputs.exe }}
           archive: false
@@ -138,7 +145,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       # Inno Setup предустановлен на раннере, но не лежит в PATH.
       - name: Build online installer
@@ -149,7 +158,7 @@ jobs:
           $env:PATH = "$inno;$env:PATH"
           .\scripts\build_windows_app.ps1 -OnlineInstallerOnly
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           path: dist/windows/installer/ZaliMessengerOnlineSetup.exe
           archive: false
@@ -160,16 +169,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       # gradle-daemon-jvm.properties требует JetBrains JDK 21.
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: jetbrains
           java-version: "21"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           targets: aarch64-linux-android,x86_64-linux-android
 
       - uses: ./.github/actions/rust-cache
@@ -188,7 +200,7 @@ jobs:
       - name: Build Rust core for Android
         run: ./apps/android/build_android_core.sh
 
-      - uses: gradle/actions/setup-gradle@v6
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
 
       - name: Assemble APK
         working-directory: apps/android
@@ -204,7 +216,7 @@ jobs:
           cp apps/android/app/build/outputs/apk/debug/app-debug.apk "ZaliMessenger-$VER.apk"
           echo "file=ZaliMessenger-$VER.apk" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           path: ${{ steps.pkg.outputs.file }}
           archive: false
@@ -218,10 +230,13 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
 
       - uses: ./.github/actions/rust-cache
@@ -257,10 +272,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
           targets: wasm32-unknown-unknown
 
       - uses: ./.github/actions/rust-cache

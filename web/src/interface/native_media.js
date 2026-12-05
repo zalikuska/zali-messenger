@@ -628,19 +628,19 @@ ZaliMixin(ZaliInterface, class {
                 stream,
                 ...pick(['device', 'reference', 'reference_status', 'aec', 'ns', 'agc', 'erle_db', 'delay_ms', 'speech_ratio',
                     'input_dbfs', 'output_dbfs', 'ns_attenuation_db', 'ns_input_gain_db', 'gate_closed_ratio', 'gate_depth_db', 'raw_peak_dbfs']),
-            });
+            }, 'INFO', { everyMs: 60000 });
             this.voiceDiag?.('mic-processing-native-2', {
                 stream,
                 ...pick(['noise_in_dbfs', 'noise_out_dbfs', 'noise_final_dbfs', 'echo_return_loss_db', 'ref_lag_ms', 'hold_ms',
                     'ref_zero_frames', 'ref_forced_frames', 'ref_late_dropped', 'echo_lag_ms', 'echo_corr', 'ref_bias_ms', 'clipped_frames', 'capture', 'device_rate', 'source']),
                 ...this.nativeMediaPageCounters(entry),
-            });
+            }, 'INFO', { everyMs: 60000 });
         } else if (event === 'stats' && payload.video) {
             // Оболочка: кадры, кбит/с, пропуски (затор), повторы неподвижного экрана;
             // страница: сколько кадров дошло и сколько раз пересобирался декодер.
             const v = payload.video;
             const level = (Number(v.dropped) > 0 || (entry && entry.pageFramesWindow === 0)) ? 'WARN' : 'INFO';
-            this.voiceDiag?.('native-video-stats', { stream, ...v, ...this.nativeMediaPageCounters(entry) }, level);
+            this.voiceDiag?.('native-video-stats', { stream, ...v, ...this.nativeMediaPageCounters(entry) }, level, { everyMs: 60000 });
         }
     }
 

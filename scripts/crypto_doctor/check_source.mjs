@@ -92,8 +92,11 @@ record('a failed canonical lookup returns the cache, never an empty answer',
 }
 
 // Envelopes must stay device-bound and sender-checked.
+// decryptConversationKeyEnvelope — обёртка со счётом версий (stats keys); вскрывает
+// openConversationKeyEnvelopeAnyVersion, и проверка устройства должна быть в ней.
 record('envelope decryption verifies the recipient device',
-    /decryptConversationKeyEnvelope[\s\S]{0,800}?recipientDeviceId[\s\S]{0,200}?identity\.deviceId/.test(src));
+    /async decryptConversationKeyEnvelope\([\s\S]{0,800}?openConversationKeyEnvelopeAnyVersion\(/.test(src)
+    && /async openConversationKeyEnvelopeAnyVersion\([\s\S]{0,800}?recipientDeviceId[\s\S]{0,200}?identity\.deviceId/.test(src));
 
 // No weak randomness anywhere near key material.
 // Word-boundary matching on purpose: a substring rule flagged `native-` for

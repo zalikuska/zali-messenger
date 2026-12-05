@@ -635,7 +635,7 @@ ZaliMixin(ZaliInterface, class {
             return promoted;
         }
         await this.requestKeyRepublish(scoped, { reason });
-        await this.syncIncomingKeyEnvelopes({ reason: `reconcile:${reason}`, triggerRefresh: false });
+        await this.syncIncomingKeyEnvelopes({ reason: `reconcile:${reason}`, triggerRefresh: false, force: true });
         const afterSync = await this.promoteCanonicalConversationKey(scoped, claim.keyId, { reason: `${reason}:afterSync` });
         if (afterSync) {
             this.clearStaleCanonical(scoped);

@@ -83,6 +83,23 @@ ZaliMixin(ZaliInterface, class {
     // Deferred out of the frame, and the whole batch shares a single canonical
     // lookup instead of repeating it per message.
     queueDecryptFailureReport(details = {}) {
+        // Сюда приходит каждая перерисовка заглушки — в журнал только впервые за сеанс
+        // на сообщение: в сводку `keys.placeholder_<причина>`, строкой — раз в минуту
+        // на разговор (какой разговор и почему не читается).
+        const seenId = String(details.messageId || details.clientId || '');
+        const seen = this._decryptFailureSeen || (this._decryptFailureSeen = new Set());
+        if (seenId && !seen.has(seenId)) {
+            if (seen.size > 5000) seen.clear();
+            seen.add(seenId);
+            const reason = this.decryptFailureReasonSlug(details.placeholderText || '');
+            this.countStat?.(`keys.placeholder_${reason}`);
+            const peer = details.sender === this.myName() ? details.receiver : details.sender;
+            const where = details.channelId ? `server=${details.serverId || ''} channel=${details.channelId}` : `peer=${peer || ''}`;
+            const skipped = this.logEvery?.(`decrypt-placeholder:${where}`, 60000);
+            if (skipped !== null && skipped !== undefined) {
+                this.trace(`decrypt placeholder failed reason=${reason} ${where} msg=${seenId}${skipped ? ` (+${skipped} в этом разговоре за минуту)` : ''}`);
+            }
+        }
         if (!this._decryptFailureQueue) this._decryptFailureQueue = [];
         // Bounded: a very long unreadable history should cost a fixed amount of
         // telemetry, not one request per row.
@@ -243,7 +260,7 @@ ZaliMixin(ZaliInterface, class {
             // The answer arrives as envelopes; pick them up without waiting for the
             // next scheduled sync, then re-render so the message stops being a
             // placeholder.
-            await this.syncIncomingKeyEnvelopes({ reason: 'decrypt_failure', triggerRefresh: true });
+            await this.syncIncomingKeyEnvelopes({ reason: 'decrypt_failure', triggerRefresh: true, force: true });
         }
         return ok;
     }
@@ -607,18 +624,13 @@ ZaliMixin(ZaliInterface, class {
     messageIsGifOnly(msg) {
         const text = (msg.text || '').trim();
 
+        // Любое вложение — фото, видео, аудио, файл без предпросмотра — стоит само по
+        // себе, плиткой без пузыря (`media-only`), как фото. Раньше так шли только
+        // картинки, а видео и файлы оставались в пузыре-карточке: серой, если в
+        // сообщении есть медиа, или цвета обычного пузыря у одних файлов — с подписью
+        // над вложением вместо под ним (см. messageIsImageCaption).
         const attachments = this.normalizeAttachments(msg.attachments);
-        if (attachments.length > 0) {
-            if (text) return false;
-            // Stickers ride along here so a lone sticker gets the same
-            // chrome-less `media-only` treatment a lone GIF does.
-            return attachments.every(att =>
-                att.kind === 'gif' ||
-                att.kind === 'sticker' ||
-                att.mimeType === 'image/gif' ||
-                (att.mimeType || '').startsWith('image/')
-            );
-        }
+        if (attachments.length > 0) return !text;
 
         // Сообщение — одна ссылка на GIF (Tenor, KLIPY из выбора GIF, прямой .gif).
         // Раньше сюда не доходили: проверка `if (text)` выше отсекала любой текст,
@@ -637,22 +649,12 @@ ZaliMixin(ZaliInterface, class {
         return path.endsWith('.gif') || this.isTenorUrl(url) || !!this.isKlipyUrl?.(url);
     }
 
-    // A photo/gif/sticker sent with a caption: same "is every attachment
-    // image-like" test as messageIsGifOnly(), but for the text-present case that
-    // method deliberately excludes. Kept attachment-only (no Tenor/URL-preview
-    // variant) — a caption on a bare pasted link is a rarer, lower-value case not
-    // worth the extra branching.
+    // Вложения с подписью: плитки вложений сверху, подпись — отдельный пузырь под
+    // ними той же ширины (тот же тест, что messageIsGifOnly(), но с текстом).
     messageIsImageCaption(msg) {
         const text = (msg.text || '').trim();
         if (!text) return false;
-        const attachments = this.normalizeAttachments(msg.attachments);
-        if (!attachments.length) return false;
-        return attachments.every(att =>
-            att.kind === 'gif' ||
-            att.kind === 'sticker' ||
-            att.mimeType === 'image/gif' ||
-            (att.mimeType || '').startsWith('image/')
-        );
+        return this.normalizeAttachments(msg.attachments).length > 0;
     }
 
     messageSummary(msg) {
@@ -992,6 +994,11 @@ ZaliMixin(ZaliInterface, class {
         if (!msg || typeof msg !== 'object') return '';
         const reactions = Array.isArray(msg.reactions) ? msg.reactions.length : 0;
         const attachments = Array.isArray(msg.attachments) ? msg.attachments.length : 0;
+        // Байты вложения доезжают асинхронно (IndexedDB, restoreBrowserAttachmentBytes):
+        // без этого счётчика сообщение с дозаполненным фото считалось бы неизменившимся.
+        const attachmentsWithBytes = Array.isArray(msg.attachments)
+            ? msg.attachments.reduce((n, att) => n + (att && (att.dataUrl || att.data_url) ? 1 : 0), 0)
+            : 0;
         return [
             this.messageRenderKey(msg),
             String(msg.status || ''),
@@ -1005,6 +1012,7 @@ ZaliMixin(ZaliInterface, class {
             String(msg.reply || '').length,
             reactions,
             attachments,
+            attachmentsWithBytes,
             this.normalizeMyReactions(msg.myReactions).slice().sort().join(','),
         ].join(':');
     }
@@ -1133,6 +1141,16 @@ ZaliMixin(ZaliInterface, class {
             // запись из истории без статуса → 'sent' — не изменение.
             const was = msg.status === 'sending' || msg.status === 'error' || !!msg.error || !!msg.stalled
                 || (serverId && String(msg.id || '') !== serverId);
+            // Задержка отправки «нажал → сервер подтвердил»: в сводку `perf send=…`,
+            // строкой — если дольше 3 с (с пометкой, были ли повторы).
+            if (msg.status === 'sending' || msg.status === 'error' || msg.stalled) {
+                const created = this.messageTimestampValue?.(msg.timestamp) || 0;
+                const ms = created > 0 ? Date.now() - created : -1;
+                if (ms >= 0 && ms < 24 * 3600 * 1000) {
+                    this.noteDuration?.('send', ms);
+                    if (ms >= 3000) this.trace(`perf slow send ms=${ms} retried=${msg.status !== 'sending' || !!msg.stalled} client=${pendingId}`);
+                }
+            }
             msg.status = 'sent';
             delete msg.error;
             delete msg.stalled;

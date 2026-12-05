@@ -9,7 +9,7 @@ use axum::{
 };
 use sqlx::sqlite::SqlitePool;
 use std::sync::Arc;
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 const RELATIONS_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -303,7 +303,7 @@ pub(crate) async fn get_users(
     let query = query.q.unwrap_or_default().trim().to_lowercase();
     match rank_users(&state, &me, &query, 5, true).await {
         Ok(users) => {
-            info!("API get_users query={} count={}", query, users.len());
+            debug!("API get_users query={} count={}", query, users.len());
             Json(users.into_iter().map(|u| u.username).collect::<Vec<String>>()).into_response()
         }
         Err(e) => {
@@ -346,7 +346,7 @@ pub(crate) async fn get_contacts(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     AuthenticatedUser(owner): AuthenticatedUser,
 ) -> impl IntoResponse {
-    info!("API get_contacts start owner={}", owner);
+    debug!("API get_contacts start owner={}", owner);
     let explicit_contacts = match sqlx::query_scalar::<_, String>(
         "SELECT contact FROM contacts WHERE owner = ? ORDER BY contact ASC",
     )
@@ -410,7 +410,7 @@ pub(crate) async fn get_contacts(
     }
     contacts.sort();
 
-    info!(
+    debug!(
         "API get_contacts owner={} count={} contacts={}",
         owner,
         contacts.len(),

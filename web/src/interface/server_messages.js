@@ -312,6 +312,7 @@ ZaliMixin(ZaliInterface, class {
         const messages = Array.isArray(payload.messages) ? payload.messages : [];
         if (!serverId || !channelId) return;
         const queue = messages.filter(msg => msg && typeof msg === 'object');
+        const historyStartedAt = this.nowMs();
         this.trace(`loadServerHistory start server=${serverId} channel=${channelId} count=${queue.length}`);
         const key = `${serverId}:${channelId}`;
         const reconciled = [];
@@ -375,7 +376,8 @@ ZaliMixin(ZaliInterface, class {
                 this.scheduleRenderMessages();
             }
             this.scheduleFlushPendingOutbox(300);
-            this.trace(`loadServerHistory done server=${serverId} channel=${channelId} merged=${reconciled.length}`);
+            const historyMs = this.perfMeasure?.('history_server', historyStartedAt, { slowMs: 1500, details: `count=${queue.length}` }) ?? 0;
+            this.trace(`loadServerHistory done server=${serverId} channel=${channelId} merged=${reconciled.length} ms=${historyMs}`);
         };
         processBatch(0);
     }
@@ -406,7 +408,7 @@ ZaliMixin(ZaliInterface, class {
         // WS notification) so a stale self-generated key can be replaced before we
         // resolve and re-decrypt the active conversation. triggerRefresh=false
         // avoids re-entering this method.
-        await this.syncIncomingKeyEnvelopes({ reason: 'refreshAfterKey', triggerRefresh: false });
+        await this.syncIncomingKeyEnvelopes({ reason: 'refreshAfterKey', triggerRefresh: false, force: true });
         if (this.S.navMode === 'servers') {
             this.ensureServerSelection();
         } else if (!this.S.current) {

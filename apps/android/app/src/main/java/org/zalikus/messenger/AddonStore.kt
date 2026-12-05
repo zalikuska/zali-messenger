@@ -47,8 +47,18 @@ object AddonStore {
             if (segment.isEmpty()) throw Failure("пустой сегмент пути")
             if (segment == "." || segment == "..") throw Failure("сегмент «.» или «..»")
             if (!SEGMENT_RE.matches(segment)) throw Failure("недопустимые символы в пути")
+            // Как в Windows-шелле и вебе: такие имена не создать или не установить на Windows.
+            if (segment.endsWith(".")) throw Failure("имя заканчивается точкой")
+            if (isReservedWindowsName(segment)) throw Failure("имя, зарезервированное в Windows")
             segment
         }
+    }
+
+    /** CON, NUL, COM0–9, LPT0–9 — по части до первой точки, без учёта регистра. */
+    private fun isReservedWindowsName(segment: String): Boolean {
+        val stem = segment.substringBefore('.').uppercase()
+        return stem in setOf("CON", "PRN", "AUX", "NUL") ||
+            Regex("^(COM|LPT)[0-9]$").matches(stem)
     }
 
     fun handle(root: File, dict: JSONObject): JSONObject {
