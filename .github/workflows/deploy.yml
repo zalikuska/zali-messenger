@@ -1,0 +1,98 @@
+name: Deploy
+
+# Автовыкладка на прод после CI (решение владельца, 2026-12-05): когда server.yml или
+# build.yml успешно закончились на main, `scripts/deploy.py auto` выкладывает то, что они
+# собрали, — сервер, сайт msg.zalikus.org, релизы macOS/Windows/Android (если версия
+# коммита новее опубликованной). Шаг, чей workflow ещё идёт, ждёт следующего запуска;
+# сделанный — пропускается. Подробности и модель доверия — в docstring deploy.py.
+#
+# workflow_run всегда исполняет этот файл и скрипты с ветки по умолчанию, а не из
+# коммита, который собирался, — PR и чужие форки сюда не попадают (`if` ниже).
+# Ключи — только в секретах окружения `production` (ветка main): ключ подписи пакета,
+# SSH-ключ доставки, отпечаток хоста и ключ подписи релизов. Завести их —
+# scripts/deploy/ci_secrets.sh.
+on:
+  workflow_run:
+    workflows: ["Server build", "Build apps"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Коммит main (пусто — голова main)"
+        required: false
+        default: ""
+
+# Выкладки — строго по одной; новая ждёт, а не отменяет идущую.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+  attestations: read
+
+jobs:
+  deploy:
+    name: Deploy to production
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      # release_sign.py подписывает релизы через cryptography; пакет — из архива Ubuntu.
+      - name: Install cryptography
+        run: sudo apt-get install -y --no-install-recommends python3-cryptography
+
+      - name: Deploy keys
+        env:
+          DEPLOY_SIGNING_KEY: ${{ secrets.DEPLOY_SIGNING_KEY }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_TARGET: ${{ secrets.DEPLOY_TARGET }}
+          DEPLOY_PUBLIC_URL: ${{ vars.DEPLOY_PUBLIC_URL }}
+        run: |
+          for v in DEPLOY_SIGNING_KEY DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS RELEASE_SIGNING_KEY DEPLOY_HOST DEPLOY_TARGET DEPLOY_PUBLIC_URL; do
+            [ -n "${!v}" ] || { echo "::error::не задан $v в окружении production (scripts/deploy/ci_secrets.sh)"; exit 1; }
+          done
+          umask 077
+          K="$RUNNER_TEMP/zali-deploy"; mkdir -p "$K"
+          printf '%s\n' "$DEPLOY_SIGNING_KEY" > "$K/signing"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$K/ssh"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$K/known_hosts"
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$K/release.pem"
+          cat > "$K/deploy.env" <<EOF
+          ZALI_DEPLOY_HOST=$DEPLOY_HOST
+          ZALI_DEPLOY_TARGET=$DEPLOY_TARGET
+          ZALI_DEPLOY_PUBLIC_URL=$DEPLOY_PUBLIC_URL
+          ZALI_DEPLOY_SSH_KEY=$K/ssh
+          ZALI_DEPLOY_SIGN_KEY=$K/signing
+          ZALI_DEPLOY_KNOWN_HOSTS=$K/known_hosts
+          ZALI_RELEASE_SIGNING_KEY=$K/release.pem
+          EOF
+          echo "ZALI_DEPLOY_CONFIG=$K/deploy.env" >> "$GITHUB_ENV"
+
+      - name: Deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ github.event.workflow_run.head_sha || inputs.commit }}
+        run: python3 scripts/deploy.py auto ${COMMIT:+--commit "$COMMIT"}
+
+      - name: Remove keys
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/zali-deploy"

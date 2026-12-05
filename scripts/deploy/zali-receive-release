@@ -29,7 +29,10 @@
              затем POST /api/version на локальный сервер с RELEASE_ADMIN_TOKEN из env
              сервера (токен не покидает хост). Подпись релиза ключом разработчиков
              проверяет сам сервер; опубликованный файл не перезаписывается другим.
-  status   — текущая версия, выложенные сборки, здоровье сервиса.
+  site     — дерево msg.zalikus.org (scripts/build_site_dist.py → tar.gz): безопасная
+             распаковка рядом, владелец www-data, подмена каталога, `nginx -t` + reload;
+             при отказе nginx — прежний каталог обратно. Хранятся 3 прежних копии.
+  status   — текущая версия, выложенные сборки, здоровье сервиса, версия сайта.
 """
 import fcntl
 import hashlib
@@ -52,7 +55,12 @@ PRINCIPAL = "zali-deploy"
 SERVICE = "zali-server.service"
 MAX_MANIFEST = 256 * 1024
 MAX_SIGNATURE = 8 * 1024
-MAX_FILE = {"server": 300 << 20, "artifact": 600 << 20, "media": 120 << 20}
+MAX_FILE = {"server": 300 << 20, "artifact": 600 << 20, "media": 120 << 20, "site": 100 << 20}
+SITE_NAME = "msg.zalikus.org"     # каталог в /var/www, его раздаёт nginx (скилл zali-ops-deploy)
+SITE_MAX_UNPACKED = 400 << 20
+SITE_MAX_ENTRIES = 5000
+SITE_KEEP_OLD = 3
+SITE_REQUIRED = ("index.html", "web/index.html", "web/app.js", "service-worker.js")
 MAX_TOTAL = 1200 << 20
 FREE_MARGIN = 512 << 20
 MANIFEST_TTL = 15 * 60
@@ -94,6 +102,7 @@ class Paths:
         self.releases = j("srv/zali-server/releases")
         self.current = j("srv/zali-server/current")
         self.state = j("var/lib/zali-deploy")
+        self.www = j("var/www")
         self.ssh_keygen = shutil.which("ssh-keygen") if self.test else "/usr/bin/ssh-keygen"
 
 
@@ -186,7 +195,7 @@ def check_manifest(doc):
     nonce = doc.get("nonce")
     if not isinstance(nonce, str) or not NONCE.match(nonce):
         raise Refused("нет одноразового nonce")
-    if doc.get("action") not in ("server", "release", "rollback", "status"):
+    if doc.get("action") not in ("server", "release", "site", "rollback", "status"):
         raise Refused("неизвестное действие")
     files = doc.get("files", [])
     if not isinstance(files, list) or len(files) > 64:
@@ -585,6 +594,122 @@ def action_release(doc, stream, env):
     say(f"OK: опубликовано {published}")
 
 
+# ---------------------------------------------------------------------------
+# Сайт и веб-клиент (msg.zalikus.org): дерево dist/site/ одним tar.gz
+
+def site_meta_path():
+    return os.path.join(P.state, "site.json")
+
+
+def nginx(*args):
+    """`nginx -t` / `systemctl reload nginx`; в тестовом режиме — команда из окружения."""
+    if P.test:
+        cmd = os.environ.get("ZALI_RR_TEST_NGINX", "true")
+        return subprocess.run(["/bin/sh", "-c", cmd, "nginx", *args], check=False, timeout=60).returncode
+    if args == ("test",):
+        return subprocess.run(["/usr/sbin/nginx", "-t", "-q"], check=False, timeout=60).returncode
+    return subprocess.run(["/usr/bin/systemctl", "reload", "nginx"], check=False, timeout=60).returncode
+
+
+def unpack_site(archive, dest):
+    """Только обычные файлы и каталоги с относительными путями внутри dest: ни ссылок,
+    ни устройств, ни `..`, ни абсолютных имён, с потолком числа записей и объёма.
+    Проверяется до записи первого байта; затем ещё и filter='data' самого tarfile."""
+    import tarfile
+    with tarfile.open(archive, "r:gz") as tar:
+        members = tar.getmembers()
+        if not members or len(members) > SITE_MAX_ENTRIES:
+            raise Refused("site: архив пуст или в нём слишком много записей")
+        total = 0
+        for m in members:
+            name = m.name
+            while name.startswith("./"):
+                name = name[2:]
+            parts = [p for p in name.split("/") if p not in ("", ".")]
+            if name.startswith("/") or ".." in parts or "\\" in name:
+                raise Refused(f"site: недопустимый путь {m.name!r}")
+            if not (m.isreg() or m.isdir()):
+                raise Refused(f"site: {m.name!r} — не файл и не каталог")
+            total += max(0, m.size)
+        if total > SITE_MAX_UNPACKED:
+            raise Refused("site: распакованное дерево больше допустимого")
+        tar.extractall(dest, filter="data")
+    for rel in SITE_REQUIRED:
+        if not os.path.isfile(os.path.join(dest, rel)):
+            raise Refused(f"site: в дереве нет {rel} — это не сборка build_site_dist.py")
+
+
+def fix_site_owner(root):
+    for folder, dirs, files in os.walk(root):
+        os.chmod(folder, 0o755)
+        for f in files:
+            os.chmod(os.path.join(folder, f), 0o644)
+        if not P.test:
+            shutil.chown(folder, "www-data", "www-data")
+            for f in files:
+                shutil.chown(os.path.join(folder, f), "www-data", "www-data")
+
+
+def prune_old_sites():
+    prefix = SITE_NAME + ".old-"
+    old = sorted((n for n in os.listdir(P.www) if n.startswith(prefix)),
+                 key=lambda n: os.path.getmtime(os.path.join(P.www, n)), reverse=True)
+    for name in old[SITE_KEEP_OLD:]:
+        shutil.rmtree(os.path.join(P.www, name), ignore_errors=True)
+
+
+def action_site(doc, stream):
+    site = doc.get("site") or {}
+    files = doc["files"]
+    if len(files) != 1 or files[0]["kind"] != "site":
+        raise Refused("site: ровно один файл вида site (tar.gz дерева dist/site)")
+    entry = files[0]
+    commit = str(site.get("commit", ""))
+    version = str(site.get("version", ""))
+    if not COMMIT.match(commit) or not SERVER_VERSION.match(version):
+        raise Refused("site: нужны version и commit")
+    try:
+        with open(site_meta_path(), encoding="utf-8") as f:
+            if json.load(f).get("sha256") == entry["sha256"] and os.path.isdir(os.path.join(P.www, SITE_NAME)):
+                say(f"OK: сайт {version} уже выложен")
+                return
+    except (OSError, ValueError):
+        pass
+    live = os.path.join(P.www, SITE_NAME)
+    if not os.path.isdir(live):
+        raise Refused(f"site: нет {live} — первую выкладку делать руками (скилл zali-ops-deploy)")
+    ensure_space(P.www, entry["size"] * 6)
+    staging = os.path.join(P.www, f".incoming-site-{doc['nonce']}")
+    fresh = os.path.join(P.www, f"{SITE_NAME}.new-{doc['nonce'][:12]}")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    old = os.path.join(P.www, f"{SITE_NAME}.old-{stamp}")
+    try:
+        receive_files(stream, files, staging)
+        os.makedirs(fresh, mode=0o755)
+        unpack_site(os.path.join(staging, entry["name"]), fresh)
+        fix_site_owner(fresh)
+        os.rename(live, old)
+        try:
+            os.rename(fresh, live)
+        except OSError:
+            os.rename(old, live)
+            raise
+        if nginx("test") != 0 or nginx("reload") != 0:
+            os.rename(live, fresh)
+            os.rename(old, live)
+            nginx("reload")
+            raise Refused("site: nginx не принял конфигурацию — прежний сайт возвращён")
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+        shutil.rmtree(fresh, ignore_errors=True)
+    with open(site_meta_path(), "w", encoding="utf-8") as f:
+        json.dump({"version": version, "commit": commit, "sha256": entry["sha256"],
+                   "deployedAt": int(time.time()), "previous": os.path.basename(old)}, f)
+    log_event({"event": "site", "version": version, "commit": commit, "previous": os.path.basename(old)})
+    prune_old_sites()
+    say(f"OK: сайт {version} ({commit[:12] or '—'}) выложен, прежний — {os.path.basename(old)}")
+
+
 def action_status(env):
     current = current_release()
     data = health(local_base(env))
@@ -594,6 +719,12 @@ def action_status(env):
     say(f"/health: {json.dumps(data, ensure_ascii=False) if data else 'НЕ ОТВЕЧАЕТ'}")
     pid = main_pid()
     say(f"Процесс: pid={pid or '—'} бинарник={running_binary(pid) or '—'}")
+    try:
+        with open(site_meta_path(), encoding="utf-8") as f:
+            site = json.load(f)
+        say(f"Сайт: версия={site.get('version', '?')} commit={site.get('commit', '') or '—'}")
+    except (OSError, ValueError):
+        say("Сайт: выложен не через приёмник")
     names = sorted((n for n in os.listdir(P.releases) if RELEASE_DIR.match(n)),
                    key=lambda n: os.path.getmtime(os.path.join(P.releases, n)), reverse=True)
     for name in names:
@@ -636,6 +767,8 @@ def main():
         action_rollback(doc, env)
     elif action == "release":
         action_release(doc, stream, env)
+    elif action == "site":
+        action_site(doc, stream)
     else:
         action_status(env)
 

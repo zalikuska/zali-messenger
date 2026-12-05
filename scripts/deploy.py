@@ -6,16 +6,25 @@
     python3 scripts/deploy.py server [--commit SHA | --run ID]   # CI-сборка (по умолчанию — origin/main)
     python3 scripts/deploy.py rollback 0.2b98-0123456789ab
     python3 scripts/deploy.py release --platform macos --version 0.2b100 --file ZaliMessenger-0.2b100.zip \\
-        [--notes "…"] [--patch-notes ops/patchnotes/0.2b100.md] [--mandatory] [--critical]
+        [--notes "…"] [--patch-notes docs/patchnotes/0.2b100.md] [--mandatory] [--critical]
+    python3 scripts/deploy.py site [--commit SHA | --run ID | --file site.tar.gz --version V]
+    python3 scripts/deploy.py auto [--commit SHA] [--dry-run DIR]   # то, что делает deploy.yml
+
+Автовыкладка (с 2026-12-05, решение владельца): `.github/workflows/deploy.yml` после
+успешных server.yml/build.yml на main зовёт `auto` — сервер, сайт msg.zalikus.org и релизы
+macOS/Windows/Android, если версия коммита новее опубликованной. Патчноут релиза —
+`docs/patchnotes/<версия>.md` (без него релиз уходит без описания).
 
 Кто чему доверяет:
-  * Бинарник сервера собирает GitHub Actions (`.github/workflows/server.yml`) и подписывает
-    attestation'ом происхождения (Sigstore). Здесь проверяется, что артефакт — из этого
-    репозитория, из этого workflow, с ветки main и нужного коммита; без attestation
-    сборка не выкладывается (`--allow-unattested` — только для прогонов до неё).
+  * Сервер, клиенты и дерево сайта собирает GitHub Actions (server.yml, build.yml) и
+    подписывает attestation'ом происхождения (Sigstore). Здесь проверяется, что артефакт —
+    из этого репозитория, из этого workflow, с ветки main и нужного коммита; без
+    attestation сборка не выкладывается (`--allow-unattested` — только для прогонов до неё).
   * Пакет (манифест с SHA-256 каждого файла, хост, срок 15 мин, одноразовый nonce)
-    подписывается ключом выкладки `ops/keys/deploy-signing-ed25519` — он есть только здесь.
-    В GitHub секретов нет: взлом репозитория или CI не даёт выложить что-либо на VPS.
+    подписывается ключом выкладки `ops/keys/deploy-signing-ed25519`. Он, ключ подписи
+    релизов и ключ доставки лежат ещё и в секретах окружения `production` GitHub (только
+    ветка main) — ради автовыкладки. Цена: взлом GitHub-аккаунта или шага CI с доступом к
+    этим секретам = подписанное обновление всем клиентам (скилл zali-ops-open-risks).
   * Отправка — SSH-ключом `ops/keys/deploy-ssh-ed25519` пользователя `deploy`, которому
     разрешена одна команда: приёмник `scripts/deploy/zali-receive-release`. Ключ доставки
     без ключа подписи бесполезен, и наоборот.
@@ -49,7 +58,10 @@ FORMAT = "zali-deploy/1"
 NAMESPACE = "zali-deploy@zalikus"
 PRINCIPAL = "zali-deploy"
 WORKFLOW = ".github/workflows/server.yml"
+BUILD_WORKFLOW = ".github/workflows/build.yml"
 ARTIFACT = "zali_server-linux-x86_64"
+PLATFORM_EXT = {"macos": "zip", "windows": "exe", "android": "apk"}
+PATCH_NOTES_DIR = ROOT / "docs" / "patchnotes"
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$")
 
 
@@ -82,6 +94,7 @@ def load_config():
         "ZALI_DEPLOY_SSH_KEY": str(OPS / "keys" / "deploy-ssh-ed25519"),
         "ZALI_DEPLOY_SIGN_KEY": str(OPS / "keys" / "deploy-signing-ed25519"),
         "ZALI_DEPLOY_KNOWN_HOSTS": str(OPS / "deploy_known_hosts"),
+        "ZALI_RELEASE_SIGNING_KEY": str(release_sign.DEFAULT_KEY),
     }
     if path.is_file():
         for raw in path.read_text(encoding="utf-8").splitlines():
@@ -150,7 +163,9 @@ def ssh_command(cfg):
             "-l", cfg["ZALI_DEPLOY_USER"], need(cfg, "ZALI_DEPLOY_HOST")]
 
 
-def deliver(cfg, doc, files, out=None):
+def deliver(cfg, doc, files, out=None, capture=False):
+    """Код возврата приёмника; с capture=True — ещё и его вывод (не печатается: в CI лог
+    публичный, а status показывает пути и процессы хоста)."""
     summary = {k: doc[k] for k in ("action", "target") if k in doc}
     print(f"Пакет: {json.dumps(summary, ensure_ascii=False)}; файлов {len(files)}, "
           f"{sum(p.stat().st_size for _, p, _ in files) / 1048576:.1f} МБ", flush=True)
@@ -159,15 +174,19 @@ def deliver(cfg, doc, files, out=None):
             for chunk in frames(cfg, doc, files):
                 f.write(chunk)
         print(f"Записан в {out}")
-        return 0
-    proc = subprocess.Popen(ssh_command(cfg), stdin=subprocess.PIPE)
+        return (0, "") if capture else 0
+    proc = subprocess.Popen(ssh_command(cfg), stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE if capture else None, text=False)
     try:
         for chunk in frames(cfg, doc, files):
             proc.stdin.write(chunk)
         proc.stdin.close()
     except BrokenPipeError:
         pass
-    return proc.wait()
+    if not capture:
+        return proc.wait()
+    text = proc.stdout.read().decode(errors="replace")
+    return proc.wait(), text
 
 
 # ---------------------------------------------------------------------------
@@ -185,20 +204,29 @@ def gh_json(*args):
     return json.loads(run(["gh", "api", *args]).stdout)
 
 
-def find_run(repo, run_id=None, commit=None):
+def origin_main_head():
+    run(["git", "-C", str(ROOT), "fetch", "-q", "origin", "main"])
+    return run(["git", "-C", str(ROOT), "rev-parse", "origin/main"]).stdout.strip()
+
+
+def find_run(repo, run_id=None, commit=None, workflow=WORKFLOW):
     if run_id:
         data = gh_json(f"repos/{repo}/actions/runs/{int(run_id)}")
     else:
-        if not commit:
-            run(["git", "-C", str(ROOT), "fetch", "-q", "origin", "main"])
-            commit = run(["git", "-C", str(ROOT), "rev-parse", "origin/main"]).stdout.strip()
-        runs = gh_json(f"repos/{repo}/actions/workflows/server.yml/runs?head_sha={commit}&status=success&per_page=5")
+        commit = commit or origin_main_head()
+        name = workflow.rsplit("/", 1)[-1]
+        runs = gh_json(f"repos/{repo}/actions/workflows/{name}/runs?head_sha={commit}&status=success&per_page=5")
         candidates = [r for r in runs.get("workflow_runs", []) if r.get("event") in ("push", "workflow_dispatch")]
         if not candidates:
-            raise Fail(f"нет успешной CI-сборки сервера для {commit[:12]} — запушьте или запустите workflow")
+            raise Fail(f"нет успешного прогона {name} для {commit[:12]} — запушьте или запустите workflow")
         data = candidates[0]
+    check_run(repo, data, workflow)
+    return data
+
+
+def check_run(repo, data, workflow):
     checks = {
-        "workflow": data.get("path", "").split("@")[0] == WORKFLOW,
+        "workflow": data.get("path", "").split("@")[0] == workflow,
         "репозиторий": data.get("repository", {}).get("full_name") == repo
         and data.get("head_repository", {}).get("full_name") == repo,
         "ветка main": data.get("head_branch") == "main",
@@ -208,7 +236,6 @@ def find_run(repo, run_id=None, commit=None):
     bad = [k for k, ok in checks.items() if not ok]
     if bad:
         raise Fail(f"прогон {data.get('id')} не годится: {', '.join(bad)}")
-    return data
 
 
 def commit_version(commit):
@@ -219,6 +246,21 @@ def commit_version(commit):
     if not m:
         raise Fail(f"не найден APP_VERSION в {commit[:12]}")
     return m.group(1)
+
+
+def is_artifact_wrapper(path, name):
+    """Zip-обёртка upload-artifact без `archive: false`. Артефакты macOS (.zip) и Android
+    (.apk) — тоже zip, но у обёртки внутри ровно один файл с именем самого артефакта."""
+    import zipfile
+    with open(path, "rb") as f:
+        if f.read(4) != b"PK\x03\x04":
+            return False
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = z.namelist()
+    except zipfile.BadZipFile:
+        return False
+    return names == [name]
 
 
 def download_artifact(repo, run_id, name, workdir):
@@ -235,8 +277,8 @@ def download_artifact(repo, run_id, name, workdir):
                               stderr=subprocess.PIPE, text=False)
     if proc.returncode:
         raise Fail(f"не скачан {name}: {proc.stderr.decode(errors='replace')[:400]}")
-    if path.read_bytes()[:4] == b"PK\x03\x04":
-        raise Fail(f"{name} пришёл zip-архивом — в workflow должен быть archive: false")
+    if is_artifact_wrapper(path, name):
+        raise Fail(f"{name} пришёл zip-обёрткой GitHub — в workflow должен быть archive: false")
     expected = (art.get("digest") or "").removeprefix("sha256:")
     if not expected or sha256_file(path) != expected:
         raise Fail(f"{name}: SHA-256 не совпадает с digest артефакта на GitHub")
@@ -251,19 +293,24 @@ def ci_server_binary(repo, data, workdir, allow_unattested):
         raise Fail("SHA-256 артефакта не совпадает с .sha256 из того же прогона")
     if binary.read_bytes()[:4] != b"\x7fELF":
         raise Fail("артефакт — не ELF")
-    attest = run(["gh", "attestation", "verify", str(binary), "-R", repo,
-                  "--signer-workflow", f"{repo}/{WORKFLOW}", "--source-ref", "refs/heads/main",
+    verify_attestation(repo, binary, WORKFLOW, data, allow_unattested)
+    return binary, digest
+
+
+def verify_attestation(repo, path, workflow, data, allow_unattested):
+    """Sigstore: файл собран этим workflow этого репозитория с main на нужном коммите."""
+    attest = run(["gh", "attestation", "verify", str(path), "-R", repo,
+                  "--signer-workflow", f"{repo}/{workflow}", "--source-ref", "refs/heads/main",
                   "--source-digest", data["head_sha"], "--deny-self-hosted-runners", "--format", "json"],
                  check=False)
     if attest.returncode == 0:
-        print(f"Происхождение подтверждено: {repo} {WORKFLOW} @ {data['head_sha'][:12]} (Sigstore)")
+        print(f"Происхождение {path.name} подтверждено: {workflow} @ {data['head_sha'][:12]} (Sigstore)")
     elif allow_unattested:
-        print("ВНИМАНИЕ: у сборки нет attestation — доверие только к метаданным прогона GitHub "
+        print(f"ВНИМАНИЕ: у {path.name} нет attestation — доверие только к метаданным прогона GitHub "
               f"(прогон {data['id']}, коммит {data['head_sha'][:12]})")
     else:
-        raise Fail("attestation не подтверждена: " + (attest.stderr or attest.stdout).strip()[:600]
+        raise Fail(f"attestation {path.name} не подтверждена: " + (attest.stderr or attest.stdout).strip()[:600]
                    + "\n(прогоны до появления attestation — только с --allow-unattested)")
-    return binary, digest
 
 
 # ---------------------------------------------------------------------------
@@ -330,6 +377,7 @@ def cmd_release(cfg, args):
         body, media = release_sign.signed_release(
             args.platform, args.version, url, file=str(artifact), notes=args.notes,
             patch_notes_path=args.patch_notes, mandatory=args.mandatory, critical=args.critical,
+            key=cfg["ZALI_RELEASE_SIGNING_KEY"],
         )
     except release_sign.ReleaseError as e:
         raise Fail(str(e))
@@ -337,6 +385,218 @@ def cmd_release(cfg, args):
     print(f"Релиз {args.platform} {args.version} → {url}"
           + (" [КРИТИЧЕСКИЙ]" if args.critical else " [обязательный]" if args.mandatory else ""))
     return deliver(cfg, manifest(cfg, "release", files, releases=[body]), files, args.out)
+
+
+def site_package(cfg, archive, version, commit):
+    if not archive.name.endswith(".tar.gz") or not SAFE_NAME.match(archive.name):
+        raise Fail(f"{archive}: нужен tar.gz дерева dist/site с безопасным именем")
+    files = [(archive.name, archive, "site")]
+    return manifest(cfg, "site", files, site={"version": version, "commit": commit}), files
+
+
+def cmd_site(cfg, args):
+    """Сайт и веб-клиент msg.zalikus.org: tar.gz из CI (build.yml, job web) или локальный."""
+    with tempfile.TemporaryDirectory(prefix="zali-deploy-") as tmp:
+        if args.file:
+            if not args.version:
+                raise Fail("--file требует --version")
+            print("ВНИМАНИЕ: локальное дерево сайта, не из CI — происхождение не проверяется")
+            archive, version, commit = Path(args.file), args.version, args.commit or ""
+        else:
+            repo = origin_repo()
+            data = find_run(repo, args.run, args.commit, BUILD_WORKFLOW)
+            commit = data["head_sha"]
+            version = args.version or commit_version(commit)
+            archive = download_artifact(repo, data["id"], f"zali-site-{version}.tar.gz", Path(tmp))
+            verify_attestation(repo, archive, BUILD_WORKFLOW, data, args.allow_unattested)
+        doc, files = site_package(cfg, archive, version, commit)
+        return deliver(cfg, doc, files, args.out)
+
+
+# ---------------------------------------------------------------------------
+# Автовыкладка после CI (.github/workflows/deploy.yml)
+
+def parse_version(text):
+    """Как compareVersions в web/src/interface/updates.js: major, minor, канал, сборка."""
+    m = re.match(r"^(\d+)\.(\d+)([abr])(\d+)(?:\.(\d+))?$", str(text or "").strip(), re.I)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), m.group(3).lower(), int(m.group(4)), int(m.group(5) or 0))
+
+
+def published_version(cfg, platform):
+    import urllib.error
+    import urllib.request
+    base = need(cfg, "ZALI_DEPLOY_PUBLIC_URL").rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{base}/api/version?platform={platform}", timeout=20) as r:
+            return json.loads(r.read().decode()).get("version") or None
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise Fail(f"/api/version?platform={platform}: HTTP {e.code}")
+    except (urllib.error.URLError, ValueError) as e:
+        raise Fail(f"/api/version?platform={platform}: {e}")
+
+
+def runs_for_commit(repo, commit):
+    """Последний push-прогон server.yml и build.yml на этом коммите; None — workflow не
+    запускался (его пути не менялись). Незавершённые не ждём: их окончание само запустит
+    deploy.yml ещё раз."""
+    found = {}
+    for workflow in (WORKFLOW, BUILD_WORKFLOW):
+        name = workflow.rsplit("/", 1)[-1]
+        listing = gh_json(f"repos/{repo}/actions/workflows/{name}/runs?head_sha={commit}&per_page=10")
+        runs = [r for r in listing.get("workflow_runs", [])
+                if r.get("event") in ("push", "workflow_dispatch") and r.get("head_branch") == "main"]
+        found[workflow] = max(runs, key=lambda r: r.get("id", 0), default=None)
+    return found
+
+
+def is_ancestor(older, newer):
+    """older == newer или предок newer. Неизвестный коммит — не предок."""
+    if not older or not newer:
+        return False
+    return run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", older, newer], check=False).returncode == 0
+
+
+def artifact_names(repo, run_id):
+    listing = gh_json(f"repos/{repo}/actions/runs/{int(run_id)}/artifacts?per_page=100")
+    return {a.get("name") for a in listing.get("artifacts", []) if not a.get("expired")}
+
+
+def status_field(text, prefix, field):
+    for line in text.splitlines():
+        if line.startswith(prefix):
+            m = re.search(rf"\b{field}=(\S+)", line)
+            return m.group(1) if m else ""
+    return ""
+
+
+def patch_notes_for(version):
+    path = PATCH_NOTES_DIR / f"{version}.md"
+    if not path.is_file():
+        return None, ""
+    first = next((line[2:].strip() for line in path.read_text(encoding="utf-8").splitlines()
+                  if line.startswith(("- ", "* "))), "")
+    return path, re.sub(r"\*\*(.+?)\*\*", r"\1", first)[:300]
+
+
+def cmd_auto(cfg, args):
+    """Всё, что собрал CI для коммита main, — на прод по порядку: сервер, сайт, релизы
+    клиентов. deploy.yml зовёт это после КАЖДОГО из server.yml/build.yml, поэтому шаг,
+    чей прогон ещё идёт, просто откладывается до следующего вызова, а сделанный —
+    пропускается. Старый коммит не выкладывается поверх более нового (сверка по истории
+    main); релиз платформы публикуется, только если версия коммита новее опубликованной."""
+    repo = origin_repo()
+    head = origin_main_head()
+    commit = run(["git", "-C", str(ROOT), "rev-parse", args.commit or head]).stdout.strip()
+    if not is_ancestor(commit, head):
+        raise Fail(f"{commit[:12]} не в истории origin/main")
+    version = commit_version(commit)
+    print(f"Автовыкладка {version} @ {commit[:12]} (голова main {head[:12]})", flush=True)
+    runs = runs_for_commit(repo, commit)
+    outdir = Path(args.dry_run) if args.dry_run else None
+    if outdir:
+        outdir.mkdir(parents=True, exist_ok=True)
+        print(f"ПРОБНЫЙ ПРОГОН: пакеты пишутся в {outdir}, на сервер уходит только status")
+    out = (lambda name: str(outdir / name)) if outdir else (lambda name: None)
+    rc, status = deliver(cfg, manifest(cfg, "status"), [], capture=True)
+    if rc:
+        raise Fail("приёмник не ответил на status: " + status.strip()[-300:])
+    print(f"На проде: сервер {status_field(status, 'Текущая сборка:', 'версия') or '?'} "
+          f"({status_field(status, 'Текущая сборка:', 'commit')[:12] or '—'}), "
+          f"сайт {status_field(status, 'Сайт:', 'версия') or '?'} "
+          f"({status_field(status, 'Сайт:', 'commit')[:12] or '—'})", flush=True)
+
+    with tempfile.TemporaryDirectory(prefix="zali-deploy-") as tmp:
+        workdir = Path(tmp)
+        server_run = runs[WORKFLOW]
+        if server_run:
+            if server_run.get("status") != "completed":
+                print(f"Сборка сервера {server_run['id']} ещё идёт — выложу всё после неё")
+                return 0
+            if server_run.get("conclusion") != "success":
+                raise Fail(f"сборка сервера {server_run['id']}: {server_run.get('conclusion')} — ничего не выкладываю")
+            check_run(repo, server_run, WORKFLOW)
+            deployed = status_field(status, "Текущая сборка:", "commit")
+            if is_ancestor(commit, deployed):
+                print(f"Сервер уже на {deployed[:12]} — этот коммит или новее")
+            else:
+                binary, _ = ci_server_binary(repo, server_run, workdir, args.allow_unattested)
+                files = [("zali_server", binary, "server")]
+                doc = manifest(cfg, "server", files, server={
+                    "version": version, "commit": commit, "source": f"ci-run {server_run['id']}"})
+                if deliver(cfg, doc, files, out("server.pkg")):
+                    raise Fail("сервер не выложен — сайт и релизы не трогаю")
+        else:
+            print("server.yml для этого коммита не запускался — сервер не менялся")
+
+        build_run = runs[BUILD_WORKFLOW]
+        if not build_run:
+            print("build.yml для этого коммита не запускался — клиенты не менялись")
+            return 0
+        if build_run.get("status") != "completed":
+            print(f"Сборка клиентов {build_run['id']} ещё идёт — сайт и релизы после неё")
+            return 0
+        if build_run.get("conclusion") == "cancelled":
+            print(f"Сборка клиентов {build_run['id']} отменена (пришёл новый коммит) — пропускаю")
+            return 0
+        if build_run.get("conclusion") != "success":
+            raise Fail(f"сборка клиентов {build_run['id']}: {build_run.get('conclusion')} — сайт и релизы не выкладываю")
+        check_run(repo, build_run, BUILD_WORKFLOW)
+        names = artifact_names(repo, build_run["id"])
+
+        site_name = f"zali-site-{version}.tar.gz"
+        deployed = status_field(status, "Сайт:", "commit")
+        if is_ancestor(commit, deployed):
+            print(f"Сайт уже на {deployed[:12]} — этот коммит или новее")
+        elif site_name not in names:
+            print(f"ВНИМАНИЕ: в прогоне {build_run['id']} нет {site_name} — сайт не выкладываю")
+        else:
+            archive = download_artifact(repo, build_run["id"], site_name, workdir)
+            verify_attestation(repo, archive, BUILD_WORKFLOW, build_run, args.allow_unattested)
+            doc, files = site_package(cfg, archive, version, commit)
+            if deliver(cfg, doc, files, out("site.pkg")):
+                raise Fail("сайт не выложен — релизы не публикую")
+
+        notes_path, notes = patch_notes_for(version)
+        base = need(cfg, "ZALI_DEPLOY_PUBLIC_URL").rstrip("/")
+        bodies, files, media_seen = [], [], set()
+        for platform, ext in PLATFORM_EXT.items():
+            current = published_version(cfg, platform)
+            if current and parse_version(current) and parse_version(current) >= parse_version(version):
+                print(f"{platform}: опубликована {current} — {version} не новее, пропускаю")
+                continue
+            name = f"ZaliMessenger-{version}.{ext}"
+            if name not in names:
+                unsigned = f"ZaliMessenger-{version}-unsigned.{ext}"
+                why = "собрана без ключа подписи (секрет не задан)" if unsigned in names else "артефакта нет"
+                print(f"ВНИМАНИЕ: {platform}: {name} — {why}, не публикую")
+                continue
+            path = download_artifact(repo, build_run["id"], name, workdir)
+            verify_attestation(repo, path, BUILD_WORKFLOW, build_run, args.allow_unattested)
+            try:
+                body, media = release_sign.signed_release(
+                    platform, version, f"{base}/releases/{name}", file=str(path), notes=notes,
+                    patch_notes_path=str(notes_path) if notes_path else None,
+                    key=cfg["ZALI_RELEASE_SIGNING_KEY"],
+                )
+            except release_sign.ReleaseError as e:
+                raise Fail(str(e))
+            bodies.append(body)
+            files.append((name, path, "artifact"))
+            for m in media:
+                if m.name not in media_seen:
+                    media_seen.add(m.name)
+                    files.append((m.name, m, "media"))
+            print(f"{platform}: {current or '—'} → {version}")
+        if not bodies:
+            print("Релизы: публиковать нечего")
+            return 0
+        if not notes_path:
+            print(f"ВНИМАНИЕ: нет {PATCH_NOTES_DIR.relative_to(ROOT)}/{version}.md — релиз без патчноута")
+        return deliver(cfg, manifest(cfg, "release", files, releases=bodies), files, out("release.pkg"))
 
 
 def main():
@@ -362,10 +622,20 @@ def main():
     p.add_argument("--mandatory", action="store_true")
     p.add_argument("--critical", action="store_true")
     p.add_argument("--url-base", help="база ссылки (по умолчанию ZALI_DEPLOY_PUBLIC_URL)")
+    p = sub.add_parser("site", help="выложить сайт и веб-клиент msg.zalikus.org")
+    p.add_argument("--commit", help="коммит main, чья CI-сборка выкладывается (по умолчанию origin/main)")
+    p.add_argument("--run", help="id прогона build.yml")
+    p.add_argument("--version", help="версия (по умолчанию APP_VERSION этого коммита)")
+    p.add_argument("--allow-unattested", action="store_true", help="прогон без attestation")
+    p.add_argument("--file", help="локальный tar.gz дерева dist/site вместо CI")
+    p = sub.add_parser("auto", help="всё, что собрал CI для коммита main: сервер, сайт, релизы")
+    p.add_argument("--commit", help="коммит main (по умолчанию голова origin/main)")
+    p.add_argument("--allow-unattested", action="store_true", help="прогоны без attestation")
+    p.add_argument("--dry-run", metavar="DIR", help="ничего не выкладывать: пакеты — в DIR")
     args = parser.parse_args()
     cfg = load_config()
     handler = {"keys": cmd_keys, "status": cmd_status, "rollback": cmd_rollback,
-               "server": cmd_server, "release": cmd_release}[args.cmd]
+               "server": cmd_server, "release": cmd_release, "site": cmd_site, "auto": cmd_auto}[args.cmd]
     try:
         return handler(cfg, args)
     except Fail as e:
