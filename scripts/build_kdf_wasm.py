@@ -37,10 +37,15 @@ def main() -> int:
         cwd=CRATE, check=True,
     )
     with open(WASM, "rb") as f:
-        text = render(f.read())
+        data_of_build = f.read()
+    text = render(data_of_build)
     if "--check" in sys.argv:
         current = open(OUT, encoding="utf-8").read() if os.path.exists(OUT) else ""
         if current != text:
+            # Диагностика: какой sha у этой сборки и какой закоммичен (разные rustc/хост дают
+            # разные байты — по этим строкам видно, что именно разошлось).
+            print(f"собрано: sha256={hashlib.sha256(data_of_build).hexdigest()} size={len(data_of_build)}", file=sys.stderr)
+            print(f"закоммичено: {current.splitlines()[2] if len(current.splitlines()) > 2 else '—'}", file=sys.stderr)
             print("pq_kdf_wasm.js устарел: python3 scripts/build_kdf_wasm.py", file=sys.stderr)
             return 1
         print("pq_kdf_wasm.js совпадает со сборкой")
