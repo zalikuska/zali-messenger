@@ -33,6 +33,14 @@ jobs:
         with:
           node-version: 24
 
+      # crypto-doctor собирает WASM-модуль (scripts/build_kdf_wasm.py). На ubuntu-latest
+      # rustup есть, а таргета wasm32-unknown-unknown нет: без std cargo падает на «can't find
+      # crate for core». Ставим его явно, как в build.yml.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
       - name: Docs and versions are consistent
         run: python3 scripts/check_docs.py
 
