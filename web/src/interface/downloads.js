@@ -245,7 +245,7 @@ ZaliMixin(ZaliInterface, class {
         }, ZALI_DOWNLOAD_TIMEOUT_MS);
         const data = res?.data || {};
         const url = String(data.url || '');
-        if (!url.startsWith('/media/')) {
+        if (!ZaliInterface.NATIVE_PLAYBACK_URL.test(url)) {
             throw new Error('Видео не открылось');
         }
         const attachment = this.normalizeAttachment({
@@ -256,7 +256,8 @@ ZaliMixin(ZaliInterface, class {
             dataUrl: url,
         });
         const holder = document.createElement('template');
-        holder.innerHTML = this.renderAttachmentPreview(attachment).trim();
+        // trustedRemote: адрес — из нативного кеша, а не из сообщения (на Android это https-хост).
+        holder.innerHTML = this.renderAttachmentPreview(attachment, false, { trustedRemote: true }).trim();
         const node = holder.content.firstElementChild;
         if (!node) return false;
         if (card.isConnected) card.replaceWith(node);

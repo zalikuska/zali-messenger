@@ -750,6 +750,7 @@ class MainActivity : ComponentActivity() {
                                     return true
                                 }
 
+                                // Видео из сообщения (MediaPlayback.intercept) — тот же перехват, с Range.
                                 // Превью и оригиналы галереи (MediaGallery.intercept):
                                 // https://zali-gallery.invalid/<token>/… — в сеть не уходит.
                                 override fun shouldInterceptRequest(
@@ -758,6 +759,7 @@ class MainActivity : ComponentActivity() {
                                 ): WebResourceResponse? {
                                     val url = request.url ?: return null
                                     return bridge?.mediaGallery?.intercept(url)
+                                        ?: bridge?.mediaPlayback?.intercept(url, request.requestHeaders["Range"])
                                 }
 
                                 override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {

@@ -808,6 +808,8 @@ ZaliMixin(ZaliInterface, class {
     safeAttachmentUrl(url) {
         const value = String(url || '').trim();
         if (!value) return '';
+        // Видео из сообщения, открытое оболочкой (режим play): адрес отдаёт только нативный кеш.
+        if (ZaliInterface.NATIVE_PLAYBACK_URL.test(value)) return value;
         if (/^(data|blob):/i.test(value)) return value;
         try {
             const parsed = new URL(value, window.location.href);
@@ -1068,6 +1070,9 @@ ZaliInterface.FILE_ICON_NUDGE = { pdf: [0, -0.2], doc: [0, -0.2], zali: [0, -0.2
 ZaliInterface.MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 ZaliInterface.UPLOAD_ENVELOPE_RESERVE_BYTES = 1024 * 1024;
 ZaliInterface.PHONE_INLINE_ATTACHMENT_MAX_BYTES = 16 * 1024 * 1024; // = INLINE_ATTACHMENT_MAX_BYTES в NativeBridge.kt
+// Адреса видео из нативного кеша (playback.rs, MediaPlayback.swift, MediaPlayback.kt): токен — 32 hex.
+// Вне этих форм ответ оболочки DOWNLOAD_MESSAGE_ATTACHMENT (mode play) не принимается.
+ZaliInterface.NATIVE_PLAYBACK_URL = /^(\/media\/[0-9a-f]{32}|zali-media:\/\/media\/[0-9a-f]{32}|https:\/\/zali-media\.invalid\/[0-9a-f]{32})$/i;
 // Файлы крупнее порога уходят в оболочку кусками (STAGE_ATTACHMENT); меньшие — data:-строкой, как раньше.
 ZaliInterface.STAGE_THRESHOLD_BYTES = 4 * 1024 * 1024;
 ZaliInterface.STAGE_CHUNK_BYTES = 1024 * 1024;

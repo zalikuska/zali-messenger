@@ -185,6 +185,8 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
     // камера и ответы. Системные окна (разрешение, камера, настройки) открывает только
     // Activity — она ставит эти колбэки сразу после создания моста.
     val mediaGallery = MediaGallery(context)
+    /** Видео из сообщения, открытое в плеере (режим play, MediaPlayback.kt). */
+    val mediaPlayback = MediaPlayback(context)
     var requestGalleryAccess: ((requestId: String, permissions: Array<String>) -> Unit)? = null
     var captureGalleryPhoto: ((requestId: String) -> Unit)? = null
     var openAppSettings: (() -> Unit)? = null
@@ -417,6 +419,8 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
             // Крупные вложения не идут строкой через мост: скачивание по id сообщения и
             // отправка кусками (DOWNLOAD_MESSAGE_ATTACHMENT, STAGE_ATTACHMENT).
             downloadMessageAttachment: true,
+            // Видео из сообщения играет в приложении (режим play → zali-media.invalid, MediaPlayback.kt).
+            playMessageAttachment: true,
             stageAttachment: true,
             // Догрузка старее окна переписки по прокрутке (LOAD_OLDER_HISTORY).
             olderHistory: true,
@@ -1459,6 +1463,17 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         val wantedName = dict.optString("name", "").trim()
         val wantedSize = dict.optLong("size", -1)
         val mode = dict.optString("mode", "").trim()
+        // Видео по нажатию (режим play): уже расшифрованное открывается без новой загрузки.
+        val playKey = "$messageId|${if (archivePath.isEmpty()) wantedName else archivePath}"
+        if (mode == MediaPlayback.PLAY_MODE) {
+            mediaPlayback.existing(playKey)?.let { hit ->
+                if (requestId.isNotEmpty()) {
+                    sendNativeResponse(requestId, ok = true, data = JSONObject()
+                        .put("url", hit.url).put("name", wantedName).put("mimeType", hit.mime))
+                }
+                return
+            }
+        }
 
         val request = Request.Builder()
             .url("$apiBaseUrl/api/download/${java.net.URLEncoder.encode(messageId, "UTF-8")}")
@@ -1505,7 +1520,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
                     cryptoExecutor.execute {
                         unpackAndDeliverAttachment(
                             archiveFile, workDirName, sender, receiver, serverId, channelId,
-                            archivePath, wantedName, wantedSize, mode, requestId,
+                            archivePath, wantedName, wantedSize, mode, requestId, playKey,
                         ) { message -> fail(message) }
                     }
                 }
@@ -1516,7 +1531,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
     private fun unpackAndDeliverAttachment(
         archiveFile: File, workDirName: String, sender: String, receiver: String,
         serverId: String?, channelId: String?, archivePath: String, wantedName: String,
-        wantedSize: Long, mode: String, requestId: String, fail: (String) -> Unit,
+        wantedSize: Long, mode: String, requestId: String, playKey: String, fail: (String) -> Unit,
     ) {
         val tempDir = File(context.cacheDir, "dl-$workDirName-unpack")
         var delivered = false
@@ -1538,6 +1553,22 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
             if (!source.isFile || source.length() == 0L) return fail("Файл не найден в сообщении")
             val safeName = safeFileName(attachment.name, "bin")
             val mime = attachment.mimeType.ifEmpty { "application/octet-stream" }
+            if (mode == MediaPlayback.PLAY_MODE) {
+                // Не в «Загрузки»: файл переезжает в кеш и открывается в плеере на месте карточки.
+                val url = try {
+                    mediaPlayback.adopt(source, playKey, mime)
+                } catch (e: Exception) {
+                    return fail("Не удалось подготовить видео")
+                } finally {
+                    tempDir.deleteRecursively()
+                }
+                delivered = true
+                if (requestId.isNotEmpty()) {
+                    sendNativeResponse(requestId, ok = true, data = JSONObject()
+                        .put("url", url).put("name", safeName).put("mimeType", mime))
+                }
+                return
+            }
             delivered = true
             deliverAttachmentFile(source, safeName, mime, mode, requestId) {
                 tempDir.deleteRecursively()

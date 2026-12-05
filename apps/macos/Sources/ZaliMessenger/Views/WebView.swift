@@ -1037,6 +1037,12 @@ struct WebView {
             let mode = text("mode")
             let folder = text("folder")
             let wantedSize = (dict["size"] as? NSNumber)?.int64Value ?? -1
+            // Видео по нажатию (режим play): уже расшифрованное открывается без новой загрузки.
+            let playKey = "\(messageId)|\(archivePath.isEmpty ? wantedName : archivePath)"
+            if mode == "play", let hit = MediaPlayback.shared.existing(key: playKey) {
+                respondSave(requestId, ["ok": true, "data": ["url": hit.url, "name": wantedName, "mimeType": hit.mime]])
+                return
+            }
 
             NetworkService.shared.downloadMessage(messageId: messageId, progress: { received, total in
                 DispatchQueue.main.async {
@@ -1073,6 +1079,17 @@ struct WebView {
                           let source = NetworkService.safeAttachmentURL(tempDir: tempDir, archivePath: attachment.archivePath),
                           fm.fileExists(atPath: source.path) else {
                         return fail("Файл не найден в сообщении")
+                    }
+                    if mode == "play" {
+                        // Не сохраняем на диск: файл переезжает в кеш и открывается в плеере на месте карточки.
+                        do {
+                            let url = try MediaPlayback.shared.adopt(source: source, key: playKey, mime: attachment.mimeType)
+                            cleanup()
+                            self.respondSave(requestId, ["ok": true, "data": ["url": url, "name": attachment.name, "mimeType": attachment.mimeType]])
+                        } catch {
+                            fail("Не удалось подготовить видео")
+                        }
+                        return
                     }
                     self.presentSave(
                         filename: attachment.name,
@@ -2890,6 +2907,8 @@ struct WebView {
         // ICE-адреса за mDNS (`….local`) — прямые соединения в LAN ломаются. Приватный
         // сеттер, поэтому через responds(to:) (проверено 2026-11-12 на macOS 27).
         WebView.disableICECandidateFiltering(config.preferences)
+        // Видео из сообщения (MediaPlayback.swift): адрес zali-media://media/<токен> с диапазонами.
+        config.setURLSchemeHandler(MediaPlayback.shared, forURLScheme: MediaPlayback.scheme)
         // Нативный захват (Services/Media): мост кадров поднимается ДО user-скриптов —
         // его порт и токен уходят в window.__ZALI_MEDIA_BRIDGE.
         let media = MediaController.shared
@@ -2956,6 +2975,8 @@ struct WebView {
             "downloadAttachment": true,
             // Крупные вложения по нажатию (DOWNLOAD_MESSAGE_ATTACHMENT, downloadMessageAttachment).
             "downloadMessageAttachment": true,
+            // Видео из сообщения играет в приложении (режим play → zali-media://, MediaPlayback.swift).
+            "playMessageAttachment": true,
             // «Скачивание файлов» в настройках: выбор папки и ответ о сохранении.
             "downloadFolder": true,
             "openExternalUrl": true,

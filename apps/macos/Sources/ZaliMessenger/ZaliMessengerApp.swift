@@ -33,6 +33,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNoti
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        // Кеш видео из прошлого запуска: токены в памяти не сохраняются.
+        MediaPlayback.shared.clearCache()
         installMainMenu()
         buildWindow()
         NSApp.activate(ignoringOtherApps: true)
