@@ -33,6 +33,7 @@ pub(crate) use keyring::*;
 pub(crate) mod media;
 /// Управление из терминала по токену (CONTROL_REQUEST, scripts/zali_ctl.py).
 pub(crate) mod control;
+mod history_delta;
 mod messages;
 pub(crate) use messages::*;
 mod transport;
@@ -99,7 +100,7 @@ const BRIDGE_PROTOCOL_JSON: &str = include_str!("../../../web/bridge_protocol.js
 // `version`, which must stay strict SemVer for Cargo itself and no longer tracks
 // this value 1:1. Bump this — and the mirror in scripts/build_app.sh's
 // APP_VERSION — on every release published via POST /api/version.
-const APP_DISPLAY_VERSION: &str = "0.2b103";
+const APP_DISPLAY_VERSION: &str = "0.2b104";
 
 include!(concat!(env!("OUT_DIR"), "/bridge_protocol.rs"));
 
@@ -202,6 +203,8 @@ enum UiBusEvent {
     LoadServerHistory,
     OnSendSuccess,
     OnSendError,
+    OnSendProgress,
+    OnDownloadProgress,
     AvatarUpdated,
     SyncActiveConversation,
     UpdateEvent,
@@ -238,6 +241,8 @@ impl UiBusEvent {
             UiBusEvent::LoadServerHistory => "load_server_history",
             UiBusEvent::OnSendSuccess => "on_send_success",
             UiBusEvent::OnSendError => "on_send_error",
+            UiBusEvent::OnSendProgress => "on_send_progress",
+            UiBusEvent::OnDownloadProgress => "on_download_progress",
             UiBusEvent::AvatarUpdated => "avatar_updated",
             UiBusEvent::SyncActiveConversation => "sync_active_conversation",
             UiBusEvent::UpdateEvent => "update_event",
@@ -370,8 +375,12 @@ struct NativeCapabilities {
     /// Фон окна за светлотой темы (SET_APPEARANCE).
     appearance: bool,
     download_attachment: bool,
+    /// Крупные вложения по нажатию (DOWNLOAD_MESSAGE_ATTACHMENT): архив на диск, не строкой.
+    download_message_attachment: bool,
     open_external_url: bool,
     server_history: bool,
+    /// Догрузка старее окна переписки по прокрутке (LOAD_OLDER_HISTORY).
+    older_history: bool,
     tenor: bool,
     voice: bool,
     window_drag: bool,
@@ -447,8 +456,10 @@ impl Default for NativeCapabilities {
             save_style: true,
             appearance: true,
             download_attachment: true,
+            download_message_attachment: true,
             open_external_url: true,
             server_history: true,
+            older_history: true,
             tenor: true,
             voice: true,
             window_drag: true,
@@ -1307,6 +1318,70 @@ pub fn handle_ipc_message(
                 let _ = proxy.send_event(AppEvent::SetWindowBackground(rgb));
             }
         }
+        BridgeProtocolMessageType::DownloadMessageAttachment => {
+            let text = |name: &str| payload.get(name).and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let request = messages::AttachmentRequest {
+                message_id: text("messageId"),
+                request_id: text("requestId"),
+                archive_path: text("archivePath"),
+                name: text("name"),
+                size: payload.get("size").and_then(Value::as_i64).unwrap_or(-1),
+                mode: text("mode"),
+                folder: text("folder"),
+            };
+            if request.message_id.is_empty() {
+                if !request.request_id.is_empty() {
+                    dispatch_ui_event(
+                        &proxy,
+                        UiBusEvent::NativeResponse,
+                        json!({ "requestId": request.request_id, "ok": false, "error": "Не указано сообщение" }),
+                    );
+                }
+                return;
+            }
+            let sender = text("sender");
+            let receiver = text("receiver");
+            let server_id = text("serverId");
+            let channel_id = text("channelId");
+            let snapshot = {
+                let guard = state.lock().ok();
+                let Some(guard) = guard else {
+                    return;
+                };
+                (
+                    guard.api_base_url(),
+                    guard.auth_token.clone(),
+                    guard.current_device_id.clone(),
+                    guard.current_key.clone(),
+                    guard.conversation_keys.clone(),
+                    guard.current_username.trim().to_string(),
+                )
+            };
+            // Ключи — те же кандидаты, что у истории этой переписки (см. candidate_message_keys).
+            let record = json!({ "sender": sender, "receiver": receiver });
+            let (scope_server, scope_channel) = if !server_id.is_empty() && !channel_id.is_empty() {
+                (Some(server_id.as_str()), Some(channel_id.as_str()))
+            } else {
+                (None, None)
+            };
+            let keys = candidate_message_keys(
+                &snapshot.3,
+                &snapshot.4,
+                &snapshot.5,
+                &record,
+                scope_server,
+                scope_channel,
+            );
+            let session = ApiSession {
+                api_base_url: snapshot.0,
+                auth_token: snapshot.1,
+                device_id: snapshot.2,
+            };
+            let proxy = proxy.clone();
+            runtime.spawn(async move {
+                messages::download_message_attachment(session, keys, request, proxy).await;
+            });
+        }
         BridgeProtocolMessageType::DownloadAttachment => {
             let data_url = payload
                 .get("dataUrl")
@@ -2029,6 +2104,49 @@ pub fn handle_ipc_message(
                 }
             });
         }
+        BridgeProtocolMessageType::LoadOlderHistory => {
+            let read = |name: &str| {
+                payload
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            };
+            let limit = messages::history_limit(&payload);
+            let request_id = read("requestId");
+            let history_page = read("historyPage");
+            let server_id = read("serverId");
+            let channel_id = read("channelId");
+            let peer = read("peer");
+            let target = if !server_id.is_empty() && !channel_id.is_empty() {
+                messages::OlderTarget::Channel { server_id, channel_id }
+            } else if !peer.is_empty() {
+                messages::OlderTarget::Direct { peer }
+            } else {
+                trace("LOAD_OLDER_HISTORY skipped: no peer or channel");
+                messages::respond_older(&proxy, &request_id, false, 0);
+                return;
+            };
+            if let Ok(guard) = state.lock() {
+                let snapshot = (
+                    guard.api_base_url(),
+                    guard.auth_token.clone(),
+                    guard.current_device_id.clone(),
+                    guard.current_key.clone(),
+                    guard.conversation_keys.clone(),
+                    guard.current_username.trim().to_string(),
+                );
+                let proxy = proxy.clone();
+                runtime.spawn(async move {
+                    messages::load_older_history(
+                        snapshot.0, snapshot.1, snapshot.2, target, snapshot.3, snapshot.4,
+                        snapshot.5, history_page, request_id, limit, proxy,
+                    )
+                    .await;
+                });
+            }
+        }
         BridgeProtocolMessageType::LoadServerHistory => {
             let server_id = payload
                 .get("serverId")
@@ -2050,6 +2168,13 @@ pub fn handle_ipc_message(
                 .unwrap_or("")
                 .trim()
                 .to_string();
+            let history_page = payload
+                .get("historyPage")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let history_limit = messages::history_limit(&payload);
 
             if server_id.is_empty() || channel_id.is_empty() {
                 trace("LOAD_SERVER_HISTORY skipped: empty serverId/channelId");
@@ -2086,7 +2211,7 @@ pub fn handle_ipc_message(
             runtime.spawn(async move {
                 refresh_server_history(
                     snapshot.0, snapshot.1, snapshot.3, server_id, channel_id, snapshot.2,
-                    snapshot.4, proxy,
+                    snapshot.4, history_page, history_limit, proxy,
                 )
                 .await;
             });
@@ -2334,6 +2459,13 @@ pub fn handle_ipc_message(
                     .unwrap_or("")
                     .trim()
                     .to_string();
+                let history_page = payload
+                    .get("historyPage")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let history_limit = messages::history_limit(&payload);
                 let key = if requested_key.is_empty() {
                     guard.current_key.clone()
                 } else {
@@ -2377,7 +2509,7 @@ pub fn handle_ipc_message(
                     runtime.spawn(async move {
                         refresh_direct_history(
                             snapshot.0, snapshot.1, snapshot.2, snapshot.3, snapshot.5, snapshot.6,
-                            snapshot.4, proxy,
+                            snapshot.4, history_page, history_limit, proxy,
                         )
                         .await;
                     });
@@ -2671,7 +2803,7 @@ pub fn handle_ipc_message(
                     return;
                 }
 
-                let upload_result = upload_message(
+                let upload_result = messages::upload_message_with_progress(
                     ApiSession {
                         api_base_url: snapshot.0,
                         auth_token: snapshot.1,
@@ -2686,6 +2818,7 @@ pub fn handle_ipc_message(
                         channel_id,
                         key_version,
                     },
+                    Some(messages::TransferProgress::send(proxy.clone(), client_id.clone())),
                 ).await;
 
                 match upload_result {
@@ -3004,15 +3137,13 @@ pub fn handle_ipc_message(
         BridgeProtocolMessageType::CallState
         | BridgeProtocolMessageType::ScreenRotation
         | BridgeProtocolMessageType::ClearNotifications
-        | BridgeProtocolMessageType::DownloadMessageAttachment
         | BridgeProtocolMessageType::StageAttachment => {
             // Android-only: сервис переднего плана на время звонка (OngoingCallService.kt),
             // поворот экрана только для медиа на весь экран (MainActivity) и снятие
             // уведомлений открытого чата (MessageNotifier.clearConversation), скачивание и отправка
-            // крупных вложений мимо data:-URL (DOWNLOAD_MESSAGE_ATTACHMENT / STAGE_ATTACHMENT). Веб шлёт их
+            // отправки крупных вложений мимо data:-URL (STAGE_ATTACHMENT). Веб шлёт их
             // только при возможностях `callService` / `screenRotation` / `clearNotifications` /
-            // `downloadMessageAttachment` / `stageAttachment`,
-            // которых здесь нет.
+            // `stageAttachment`, которых здесь нет.
         }
     }
 }

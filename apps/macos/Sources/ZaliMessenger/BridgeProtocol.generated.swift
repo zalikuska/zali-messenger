@@ -23,6 +23,7 @@ enum BridgeProtocolMessageType: String, CaseIterable {
     case gameDetectorConfig = "GAME_DETECTOR_CONFIG"
     case installUpdateRequest = "INSTALL_UPDATE_REQUEST"
     case loadAvatarRequest = "LOAD_AVATAR_REQUEST"
+    case loadOlderHistory = "LOAD_OLDER_HISTORY"
     case loadServerHistory = "LOAD_SERVER_HISTORY"
     case maximizeWindow = "MAXIMIZE_WINDOW"
     case mediaRequest = "MEDIA_REQUEST"

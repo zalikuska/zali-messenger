@@ -529,6 +529,8 @@ class ZaliInterface {
         this.bus.registerCommand('zali_interface', E.SET_CONNECTION_STATUS || 'set_connection_status', (connected) => this.setConnectionStatus(connected));
         this.bus.registerCommand('zali_interface', E.ON_SEND_SUCCESS || 'on_send_success', (clientId) => this.onSendSuccess(clientId));
         this.bus.registerCommand('zali_interface', E.ON_SEND_ERROR || 'on_send_error', (payload) => this.onSendError(payload));
+        this.bus.registerCommand('zali_interface', E.ON_SEND_PROGRESS || 'on_send_progress', (payload) => this.onSendProgress(payload));
+        this.bus.registerCommand('zali_interface', E.ON_DOWNLOAD_PROGRESS || 'on_download_progress', (payload) => this.onDownloadProgress(payload));
         this.bus.registerCommand('zali_interface', E.REACTION_UPDATED || 'reaction_updated', (data) => this.onReactionUpdated(data));
         this.bus.registerCommand('zali_interface', E.MESSAGE_DELETED || 'message_deleted', (data) => this.onMessageDeleted(data));
         this.bus.registerCommand('zali_interface', E.MESSAGE_EDITED || 'message_edited', (data) => this.onMessageEdited(data));

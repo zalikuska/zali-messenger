@@ -32,6 +32,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.buffer
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -417,6 +418,8 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
             // отправка кусками (DOWNLOAD_MESSAGE_ATTACHMENT, STAGE_ATTACHMENT).
             downloadMessageAttachment: true,
             stageAttachment: true,
+            // Догрузка старее окна переписки по прокрутке (LOAD_OLDER_HISTORY).
+            olderHistory: true,
             // Снятие устройства с FCM-пушей при выходе (web_push.js, unregisterNativePushDevice).
             pushDevice: true,
             // Мост закрыт от вложенных фреймов (bridgeNonce + проверка верхнего
@@ -542,6 +545,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
             }
             "REFRESH_HISTORY" -> handleRefreshHistory(dict)
             "LOAD_SERVER_HISTORY" -> handleLoadServerHistory(dict)
+            "LOAD_OLDER_HISTORY" -> handleLoadOlderHistory(dict)
             "SEND_MESSAGE" -> handleSendMessage(dict)
             "EDIT_MESSAGE" -> handleEditMessage(dict)
             "UPLOAD_AVATAR_REQUEST" -> handleAvatarUploadRequest(dict, delete = false)
@@ -1236,6 +1240,28 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         return cleaned.ifEmpty { "attachment.$fallbackExtension" }
     }
 
+    /** Считает байты, уходящие в сокет: `writeTo` пишет через прозрачный приёмник, длина не меняется. */
+    private class ProgressRequestBody(
+        private val delegate: okhttp3.RequestBody,
+        private val onProgress: (sent: Long, total: Long) -> Unit,
+    ) : okhttp3.RequestBody() {
+        override fun contentType() = delegate.contentType()
+        override fun contentLength() = delegate.contentLength()
+        override fun writeTo(sink: okio.BufferedSink) {
+            val total = contentLength()
+            var sent = 0L
+            val counting = object : okio.ForwardingSink(sink) {
+                override fun write(source: okio.Buffer, byteCount: Long) {
+                    super.write(source, byteCount)
+                    sent += byteCount
+                    onProgress(sent, total)
+                }
+            }.buffer()
+            delegate.writeTo(counting)
+            counting.flush()
+        }
+    }
+
     /** Multipart upload to `/api/upload`, mirroring macOS `NetworkService.uploadMessage`. */
     private fun uploadMessage(
         sender: String, receiver: String, clientId: String, archiveFile: File,
@@ -1256,7 +1282,18 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
             archiveFile.asRequestBody("application/octet-stream".toMediaTypeOrNull())
         )
 
-        val requestBuilder = Request.Builder().url("$apiBaseUrl/api/upload").post(bodyBuilder.build())
+        // Ход отправки — событие `on_send_progress` (кольцо на иконке файла в вебе). Шаг — целый
+        // процент: иначе на быстром канале событие на каждый 8 КБ буфера OkHttp.
+        var lastPercent = -1
+        val uploadBody = ProgressRequestBody(bodyBuilder.build()) { sent, total ->
+            if (total <= 0) return@ProgressRequestBody
+            val percent = (sent * 100 / total).toInt()
+            if (percent == lastPercent) return@ProgressRequestBody
+            lastPercent = percent
+            sendBusEvent("on_send_progress", JSONObject()
+                .put("clientId", clientId).put("sent", sent).put("total", total))
+        }
+        val requestBuilder = Request.Builder().url("$apiBaseUrl/api/upload").post(uploadBody)
         if (wsAuthToken.isNotEmpty()) requestBuilder.header("Authorization", "Bearer $wsAuthToken")
         if (wsDeviceId.isNotEmpty()) requestBuilder.header("X-Zali-Device-ID", wsDeviceId)
 
@@ -1441,8 +1478,25 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
                     val archiveFile = File(context.cacheDir, "dl-$workDirName.zali")
                     try {
                         // Потоком на диск: архив бывает до 100 МБ, в куче ему не место.
+                        val total = body.contentLength()
                         body.byteStream().use { input ->
-                            archiveFile.outputStream().use { out -> input.copyTo(out) }
+                            archiveFile.outputStream().use { out ->
+                                val buffer = ByteArray(64 * 1024)
+                                var received = 0L
+                                var lastPercent = -1
+                                while (true) {
+                                    val read = input.read(buffer)
+                                    if (read < 0) break
+                                    out.write(buffer, 0, read)
+                                    received += read
+                                    if (total <= 0 || requestId.isEmpty()) continue
+                                    val percent = (received * 100 / total).toInt()
+                                    if (percent == lastPercent) continue
+                                    lastPercent = percent
+                                    sendBusEvent("on_download_progress", JSONObject()
+                                        .put("requestId", requestId).put("received", received).put("total", total))
+                                }
+                            }
                         }
                     } catch (e: IOException) {
                         archiveFile.delete()
@@ -2457,6 +2511,11 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         if (key.isNotEmpty()) currentE2eKey = key
         val peer = dict.optString("peer", "").trim()
         if (peer.isEmpty()) return
+        // Дельта истории (HistoryDelta.kt): загрузка страницы, которой уже отданы записи.
+        val historyPage = dict.optString("historyPage", "").trim()
+        syncHistoryDepthPage(historyPage)
+        // Размер окна от веба (historyWindowLimit): зажат в 10…200, по умолчанию — HISTORY_WINDOW.
+        val limit = dict.optInt("limit", HISTORY_WINDOW).coerceIn(10, 200)
         val reloadKey = "dm:$peer"
         val token = claimHistoryReload(reloadKey)
         val isCurrent = { isCurrentHistoryReload(reloadKey, token) }
@@ -2466,22 +2525,28 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
                 return@scheduleHistoryReload
             }
             val inlineArchives = takeHistoryInlineArchives(reloadKey)
-            fetchMessagesPage(peer, limit = 200, offset = 0, inlineArchives = inlineArchives, accumulated = mutableListOf()) { records, ok ->
+            fetchMessagesPage(peer, limit, offset = 0, inlineArchives = inlineArchives) { records, ok ->
                 // Superseded, or a transient fetch failure — keep whatever's already shown, don't blank it.
                 if (!isCurrent() || !ok) {
                     releaseHistoryInlineArchives(reloadKey, inlineArchives)
                     done()
                     return@fetchMessagesPage
                 }
+                recordHistoryDepth(reloadKey, records.size)
                 if (records.isEmpty()) {
                     done()
                     mainHandler.post { webView.evaluateJavascript("window.loadHistory && window.loadHistory([]);", null) }
                     return@fetchMessagesPage
                 }
-                renderHistoryRecords(records, peer, isCurrent) { rendered ->
+                val epoch = HistoryDelta.keyEpoch(currentE2eKey, currentUsername(), conversationKeys)
+                val (delta, changed) = HistoryDelta.begin(reloadKey, historyPage, epoch, records)
+                val changedRecords = changed.map { records[it] }
+                renderHistoryRecords(changedRecords, peer, isCurrent) { rendered ->
                     done()
                     settleHistoryInlineArchives(reloadKey, inlineArchives, records, rendered != null && isCurrent())
                     if (rendered == null || !isCurrent()) return@renderHistoryRecords
+                    // Отмечаем только то, что сейчас уйдёт в веб.
+                    delta.delivered(rendered.mapNotNull { it.optString("id", "").trim().ifEmpty { null } })
                     val json = JSONArray(rendered)
                     mainHandler.post { webView.evaluateJavascript("window.loadHistory && window.loadHistory($json);", null) }
                 }
@@ -2506,6 +2571,11 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         if (serverId.isEmpty() || channelId.isEmpty()) return
         val key = dict.optString("key", "").trim()
         if (key.isNotEmpty()) currentE2eKey = key
+        // Дельта истории (HistoryDelta.kt), как у личной переписки.
+        val historyPage = dict.optString("historyPage", "").trim()
+        syncHistoryDepthPage(historyPage)
+        // Размер окна от веба (historyWindowLimit): зажат в 10…200, по умолчанию — HISTORY_WINDOW.
+        val limit = dict.optInt("limit", HISTORY_WINDOW).coerceIn(10, 200)
 
         val reloadKey = "server:$serverId:$channelId"
         val token = claimHistoryReload(reloadKey)
@@ -2516,22 +2586,27 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
                 return@scheduleHistoryReload
             }
             val inlineArchives = takeHistoryInlineArchives(reloadKey)
-            fetchChannelMessagesPage(serverId, channelId, limit = 200, offset = 0, inlineArchives = inlineArchives, accumulated = mutableListOf()) { records, ok ->
+            fetchChannelMessagesPage(serverId, channelId, limit, offset = 0, inlineArchives = inlineArchives) { records, ok ->
                 // Неудача выборки не бланкует канал: пустой пуш стёр бы то, что уже видно.
                 if (!isCurrent() || !ok) {
                     releaseHistoryInlineArchives(reloadKey, inlineArchives)
                     done()
                     return@fetchChannelMessagesPage
                 }
+                recordHistoryDepth(reloadKey, records.size)
                 if (records.isEmpty()) {
                     done()
                     emitServerHistory(serverId, channelId, JSONArray())
                     return@fetchChannelMessagesPage
                 }
-                renderHistoryRecords(records, peer = "", isCurrent = isCurrent, serverId = serverId, channelId = channelId) { rendered ->
+                val epoch = HistoryDelta.keyEpoch(currentE2eKey, currentUsername(), conversationKeys)
+                val (delta, changed) = HistoryDelta.begin(reloadKey, historyPage, epoch, records)
+                val changedRecords = changed.map { records[it] }
+                renderHistoryRecords(changedRecords, peer = "", isCurrent = isCurrent, serverId = serverId, channelId = channelId) { rendered ->
                     done()
                     settleHistoryInlineArchives(reloadKey, inlineArchives, records, rendered != null && isCurrent())
                     if (rendered == null || !isCurrent()) return@renderHistoryRecords
+                    delta.delivered(rendered.mapNotNull { it.optString("id", "").trim().ifEmpty { null } })
                     emitServerHistory(serverId, channelId, JSONArray(rendered))
                 }
             }
@@ -2549,18 +2624,19 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         }
     }
 
+    /** Окно переписки канала: страница самых новых (`newest_first`), в ответе — по возрастанию времени.
+     * Старее окна — следующая страница с `offset` (LOAD_OLDER_HISTORY). Полной выгрузки больше нет. */
     private fun fetchChannelMessagesPage(
         serverId: String,
         channelId: String,
         limit: Int,
         offset: Int,
         inlineArchives: Boolean,
-        accumulated: MutableList<JSONObject>,
         completion: (List<JSONObject>, Boolean) -> Unit,
     ) {
         val base = apiBaseUrl.toHttpUrlOrNull()
         if (base == null) {
-            completion(accumulated, false)
+            completion(emptyList(), false)
             return
         }
         val url = base.newBuilder()
@@ -2568,6 +2644,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
             .addPathSegment("channels").addPathSegment(channelId).addPathSegment("messages")
             .addQueryParameter("limit", limit.toString())
             .addQueryParameter("offset", offset.toString())
+            .addQueryParameter("newest_first", "true")
             .apply { if (inlineArchives) addQueryParameter("inlineArchives", "true") }
             .build()
         val request = Request.Builder().url(url).apply {
@@ -2575,70 +2652,137 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         }.build()
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                completion(accumulated, false)
+                completion(emptyList(), false)
             }
             override fun onResponse(call: Call, response: Response) {
                 response.use {
                     if (!it.isSuccessful) {
-                        completion(accumulated, false)
+                        completion(emptyList(), false)
                         return
                     }
                     val bodyString = try { it.body?.string() } catch (e: IOException) { null }
                     val page = try { bodyString?.let { s -> JSONArray(s) } } catch (e: Exception) { null }
                     if (page == null) {
-                        completion(accumulated, false)
+                        completion(emptyList(), false)
                         return
                     }
-                    for (i in 0 until page.length()) accumulated.add(page.getJSONObject(i))
-                    if (page.length() < limit) {
-                        completion(accumulated, true)
-                    } else {
-                        fetchChannelMessagesPage(serverId, channelId, limit, offset + limit, inlineArchives, accumulated, completion)
-                    }
+                    completion(List(page.length()) { i -> page.getJSONObject(i) }.reversed(), true)
                 }
             }
         })
     }
 
-    /** `GET /api/messages/{user}?limit&offset`, same pagination as macOS's
-     * `fetchMessagesPage` — recurse while a page comes back full. */
+    /** `GET /api/messages/{user}?limit&offset&newest_first=true` — окно личной переписки, как у macOS
+     * `NetworkService.fetchMessages`: одна страница, по возрастанию времени в ответе. */
     private fun fetchMessagesPage(
         username: String,
         limit: Int,
         offset: Int,
         inlineArchives: Boolean,
-        accumulated: MutableList<JSONObject>,
         completion: (List<JSONObject>, Boolean) -> Unit,
     ) {
         val encodedUser = java.net.URLEncoder.encode(username, "UTF-8")
-        val request = Request.Builder().url("$apiBaseUrl/api/messages/$encodedUser?limit=$limit&offset=$offset${if (inlineArchives) "&inlineArchives=true" else ""}").apply {
+        val request = Request.Builder().url("$apiBaseUrl/api/messages/$encodedUser?limit=$limit&offset=$offset&newest_first=true${if (inlineArchives) "&inlineArchives=true" else ""}").apply {
             if (wsAuthToken.isNotEmpty()) header("Authorization", "Bearer $wsAuthToken")
         }.build()
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                completion(accumulated, false)
+                completion(emptyList(), false)
             }
             override fun onResponse(call: Call, response: Response) {
                 response.use {
                     if (!it.isSuccessful) {
-                        completion(accumulated, false)
+                        completion(emptyList(), false)
                         return
                     }
                     val bodyString = try { it.body?.string() } catch (e: IOException) { null }
                     val page = try { bodyString?.let { s -> JSONArray(s) } } catch (e: Exception) { null }
                     if (page == null) {
-                        completion(accumulated, false)
+                        completion(emptyList(), false)
                         return
                     }
-                    for (i in 0 until page.length()) accumulated.add(page.getJSONObject(i))
-                    if (page.length() < limit) {
-                        completion(accumulated, true)
-                    } else {
-                        fetchMessagesPage(username, limit, offset + limit, inlineArchives, accumulated, completion)
-                    }
+                    completion(List(page.length()) { i -> page.getJSONObject(i) }.reversed(), true)
                 }
             }
         })
+    }
+
+    // MARK: - Окно переписки и догрузка старее (LOAD_OLDER_HISTORY)
+    //
+    // Размер окна — как у macOS (NetworkService.historyWindowSize). Сколько самых новых строк уже
+    // отдано вебу в этой загрузке страницы, хранится в historyDepths: догрузка берёт offset отсюда.
+    // Новая страница (historyPage) — новая загрузка, счётчик сбрасывается.
+    private val historyDepths = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    @Volatile private var historyDepthPage = ""
+    private val HISTORY_WINDOW = 40
+
+    private fun syncHistoryDepthPage(page: String) {
+        if (page.isEmpty() || page == historyDepthPage) return
+        historyDepths.clear()
+        historyDepthPage = page
+    }
+
+    private fun recordHistoryDepth(scope: String, through: Int) {
+        historyDepths.merge(scope, through) { a, b -> maxOf(a, b) }
+    }
+
+    private fun handleLoadOlderHistory(dict: JSONObject) {
+        val requestId = dict.optString("requestId", "")
+        fun respond(ok: Boolean, count: Int) {
+            if (requestId.isNotEmpty()) sendNativeResponse(requestId, ok = ok, data = JSONObject().put("count", count))
+        }
+        val historyPage = dict.optString("historyPage", "").trim()
+        syncHistoryDepthPage(historyPage)
+        // Размер окна от веба (historyWindowLimit): зажат в 10…200, по умолчанию — HISTORY_WINDOW.
+        val limit = dict.optInt("limit", HISTORY_WINDOW).coerceIn(10, 200)
+        val serverId = dict.optStringOrNull("serverId", trim = true)
+        val channelId = dict.optStringOrNull("channelId", trim = true)
+        val peer = dict.optString("peer", "").trim()
+        val isChannel = !serverId.isNullOrEmpty() && !channelId.isNullOrEmpty()
+        if (!isChannel && peer.isEmpty()) return respond(false, 0)
+        val reloadKey = if (isChannel) "server:$serverId:$channelId" else "dm:$peer"
+        val offset = historyDepths[reloadKey] ?: 0
+        scheduleHistoryReload { done ->
+            val inlineArchives = takeHistoryInlineArchives(reloadKey)
+            val onPage: (List<JSONObject>, Boolean) -> Unit = onPage@{ records, ok ->
+                if (!ok) {
+                    releaseHistoryInlineArchives(reloadKey, inlineArchives)
+                    done()
+                    respond(false, 0)
+                    return@onPage
+                }
+                recordHistoryDepth(reloadKey, offset + records.size)
+                if (records.isEmpty()) {
+                    releaseHistoryInlineArchives(reloadKey, inlineArchives)
+                    done()
+                    respond(true, 0)
+                    return@onPage
+                }
+                val epoch = HistoryDelta.keyEpoch(currentE2eKey, currentUsername(), conversationKeys)
+                val (delta, changed) = HistoryDelta.begin(reloadKey, historyPage, epoch, records)
+                val changedRecords = changed.map { records[it] }
+                renderHistoryRecords(
+                    changedRecords,
+                    peer = if (isChannel) "" else peer,
+                    isCurrent = { true },
+                    serverId = if (isChannel) serverId else null,
+                    channelId = if (isChannel) channelId else null,
+                ) { rendered ->
+                    done()
+                    settleHistoryInlineArchives(reloadKey, inlineArchives, records, rendered != null)
+                    if (rendered == null) {
+                        respond(false, 0)
+                        return@renderHistoryRecords
+                    }
+                    delta.delivered(rendered.mapNotNull { it.optString("id", "").trim().ifEmpty { null } })
+                    if (isChannel) emitServerHistory(serverId!!, channelId!!, JSONArray(rendered))
+                    else mainHandler.post { webView.evaluateJavascript("window.loadHistory && window.loadHistory(${JSONArray(rendered)});", null) }
+                    respond(true, records.size)
+                }
+            }
+            if (isChannel) fetchChannelMessagesPage(serverId!!, channelId!!, limit, offset, inlineArchives, onPage)
+            else fetchMessagesPage(peer, limit, offset, inlineArchives, onPage)
+        }
     }
 
     // MARK: - Архивы в ответе истории (`inlineArchives`)

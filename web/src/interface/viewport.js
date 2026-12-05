@@ -62,6 +62,8 @@ ZaliMixin(ZaliInterface, class {
         this.messageScrollRaf = requestAnimationFrame(() => {
             this.messageScrollRaf = 0;
             this.syncJumpToBottom(box);
+            // Догрузка старее окна — только когда человек сам листает к началу (не при открытии чата).
+            if (box.scrollTop < 160 && nowMs - Number(this._msgUserScrollAt || 0) < 1500) this.maybeLoadOlderHistory();
             const msgs = this.getCurrentMessages();
             const conversationKey = this.S.navMode === 'servers'
                 ? this.currentServerChatKey()

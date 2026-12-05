@@ -2,6 +2,13 @@
 // Часть класса ZaliInterface (см. web/src/interface.js). Тела методов
 // перенесены сюда дословно; ZaliMixin копирует дескрипторы на прототип,
 // поэтому поведение и неперечисляемость методов те же, что у class-тела.
+// Окно переписки (LOAD_OLDER_HISTORY / REFRESH_HISTORY): старт, пределы и пороги «успевает».
+const HISTORY_WINDOW_START = 40;
+const HISTORY_WINDOW_MIN = 10;
+const HISTORY_WINDOW_MAX = 120;
+const HISTORY_FAST_MS = 200;
+const HISTORY_SLOW_MS = 600;
+
 ZaliMixin(ZaliInterface, class {
 
     nativeBridge() {
@@ -237,7 +244,75 @@ ZaliMixin(ZaliInterface, class {
         const bridge = this.nativeBridge();
         if (!bridge || typeof bridge.postMessage !== 'function') return false;
         if (!this.validateNativePayload(payload)) return false;
+        // Дельта истории: шелл помнит, что уже отдал этой загрузке страницы, и присылает
+        // только новое и изменённое (loadHistory). Идентификатор загрузки — один на
+        // страницу; смена аккаунта его меняет (resetHistoryPageSession).
+        if (payload && (payload.type === NativeMessageTypes.REFRESH_HISTORY
+            || payload.type === NativeMessageTypes.LOAD_SERVER_HISTORY
+            || payload.type === NativeMessageTypes.LOAD_OLDER_HISTORY)) {
+            // Размер окна — по тому, успевает ли прогрузка (historyWindowLimit): шелл отдаёт
+            // `limit` самых новых строк. Отсчёт времени — от этого запроса до отрисовки.
+            this.noteHistoryRequest(this.historyRequestKey(payload));
+            return !!bridge.postMessage({ ...payload, limit: this.historyWindowLimit(), historyPage: this.historyPageSession() });
+        }
         return !!bridge.postMessage(payload);
+    }
+
+    /** Ключ переписки для замера: `dm:<peer>` или `channel:<server>:<channel>`. */
+    historyRequestKey(payload) {
+        const serverId = String(payload?.serverId || '').trim();
+        const channelId = String(payload?.channelId || '').trim();
+        if (serverId && channelId) return `channel:${serverId}:${channelId}`;
+        return `dm:${String(payload?.peer || '').trim()}`;
+    }
+
+    /**
+     * Размер окна переписки под скорость прогрузки. Прогрузка «успевает», если от запроса до
+     * отрисовки активного чата прошло меньше HISTORY_FAST_MS — окно растёт на шаг; если дольше
+     * HISTORY_SLOW_MS — окно делится пополам. Между ними — держим. Замер ведётся только по
+     * активному чату: фоновая догрузка после обрыва не должна сжимать окно открытого.
+     */
+    historyWindowLimit() {
+        return this._historyWindowLimit || HISTORY_WINDOW_START;
+    }
+
+    noteHistoryRequest(key) {
+        if (!this._historyRequestAt) this._historyRequestAt = new Map();
+        this._historyRequestAt.set(key, performance.now());
+    }
+
+    settleHistoryRequest(key) {
+        const startedAt = this._historyRequestAt?.get(key);
+        if (startedAt == null) return;
+        this._historyRequestAt.delete(key);
+        const active = this.S.navMode === 'servers'
+            ? `channel:${String(this.S.activeServer || '')}:${String(this.S.activeChannel || '')}`
+            : `dm:${String(this.S.current || '')}`;
+        if (key !== active) return;
+        this.adaptHistoryWindow(performance.now() - startedAt);
+    }
+
+    adaptHistoryWindow(ms) {
+        const current = this.historyWindowLimit();
+        let next = current;
+        if (ms > HISTORY_SLOW_MS) next = Math.max(HISTORY_WINDOW_MIN, Math.floor(current / 2));
+        else if (ms < HISTORY_FAST_MS) next = Math.min(HISTORY_WINDOW_MAX, current + 10);
+        if (next === current) return;
+        this._historyWindowLimit = next;
+        this.trace(`historyWindow ${current}->${next} ms=${Math.round(ms)}`);
+    }
+
+    historyPageSession() {
+        if (!this._historyPageSession) {
+            this._historyPageSession = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+        }
+        return this._historyPageSession;
+    }
+
+    // Новая переписка на той же странице (смена аккаунта): шелл не должен считать уже
+    // отданное этому аккаунту. Следующий запрос истории пойдёт с новым идентификатором.
+    resetHistoryPageSession() {
+        this._historyPageSession = '';
     }
 
     validateNativePayload(payload) {

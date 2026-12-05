@@ -322,7 +322,7 @@ ZaliMixin(ZaliInterface, class {
                     // SEND_MESSAGE передаёт `sender` ровно по этой же причине.
                     sender: this.myName(),
                     reply: replyPayload,
-                    attachments: attachments.map(att => ({
+                    attachments: this.withVideoPosterEntries(attachments).map(att => ({
                         name: att.name,
                         mimeType: att.mimeType,
                         kind: att.kind,
@@ -337,7 +337,7 @@ ZaliMixin(ZaliInterface, class {
                     key: cryptoKey,
                     keyVersion,
                     reply: replyPayload,
-                    attachments,
+                    attachments: this.withVideoPosterEntries(attachments),
                 });
                 if (!ok) throw new Error('Не удалось отправить изменения');
             }

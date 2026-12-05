@@ -313,6 +313,8 @@ ZaliMixin(ZaliInterface, class {
             // Повторы загрузки предыдущего аккаунта здесь уже не нужны (см. также logout()).
             this.cancelBrowserMessageRetries?.();
             const userCachedMessages = this.loadStoredMessageCache();
+            // Шелл не должен считать отданным этому аккаунту то, что он отдал предыдущему.
+            this.resetHistoryPageSession();
             this.S.chats = userCachedMessages.chats && typeof userCachedMessages.chats === 'object'
                 ? userCachedMessages.chats
                 : {};

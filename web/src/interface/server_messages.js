@@ -377,6 +377,7 @@ ZaliMixin(ZaliInterface, class {
             }
             this.scheduleFlushPendingOutbox(300);
             const historyMs = this.perfMeasure?.('history_server', historyStartedAt, { slowMs: 1500, details: `count=${queue.length}` }) ?? 0;
+            this.settleHistoryRequest(`channel:${serverId}:${channelId}`);
             this.trace(`loadServerHistory done server=${serverId} channel=${channelId} merged=${reconciled.length} ms=${historyMs}`);
         };
         processBatch(0);

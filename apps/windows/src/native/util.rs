@@ -234,14 +234,41 @@ pub(crate) fn save_attachment(data_url: &str, filename: &str, mode: &str, folder
         return Err("Attachment payload is empty".to_string());
     }
     let safe_name = sanitize_download_name(filename, &fallback_extension);
+    let destination = attachment_destination(&safe_name, mode, folder)?;
+    fs::write(&destination, data).map_err(|e| e.to_string())?;
+    mark_downloaded_from_internet(&destination);
+    Ok(saved_attachment(destination, &safe_name))
+}
 
-    let destination = match mode {
+/// То же, что save_attachment, для файла, уже лежащего на диске (крупное вложение, которое
+/// распаковано в каталог): копия без чтения в память.
+pub(crate) fn save_attachment_file(source: &Path, filename: &str, mode: &str, folder: &str) -> Result<SavedAttachment, String> {
+    let safe_name = sanitize_download_name(filename, "bin");
+    let destination = attachment_destination(&safe_name, mode, folder)?;
+    fs::copy(source, &destination).map_err(|e| e.to_string())?;
+    mark_downloaded_from_internet(&destination);
+    Ok(saved_attachment(destination, &safe_name))
+}
+
+fn saved_attachment(destination: PathBuf, fallback_name: &str) -> SavedAttachment {
+    let name = destination
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(fallback_name)
+        .to_string();
+    let folder = destination.parent().map(Path::to_path_buf).unwrap_or_default();
+    SavedAttachment { path: destination, name, folder }
+}
+
+/// Куда класть файл: диалог, папка режима «Сразу в папку» или «Загрузки».
+fn attachment_destination(safe_name: &str, mode: &str, folder: &str) -> Result<PathBuf, String> {
+    match mode {
         "ask" => {
             let start = user_downloads_dir();
             let _ = fs::create_dir_all(&start);
-            match super::file_dialog::pick_save_path(&safe_name, &start)? {
-                Some(path) => path,
-                None => return Err("cancelled".to_string()),
+            match super::file_dialog::pick_save_path(safe_name, &start)? {
+                Some(path) => Ok(path),
+                None => Err("cancelled".to_string()),
             }
         }
         "instant" => {
@@ -256,31 +283,22 @@ pub(crate) fn save_attachment(data_url: &str, filename: &str, mode: &str, folder
                 }
                 dir
             };
-            let destination = unique_download_path(&dir, &safe_name);
+            let destination = unique_download_path(&dir, safe_name);
             if !destination.starts_with(&dir) {
                 return Err("Path traversal detected".to_string());
             }
-            destination
+            Ok(destination)
         }
         _ => {
             let dir = user_downloads_dir();
             fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let destination = unique_download_path(&dir, &safe_name);
+            let destination = unique_download_path(&dir, safe_name);
             if !destination.starts_with(&dir) {
                 return Err("Path traversal detected".to_string());
             }
-            destination
+            Ok(destination)
         }
-    };
-    fs::write(&destination, data).map_err(|e| e.to_string())?;
-    mark_downloaded_from_internet(&destination);
-    let name = destination
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(&safe_name)
-        .to_string();
-    let folder = destination.parent().map(Path::to_path_buf).unwrap_or_default();
-    Ok(SavedAttachment { path: destination, name, folder })
+    }
 }
 
 /// Mark-of-the-Web: вложение от собеседника — файл «из интернета». Без метки

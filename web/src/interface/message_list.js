@@ -39,6 +39,43 @@ ZaliMixin(ZaliInterface, class {
         return false;
     }
 
+    /**
+     * Догрузка старее окна переписки. Шелл отдаёт вебу последние 40 сообщений (окно), остальное —
+     * по LOAD_OLDER_HISTORY, когда человек листает к началу. Одна догрузка на переписку за раз;
+     * пустой ответ означает «старее ничего нет» и больше не спрашиваем. Без оболочки (браузер) — нет.
+     */
+    olderHistoryTarget() {
+        if (this.S.navMode === 'servers') {
+            const serverId = String(this.S.activeServer || '').trim();
+            const channelId = String(this.S.activeChannel || '').trim();
+            if (!serverId || !channelId) return null;
+            return { id: `channel:${serverId}:${channelId}`, fields: { serverId, channelId } };
+        }
+        const peer = String(this.S.current || '').trim();
+        return peer ? { id: `dm:${peer}`, fields: { peer } } : null;
+    }
+
+    maybeLoadOlderHistory() {
+        if (!this.nativeSupports('olderHistory')) return;
+        const target = this.olderHistoryTarget();
+        if (!target) return;
+        if (!this._olderHistory) this._olderHistory = new Map();
+        const state = this._olderHistory.get(target.id) || { loading: false, exhausted: false };
+        if (state.loading || state.exhausted) return;
+        state.loading = true;
+        this._olderHistory.set(target.id, state);
+        this.requestNativeAction({ type: NativeMessageTypes.LOAD_OLDER_HISTORY, ...target.fields }, 30 * 1000)
+            .then(payload => {
+                if ((Number(payload?.data?.count) || 0) === 0) state.exhausted = true;
+            })
+            .catch(() => {
+                this.trace(`loadOlderHistory failed key=${target.id}`);
+            })
+            .finally(() => {
+                state.loading = false;
+            });
+    }
+
     ensureConversationLoaded(peer = null) {
         const currentPeer = String(peer || this.S.current || '').trim();
         if (!currentPeer) return false;

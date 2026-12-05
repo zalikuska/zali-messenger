@@ -419,6 +419,12 @@ ZaliMixin(ZaliInterface, class {
         const processBatch = (startIndex = 0) => {
             if (isStale()) {
                 this.trace(`loadHistory stale seq=${seq} current=${this.historyLoadSeq}`);
+                // Хвост, который старый вызов не разобрал, новый вызов по тем же собеседникам
+                // не пришлёт: шелл отдаёт только изменённое (дельта, historyPage). Отдаём хвост
+                // новому вызову — повтор записи по id безвреден. Каждый вызов разбирает хотя бы
+                // одно сообщение синхронно, так что цепочка переотдач кончается.
+                const tail = queue.slice(startIndex);
+                if (tail.length) this.loadHistory(tail);
                 return;
             }
             const startedAt = performance.now();
@@ -561,6 +567,9 @@ ZaliMixin(ZaliInterface, class {
             this.scheduleFlushPendingOutbox(300);
             const historyMs = this.perfMeasure?.('history_dm', historyStartedAt, { slowMs: 1500, details: `count=${queue.length}` }) ?? 0;
             this.trace(`loadHistory done current=${this.S.current || 'none'} chats=${Object.keys(this.S.chats).length} ms=${historyMs}`);
+            // Пустая дельта (ничего не изменилось) тоже ответ: замер — по открытому чату.
+            const settled = touchedPeers.size ? [...touchedPeers].map(peer => `dm:${peer}`) : [`dm:${this.S.current || ''}`];
+            settled.forEach(key => this.settleHistoryRequest(key));
         };
         processBatch(0);
     }
@@ -763,6 +772,27 @@ ZaliMixin(ZaliInterface, class {
             this.dropPendingOutbox(payload);
         }
         this.addLogEntry({ type: 'SUCCESS', msg: 'Сообщение подтверждено сервером', ts: new Date().toLocaleTimeString() });
+    }
+
+    /**
+     * Ход отправки архива на сервер (оболочка шлёт по мере выгрузки): кольцо на иконках файлов
+     * пузыря и процент в подписи «Отправляется…». Меняем DOM напрямую — перерисовывать весь
+     * список на каждый кусок незачем.
+     */
+    onSendProgress(payload) {
+        const clientId = String(payload?.clientId || '').trim();
+        const total = Number(payload?.total) || 0;
+        const sent = Number(payload?.sent) || 0;
+        if (!clientId || total <= 0) return;
+        const ratio = Math.max(0, Math.min(1, sent / total));
+        const found = this.findMessageById(clientId);
+        if (!found?.msg || found.msg.status !== 'sending') return;
+        found.msg.uploadProgress = ratio;
+        const row = document.querySelector(`#msgs [data-message-id="${CSS.escape(clientId)}"]`);
+        if (!row) return;
+        this.setFileIconProgress(row, ratio);
+        const label = row.querySelector('.msg-state.is-pending');
+        if (label) label.firstChild && (label.firstChild.textContent = `Отправляется… ${Math.round(ratio * 100)}%`);
     }
 
     onSendError(payload) {

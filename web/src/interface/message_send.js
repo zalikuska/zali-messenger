@@ -54,7 +54,7 @@ ZaliMixin(ZaliInterface, class {
         // перевод, и квитанция подтверждает только сообщение ровно с этим id.
         const presetClientId = isSystemPost ? String(options?.clientId || '').trim() : '';
         const clientId = presetClientId || ((window.crypto && window.crypto.randomUUID) ? window.crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
-        const payloadAttachments = attachments.map(att => ({ ...att }));
+        const payloadAttachments = this.withVideoPosterEntries(attachments.map(att => ({ ...att })));
         const ts = new Date().toISOString();
         const activeMode = this.currentConversationMode();
         const isServers = activeMode === 'servers';

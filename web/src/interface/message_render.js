@@ -1099,7 +1099,8 @@ ZaliMixin(ZaliInterface, class {
                 return `<div class="msg-state is-warn" role="status">Нет связи, отправим сами`
                     + `<button type="button" class="msg-state-btn" data-msg-retry="${this.esc(id)}">Повторить сейчас</button></div>`;
             }
-            return `<div class="msg-state is-pending" role="status">Отправляется…</div>`;
+            const percent = Number.isFinite(msg.uploadProgress) ? ` ${Math.round(msg.uploadProgress * 100)}%` : '';
+            return `<div class="msg-state is-pending" role="status">Отправляется…${percent}</div>`;
         }
         return '';
     }

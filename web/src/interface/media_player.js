@@ -30,11 +30,11 @@ ZaliMixin(ZaliInterface, class {
         return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${line[name] || ''}</svg>`;
     }
 
-    renderVideoPlayer({ src, name, shellClass, shellStyle, videoClass, videoAttrs }) {
+    renderVideoPlayer({ src, name, shellClass, shellStyle, videoClass, videoAttrs, posterSrc = '' }) {
         const ic = (n) => this.mediaPlayerIcon(n);
         const fileName = name || 'video';
         return `<div class="${this.esc(shellClass)} vp" data-mp="video"${shellStyle}>
-                <video class="${this.esc(videoClass)}" data-gif-like="0" data-name="${this.esc(fileName)}" src="${this.esc(src)}"${videoAttrs} playsinline preload="metadata"></video>
+                <video class="${this.esc(videoClass)}${posterSrc ? ' is-lq' : ''}" data-gif-like="0" data-name="${this.esc(fileName)}" src="${this.esc(src)}"${posterSrc ? ` poster="${this.esc(posterSrc)}"` : ''}${videoAttrs} playsinline preload="metadata"></video>
                 <button type="button" class="vp-big" data-mp-toggle aria-label="Воспроизвести">${ic('play')}</button>
                 <span class="vp-spinner" aria-hidden="true"></span>
                 <span class="vp-badge" data-mp-badge aria-hidden="true"></span>

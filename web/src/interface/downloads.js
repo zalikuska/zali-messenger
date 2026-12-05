@@ -197,9 +197,14 @@ ZaliMixin(ZaliInterface, class {
         const previousLabel = label ? label.textContent : '';
         card.classList.add('is-loading');
         if (label) label.textContent = 'Скачивание…';
+        // Ход скачивания приходит оболочкой по requestId: кольцо — на иконке этой карточки.
+        const requestId = `dl-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 10)}`;
+        if (!this._transferCards) this._transferCards = new Map();
+        this._transferCards.set(requestId, card);
         try {
             return await this.runNativeDownload((mode, prefs) => ({
                 type: NativeMessageTypes.DOWNLOAD_MESSAGE_ATTACHMENT,
+                requestId,
                 messageId: String(msg.id),
                 sender,
                 receiver,
@@ -212,8 +217,38 @@ ZaliMixin(ZaliInterface, class {
                 folder: prefs.folder,
             }), name, card);
         } finally {
+            this._transferCards.delete(requestId);
+            this.setFileIconProgress(card, null);
             card.classList.remove('is-loading');
             if (label) label.textContent = previousLabel;
+        }
+    }
+
+    /** Ход скачивания вложения: кольцо на иконке карточки. Без известного размера кольца нет. */
+    onDownloadProgress(payload) {
+        const requestId = String(payload?.requestId || '').trim();
+        const card = this._transferCards?.get(requestId);
+        const total = Number(payload?.total) || 0;
+        if (!card || total <= 0) return;
+        const received = Number(payload?.received) || 0;
+        this.setFileIconProgress(card, Math.max(0, Math.min(1, received / total)));
+    }
+
+    /**
+     * Кольцо прогресса на иконках файла внутри `root` (карточка или строка сообщения).
+     * `ratio` — 0…1; `null` — снять кольцо. Рисуется CSS-ом у `.file-icon.is-transferring`.
+     */
+    setFileIconProgress(root, ratio) {
+        if (!root) return;
+        const icons = root.matches?.('.file-icon') ? [root] : Array.from(root.querySelectorAll('.file-icon'));
+        for (const icon of icons) {
+            if (ratio == null) {
+                icon.classList.remove('is-transferring');
+                icon.style.removeProperty('--transfer-progress');
+                continue;
+            }
+            icon.classList.add('is-transferring');
+            icon.style.setProperty('--transfer-progress', String(Math.round(ratio * 100)));
         }
     }
 });

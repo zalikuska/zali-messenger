@@ -5,6 +5,8 @@ use reqwest::multipart;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::ffi::CString;
+use std::fs;
+use std::sync::{Mutex, OnceLock};
 use std::path::{Path, PathBuf};
 use tao::event_loop::EventLoopProxy;
 use tokio_util::codec::{BytesCodec, FramedRead};
@@ -13,6 +15,8 @@ use uuid::Uuid;
 use futures_util::{stream, StreamExt};
 use zali_messenger_core::{zali_bus_dispatch, zali_bus_free_string};
 
+use crate::native::history_delta::HistoryDelta;
+use crate::native::history_delta;
 use crate::native::{
     cache_decrypted_message, cached_decrypted_message, candidate_keys_fingerprint, MessageDecryptTurn,
     candidate_message_keys, decrypt_known_to_fail, dispatch_ui_event, forget_decrypted_message,
@@ -20,6 +24,7 @@ use crate::native::{
     make_data_url, new_request_id, retry_with_backoff, sanitize_file_name,
     take_history_inline_archives, trace, ApiSession, AppEvent, UiBusEvent, UploadError,
 };
+use crate::native::util::{save_attachment_file, SavedAttachment};
 
 pub(crate) fn dispatch_core_command(address_command: &str, args: Value) -> Result<Value, String> {
     let command = CString::new(address_command).map_err(|e| e.to_string())?;
@@ -184,9 +189,70 @@ pub(crate) async fn edit_message(
     Ok(())
 }
 
-pub(crate) async fn upload_message(
+/// Куда сообщать о ходе передачи: событие шины с идентификатором и числом переданных байтов
+/// (`on_send_progress` по clientId, `on_download_progress` по requestId). Веб рисует по нему кольцо.
+#[derive(Clone)]
+pub(crate) struct TransferProgress {
+    proxy: EventLoopProxy<AppEvent>,
+    event: UiBusEvent,
+    id_field: &'static str,
+    id: String,
+    done_field: &'static str,
+}
+
+impl TransferProgress {
+    pub(crate) fn send(proxy: EventLoopProxy<AppEvent>, client_id: String) -> Self {
+        Self { proxy, event: UiBusEvent::OnSendProgress, id_field: "clientId", id: client_id, done_field: "sent" }
+    }
+
+    pub(crate) fn download(proxy: EventLoopProxy<AppEvent>, request_id: String) -> Self {
+        Self { proxy, event: UiBusEvent::OnDownloadProgress, id_field: "requestId", id: request_id, done_field: "received" }
+    }
+
+    fn report(&self, done: u64, total: u64) {
+        let mut payload = serde_json::Map::new();
+        payload.insert(self.id_field.to_string(), json!(self.id));
+        payload.insert(self.done_field.to_string(), json!(done));
+        payload.insert("total".to_string(), json!(total));
+        dispatch_ui_event(&self.proxy, self.event, Value::Object(payload));
+    }
+}
+
+/// Шаг отчёта о ходе: не чаще 1 % размера и не реже 256 КБ — кольцо не требует большего, а
+/// событие — это вызов скрипта в вебвью.
+pub(crate) fn progress_step(total: u64) -> u64 {
+    (total / 100).max(256 * 1024)
+}
+
+pub(crate) fn should_report(done: u64, last_reported: u64, total: u64) -> bool {
+    done == total || done.saturating_sub(last_reported) >= progress_step(total)
+}
+
+/// Тело отправки из файла с отчётом о ходе (чтение кусками, как и раньше).
+fn counted_upload_body(
+    file: tokio::fs::File,
+    progress: Option<TransferProgress>,
+    total: u64,
+) -> reqwest::Body {
+    let mut sent: u64 = 0;
+    let mut reported: u64 = 0;
+    let stream = FramedRead::new(file, BytesCodec::new()).map(move |chunk| {
+        if let (Ok(bytes), Some(p)) = (&chunk, &progress) {
+            sent += bytes.len() as u64;
+            if should_report(sent, reported, total) {
+                reported = sent;
+                p.report(sent, total);
+            }
+        }
+        chunk
+    });
+    reqwest::Body::wrap_stream(stream)
+}
+
+pub(crate) async fn upload_message_with_progress(
     session: ApiSession,
     message: OutgoingMessage,
+    progress: Option<TransferProgress>,
 ) -> Result<Option<String>, UploadError> {
     let ApiSession {
         api_base_url,
@@ -207,8 +273,8 @@ pub(crate) async fn upload_message(
     let file = tokio::fs::File::open(&file_url)
         .await
         .map_err(|e| UploadError::new(e.to_string()))?;
-    let file_stream = FramedRead::new(file, BytesCodec::new());
-    let file_body = reqwest::Body::wrap_stream(file_stream);
+    let total = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let file_body = counted_upload_body(file, progress, total);
     let client = http_client();
 
     let mut form = multipart::Form::new()
@@ -315,7 +381,7 @@ pub(crate) async fn fetch_messages_page(
         .map_err(|_| "cannot-be-base".to_string())?
         .push(&username);
     url.set_query(Some(&format!(
-        "limit={}&offset={}{}",
+        "limit={}&offset={}&newest_first=true{}",
         limit,
         offset,
         if inline_archives { "&inlineArchives=true" } else { "" }
@@ -344,10 +410,12 @@ pub(crate) async fn fetch_messages_page(
         return Err(format!("Fetch failed with status {}", response.status()));
     }
 
-    let messages = response
+    // Сервер отдаёт самые новые сначала; разбор и отрисовка — по возрастанию времени.
+    let mut messages = response
         .json::<Vec<Value>>()
         .await
         .map_err(|e| e.to_string())?;
+    messages.reverse();
     trace(format!(
         "fetch_messages_page success user={} count={} offset={}",
         username,
@@ -357,42 +425,38 @@ pub(crate) async fn fetch_messages_page(
     Ok(messages)
 }
 
+/// Размер окна переписки (как у macOS `NetworkService.historyWindowSize`).
+pub(crate) const HISTORY_WINDOW: i64 = 40;
+
+/// Размер окна от веба (`limit`, см. historyWindowLimit в web): зажат в 10…200, по умолчанию 40.
+pub(crate) fn history_limit(payload: &Value) -> i64 {
+    payload
+        .get("limit")
+        .and_then(Value::as_i64)
+        .unwrap_or(HISTORY_WINDOW)
+        .clamp(10, 200)
+}
+
+/// Окно личной переписки: одна страница самых новых, `offset` — сколько уже отдано. Полной выгрузки нет.
 pub(crate) async fn fetch_messages(
     api_base_url: String,
     auth_token: Option<String>,
     device_id: String,
     username: String,
     inline_archives: bool,
+    offset: i64,
+    limit: i64,
 ) -> Result<Vec<Value>, String> {
-    let mut all = Vec::new();
-    let page_size = 200_i64;
-    let mut offset = 0_i64;
-
-    loop {
-        let page = fetch_messages_page(
-            api_base_url.clone(),
-            auth_token.clone(),
-            device_id.clone(),
-            username.clone(),
-            page_size,
-            offset,
-            inline_archives,
-        )
-        .await?;
-        let count = page.len();
-        all.extend(page);
-        if (count as i64) < page_size {
-            break;
-        }
-        offset += page_size;
-    }
-
-    trace(format!(
-        "fetch_messages success user={} count={}",
+    fetch_messages_page(
+        api_base_url,
+        auth_token,
+        device_id,
         username,
-        all.len()
-    ));
-    Ok(all)
+        limit,
+        offset,
+        inline_archives,
+    )
+    .await
 }
 
 pub(crate) async fn fetch_server_messages_page(
@@ -424,7 +488,7 @@ pub(crate) async fn fetch_server_messages_page(
             .push("messages");
     }
     url.set_query(Some(&format!(
-        "limit={}&offset={}{}",
+        "limit={}&offset={}&newest_first=true{}",
         limit,
         offset,
         if inline_archives { "&inlineArchives=true" } else { "" }
@@ -454,10 +518,12 @@ pub(crate) async fn fetch_server_messages_page(
         return Err(format!("Fetch failed with status {}", response.status()));
     }
 
-    let messages = response
+    // Сервер отдаёт самые новые сначала; разбор и отрисовка — по возрастанию времени.
+    let mut messages = response
         .json::<Vec<Value>>()
         .await
         .map_err(|e| e.to_string())?;
+    messages.reverse();
     trace(format!(
         "fetch_server_messages_page success server={} channel={} count={} offset={}",
         server_id,
@@ -468,6 +534,7 @@ pub(crate) async fn fetch_server_messages_page(
     Ok(messages)
 }
 
+/// Окно переписки канала: одна страница самых новых, `offset` — сколько уже отдано.
 pub(crate) async fn fetch_server_messages(
     api_base_url: String,
     auth_token: Option<String>,
@@ -475,38 +542,20 @@ pub(crate) async fn fetch_server_messages(
     server_id: String,
     channel_id: String,
     inline_archives: bool,
+    offset: i64,
+    limit: i64,
 ) -> Result<Vec<Value>, String> {
-    let mut all = Vec::new();
-    let page_size = 200_i64;
-    let mut offset = 0_i64;
-
-    loop {
-        let page = fetch_server_messages_page(
-            api_base_url.clone(),
-            auth_token.clone(),
-            device_id.clone(),
-            server_id.clone(),
-            channel_id.clone(),
-            page_size,
-            offset,
-            inline_archives,
-        )
-        .await?;
-        let count = page.len();
-        all.extend(page);
-        if (count as i64) < page_size {
-            break;
-        }
-        offset += page_size;
-    }
-
-    trace(format!(
-        "fetch_server_messages success server={} channel={} count={}",
+    fetch_server_messages_page(
+        api_base_url,
+        auth_token,
+        device_id,
         server_id,
         channel_id,
-        all.len()
-    ));
-    Ok(all)
+        limit,
+        offset,
+        inline_archives,
+    )
+    .await
 }
 
 pub(crate) async fn download_message(
@@ -514,6 +563,17 @@ pub(crate) async fn download_message(
     auth_token: Option<String>,
     device_id: String,
     message_id: String,
+) -> Result<PathBuf, String> {
+    download_message_with_progress(api_base_url, auth_token, device_id, message_id, None).await
+}
+
+/// Скачивание архива с отчётом о ходе (`progress`), если его просят.
+pub(crate) async fn download_message_with_progress(
+    api_base_url: String,
+    auth_token: Option<String>,
+    device_id: String,
+    message_id: String,
+    progress: Option<TransferProgress>,
 ) -> Result<PathBuf, String> {
     // No trailing slash before path_segments_mut() — see fetch_messages_page's comment.
     // This one is a regression from earlier today's path_segments_mut() conversion
@@ -576,7 +636,10 @@ pub(crate) async fn download_message(
         .await
         .map_err(|e| e.to_string())?;
     const MAX_MESSAGE_FILE_BYTES: u64 = 512 * 1024 * 1024;
+    // Длина из заголовка — знаменатель кольца; без неё (чанками) кольца не будет.
+    let expected = response.content_length().unwrap_or(0);
     let mut total_written: u64 = 0;
+    let mut reported: u64 = 0;
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| e.to_string())?;
@@ -587,6 +650,12 @@ pub(crate) async fn download_message(
         tokio::io::AsyncWriteExt::write_all(&mut output, &chunk)
             .await
             .map_err(|e| e.to_string())?;
+        if let Some(p) = &progress {
+            if expected > 0 && should_report(total_written, reported, expected) {
+                reported = total_written;
+                p.report(total_written, expected);
+            }
+        }
     }
     trace(format!(
         "download_message done http_request_id={} id={} bytes={}",
@@ -719,6 +788,209 @@ pub(crate) fn decode_inline_archive(raw: &Value) -> Option<Vec<u8>> {
 
 /// `inline_archive` — байты архива, приехавшие вместе с кадром доставки или в
 /// ответе истории (`decode_inline_archive`); `None` — архив скачивается как раньше.
+/// Распаковка архива перебором ключей-кандидатов. Каждый ключ — одна попытка: расшифровка
+/// детерминирована, неверный ключ падает так же каждый раз, а ретраи только удваивали бы
+/// PBKDF2 на 210k итераций. Ошибка — последняя из попыток.
+async fn unpack_with_keys(
+    context_label: &str,
+    message_id: &str,
+    file_url: &Path,
+    temp_dir: &Path,
+    keys: &[String],
+) -> Result<Value, String> {
+    let mut last_error = String::new();
+    for key in keys {
+        // В пуле блокирующих задач: распаковка — синхронный вызов ядра с PBKDF2 на
+        // 210k итераций. Прямо в async-коде она занимала поток рантайма.
+        let archive_path = file_url.to_string_lossy().to_string();
+        let temp_dir_path = temp_dir.to_string_lossy().to_string();
+        let key = key.clone();
+        let unpack_attempt = tokio::task::spawn_blocking(move || {
+            let response = dispatch_core_command(
+                "zali_net:unpack_message",
+                json!({
+                    "archive_path": archive_path,
+                    "temp_dir": temp_dir_path,
+                    "key": key,
+                }),
+            )?;
+            if response.get("success").and_then(Value::as_bool) != Some(true) {
+                return Err(response
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Failed to unpack message")
+                    .to_string());
+            }
+            response
+                .get("data")
+                .cloned()
+                .ok_or_else(|| "Unpack response does not contain data".to_string())
+                .and_then(|data| {
+                    if let Some(error) = data.get("decryptionError").and_then(Value::as_str) {
+                        if !error.trim().is_empty() {
+                            return Err(error.to_string());
+                        }
+                    }
+                    Ok(data)
+                })
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("unpack task failed: {}", e)));
+
+        match unpack_attempt {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                trace(format!("{}_unpack_message id={} err={}", context_label, message_id, error));
+                last_error = error;
+            }
+        }
+    }
+    Err(last_error)
+}
+
+/// archivePath берётся из message.json ВНУТРИ архива собеседника — SDK его не проверяет.
+/// Только относительный путь без выхода из каталога распаковки.
+pub(crate) fn archive_path_is_safe(archive_path: &str) -> bool {
+    !archive_path.is_empty() && {
+        let p = std::path::Path::new(archive_path);
+        !p.is_absolute()
+            && p.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
+    }
+}
+
+/// Вложение крупнее этого в веб и в кучу не едет (видео, APK): только описание, байты — по
+/// нажатию (DOWNLOAD_MESSAGE_ATTACHMENT). То же, что INLINE_ATTACHMENT_MAX_BYTES на Android и macOS.
+pub(crate) const INLINE_ATTACHMENT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Запрос на скачивание одного вложения сообщения (DOWNLOAD_MESSAGE_ATTACHMENT).
+pub(crate) struct AttachmentRequest {
+    pub message_id: String,
+    pub request_id: String,
+    pub archive_path: String,
+    pub name: String,
+    pub size: i64,
+    pub mode: String,
+    pub folder: String,
+}
+
+/// Удаляет скачанный архив и каталог распаковки при выходе из функции в любом исходе.
+struct ScratchCleanup {
+    archive: PathBuf,
+    dir: PathBuf,
+}
+
+impl Drop for ScratchCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.archive);
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Крупное вложение по нажатию: архив сообщения на диск, распаковка теми же ключами, что и
+/// история, и только этот файл — в «Загрузки» (или куда велит режим). В веб байты не идут.
+pub(crate) async fn download_message_attachment(
+    session: ApiSession,
+    keys: Vec<String>,
+    request: AttachmentRequest,
+    proxy: EventLoopProxy<AppEvent>,
+) {
+    let progress = (!request.request_id.is_empty())
+        .then(|| TransferProgress::download(proxy.clone(), request.request_id.clone()));
+    let result = fetch_and_save_attachment(session, &keys, &request, progress).await;
+    if request.request_id.is_empty() {
+        if let Err(error) = &result {
+            trace(format!("DOWNLOAD_MESSAGE_ATTACHMENT failed name={} err={}", request.name, error));
+        }
+        return;
+    }
+    let response = match result {
+        Ok(saved) => {
+            trace(format!("DOWNLOAD_MESSAGE_ATTACHMENT saved name={} path={}", request.name, saved.path.display()));
+            json!({
+                "requestId": request.request_id,
+                "ok": true,
+                "data": {
+                    "path": saved.path.to_string_lossy(),
+                    "name": saved.name,
+                    "folder": saved.folder.to_string_lossy(),
+                },
+            })
+        }
+        Err(error) => {
+            trace(format!("DOWNLOAD_MESSAGE_ATTACHMENT failed name={} err={}", request.name, error));
+            json!({ "requestId": request.request_id, "ok": false, "error": error })
+        }
+    };
+    dispatch_ui_event(&proxy, UiBusEvent::NativeResponse, response);
+}
+
+async fn fetch_and_save_attachment(
+    session: ApiSession,
+    keys: &[String],
+    request: &AttachmentRequest,
+    progress: Option<TransferProgress>,
+) -> Result<SavedAttachment, String> {
+    let file_url = retry_with_backoff(
+        &format!("download_message_attachment id={}", request.message_id),
+        3,
+        || {
+            let session = session.clone();
+            let message_id = request.message_id.clone();
+            let progress = progress.clone();
+            async move {
+                download_message_with_progress(
+                    session.api_base_url,
+                    session.auth_token,
+                    session.device_id,
+                    message_id,
+                    progress,
+                )
+                .await
+            }
+        },
+    )
+    .await
+    .map_err(|error| format!("Не удалось скачать файл: {}", error))?;
+
+    let temp_dir = std::env::temp_dir().join(format!("zali-unpack-{}", Uuid::new_v4()));
+    let _ = tokio::fs::create_dir_all(&temp_dir).await;
+    let _cleanup = ScratchCleanup { archive: file_url.clone(), dir: temp_dir.clone() };
+
+    let unpacked = unpack_with_keys("download_message_attachment", &request.message_id, &file_url, &temp_dir, keys)
+        .await
+        .map_err(|_| "Не удалось расшифровать файл: ключ ещё не получен".to_string())?;
+
+    // Сначала по пути в архиве; сообщения, закэшированные до появления пути, — по имени и размеру.
+    let attachments = unpacked.get("attachments").and_then(Value::as_array).cloned().unwrap_or_default();
+    let by_name = |a: &&Value| a.get("name").and_then(Value::as_str) == Some(request.name.as_str());
+    let attachment = attachments
+        .iter()
+        .find(|a| !request.archive_path.is_empty() && a.get("archivePath").and_then(Value::as_str) == Some(request.archive_path.as_str()))
+        .or_else(|| {
+            attachments
+                .iter()
+                .find(|a| by_name(a) && (request.size < 0 || a.get("size").and_then(Value::as_i64) == Some(request.size)))
+        })
+        .or_else(|| attachments.iter().find(|a| by_name(a)))
+        .ok_or_else(|| "Файл не найден в сообщении".to_string())?;
+
+    let archive_path = attachment.get("archivePath").and_then(Value::as_str).unwrap_or("").to_string();
+    if !archive_path_is_safe(&archive_path) {
+        return Err("Файл не найден в сообщении".to_string());
+    }
+    let source = temp_dir.join(&archive_path);
+    if !source.is_file() {
+        return Err("Файл не найден в сообщении".to_string());
+    }
+    let name = attachment.get("name").and_then(Value::as_str).unwrap_or(&request.name).to_string();
+    let mode = request.mode.clone();
+    let folder = request.folder.clone();
+    // Модальный диалог «Сохранить как…» — в пуле блокирующих задач, не в потоке рантайма.
+    tokio::task::spawn_blocking(move || save_attachment_file(&source, &name, &mode, &folder))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 pub(crate) async fn process_history_record(
     session: ApiSession,
     keys: Vec<String>,
@@ -866,67 +1138,9 @@ async fn process_history_record_once(
     let temp_dir = std::env::temp_dir().join(format!("zali-unpack-{}", Uuid::new_v4()));
     let _ = tokio::fs::create_dir_all(&temp_dir).await;
 
-    let mut unpacked: Option<Value> = None;
-    let mut last_unpack_error = String::new();
-    for key in keys {
-        // Single attempt per candidate key: decryption is deterministic, so a wrong
-        // key fails identically every time. This used to run through
-        // retry_with_backoff(3), which re-derived PBKDF2 (210k iterations) three
-        // times and slept 250+500ms between attempts — per wrong key, per message.
-        // В пуле блокирующих задач: распаковка — синхронный вызов ядра с PBKDF2 на
-        // 210k итераций. Прямо в async-коде она занимала поток рантайма, и
-        // buffer_unordered(4) в истории параллелил её только на бумаге — все
-        // расшифровки шли по очереди на одном потоке, а прочее на нём стояло.
-        let archive_path = file_url.to_string_lossy().to_string();
-        let temp_dir_path = temp_dir.to_string_lossy().to_string();
-        let unpack_attempt = tokio::task::spawn_blocking(move || {
-            let response = dispatch_core_command(
-                "zali_net:unpack_message",
-                json!({
-                    "archive_path": archive_path,
-                    "temp_dir": temp_dir_path,
-                    "key": key,
-                }),
-            )?;
-            if response.get("success").and_then(Value::as_bool) != Some(true) {
-                return Err(response
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Failed to unpack message")
-                    .to_string());
-            }
-            response
-                .get("data")
-                .cloned()
-                .ok_or_else(|| "Unpack response does not contain data".to_string())
-                .and_then(|data| {
-                    if let Some(error) = data.get("decryptionError").and_then(Value::as_str) {
-                        if !error.trim().is_empty() {
-                            return Err(error.to_string());
-                        }
-                    }
-                    Ok(data)
-                })
-        })
-        .await
-        .unwrap_or_else(|e| Err(format!("unpack task failed: {}", e)));
-
-        match unpack_attempt {
-            Ok(value) => {
-                unpacked = Some(value);
-                break;
-            }
-            Err(error) => {
-                trace(format!(
-                    "{}_unpack_message id={} err={}",
-                    context_label, message_id, error
-                ));
-                last_unpack_error = error;
-            }
-        }
-    }
-
-    let Some(unpacked) = unpacked else {
+    let unpack_result = unpack_with_keys(context_label, &message_id, &file_url, &temp_dir, &keys).await;
+    let last_unpack_error = unpack_result.as_ref().err().cloned().unwrap_or_default();
+    let Ok(unpacked) = unpack_result else {
         trace(format!(
             "{} unpack_error message_id={} err={}",
             context_label, message_id, last_unpack_error
@@ -974,16 +1188,15 @@ async fn process_history_record_once(
             // validates it, so a malicious value like "../../secret" would make
             // this read an arbitrary local file and embed it into the message
             // payload. Only accept plain relative paths under temp_dir.
-            let path_is_safe = !archive_path.is_empty() && {
-                let p = std::path::Path::new(&archive_path);
-                !p.is_absolute()
-                    && p.components().all(|c| {
-                        matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)
-                    })
-            };
-            if path_is_safe {
-                if let Ok(data) = std::fs::read(temp_dir.join(&archive_path)) {
-                    attachment["dataUrl"] = Value::String(make_data_url(&data, &mime_type));
+            if archive_path_is_safe(&archive_path) {
+                let full = temp_dir.join(&archive_path);
+                // Крупное (видео, APK) строкой не едет: только описание, байты — по нажатию.
+                let declared = attachment.get("size").and_then(Value::as_u64).unwrap_or(0);
+                let on_disk = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
+                if declared.max(on_disk) <= INLINE_ATTACHMENT_MAX_BYTES {
+                    if let Ok(data) = std::fs::read(&full) {
+                        attachment["dataUrl"] = Value::String(make_data_url(&data, &mime_type));
+                    }
                 }
             }
             attachment
@@ -1011,6 +1224,212 @@ async fn process_history_record_once(
     ))
 }
 
+/// Сколько самых новых строк переписки уже отдано странице (окно + догрузки вверх), по области
+/// (`dm:<peer>` / `channel:<server>:<channel>`). LOAD_OLDER_HISTORY берёт offset отсюда. Новая страница
+/// (historyPage) — новая загрузка, счётчик сбрасывается.
+#[derive(Default)]
+struct HistoryDepths {
+    page: String,
+    depths: HashMap<String, i64>,
+}
+
+fn with_history_depths<T>(f: impl FnOnce(&mut HistoryDepths) -> T) -> T {
+    static DEPTHS: OnceLock<Mutex<HistoryDepths>> = OnceLock::new();
+    let mut guard = DEPTHS
+        .get_or_init(|| Mutex::new(HistoryDepths::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    f(&mut guard)
+}
+
+pub(crate) fn sync_history_depth_page(page: &str) {
+    let page = page.trim();
+    if page.is_empty() {
+        return;
+    }
+    with_history_depths(|d| {
+        if d.page != page {
+            d.depths.clear();
+            d.page = page.to_string();
+        }
+    });
+}
+
+fn history_depth(scope: &str) -> i64 {
+    with_history_depths(|d| d.depths.get(scope).copied().unwrap_or(0))
+}
+
+fn record_history_depth(scope: &str, through: i64) {
+    with_history_depths(|d| {
+        let entry = d.depths.entry(scope.to_string()).or_insert(0);
+        *entry = (*entry).max(through);
+    });
+}
+
+/// Куда относится LOAD_OLDER_HISTORY: личная переписка или канал.
+pub(crate) enum OlderTarget {
+    Direct { peer: String },
+    Channel { server_id: String, channel_id: String },
+}
+
+pub(crate) fn respond_older(proxy: &EventLoopProxy<AppEvent>, request_id: &str, ok: bool, count: usize) {
+    if request_id.is_empty() {
+        return;
+    }
+    dispatch_ui_event(
+        proxy,
+        UiBusEvent::NativeResponse,
+        json!({ "requestId": request_id, "ok": ok, "data": { "count": count } }),
+    );
+}
+
+/// LOAD_OLDER_HISTORY: страница старее окна. Строки уходят той же дельтой и тем же событием, что и
+/// обновление; ответ — `requestId` с числом строк (0 — старее ничего нет).
+pub(crate) async fn load_older_history(
+    api_base_url: String,
+    auth_token: Option<String>,
+    device_id: String,
+    target: OlderTarget,
+    key: String,
+    conversation_keys: HashMap<String, String>,
+    current_username: String,
+    history_page: String,
+    request_id: String,
+    limit: i64,
+    proxy: EventLoopProxy<AppEvent>,
+) {
+    let scope = match &target {
+        OlderTarget::Direct { peer } => format!("dm:{}", peer),
+        OlderTarget::Channel { server_id, channel_id } => format!("channel:{}:{}", server_id, channel_id),
+    };
+    let offset = history_depth(&scope);
+    let inline_archives = take_history_inline_archives(&scope);
+    let session = ApiSession {
+        api_base_url: api_base_url.clone(),
+        auth_token: auth_token.clone(),
+        device_id: device_id.clone(),
+    };
+    let fetched = match &target {
+        OlderTarget::Direct { peer } => {
+            fetch_messages(api_base_url, auth_token, device_id, peer.clone(), inline_archives, offset, limit).await
+        }
+        OlderTarget::Channel { server_id, channel_id } => {
+            fetch_server_messages(
+                api_base_url,
+                auth_token,
+                device_id,
+                server_id.clone(),
+                channel_id.clone(),
+                inline_archives,
+                offset,
+                limit,
+            )
+            .await
+        }
+    };
+    let records = match fetched {
+        Ok(records) => records,
+        Err(error) => {
+            release_history_inline_archives(&scope, inline_archives);
+            trace(format!("load_older_history fetch_error scope={} err={}", scope, error));
+            respond_older(&proxy, &request_id, false, 0);
+            return;
+        }
+    };
+    let fetched_count = records.len();
+    record_history_depth(&scope, offset + fetched_count as i64);
+    if records.is_empty() {
+        release_history_inline_archives(&scope, inline_archives);
+        respond_older(&proxy, &request_id, true, 0);
+        return;
+    }
+
+    let epoch = history_delta::key_epoch(&key, &conversation_keys, &current_username);
+    let (delta, changed) = HistoryDelta::begin(&scope, &history_page, epoch, &records);
+    let records: Vec<Value> = records
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| changed.binary_search(index).is_ok())
+        .map(|(_, record)| record)
+        .collect();
+    let total_records = records.len();
+    let record_ids: Vec<String> = records
+        .iter()
+        .filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let (server_id, channel_id) = match &target {
+        OlderTarget::Direct { .. } => (None, None),
+        OlderTarget::Channel { server_id, channel_id } => (Some(server_id.clone()), Some(channel_id.clone())),
+    };
+    let rendered = stream::iter(records.into_iter().map(|record| {
+        let session = session.clone();
+        let keys = candidate_message_keys(
+            &key,
+            &conversation_keys,
+            &current_username,
+            &record,
+            server_id.as_deref(),
+            channel_id.as_deref(),
+        );
+        let inline_archive = decode_inline_archive(&record);
+        let server_id = server_id.clone();
+        let channel_id = channel_id.clone();
+        async move {
+            process_history_record(
+                session,
+                keys,
+                record,
+                "load_older_history",
+                server_id,
+                channel_id,
+                inline_archive,
+            )
+            .await
+        }
+    }))
+    .buffer_unordered(4)
+    .filter_map(|item| async move { item })
+    .collect::<Vec<_>>()
+    .await;
+
+    if any_decrypt_failed(&record_ids) {
+        release_history_inline_archives(&scope, inline_archives);
+    }
+    delta.delivered(&rendered);
+    let rendered_count = rendered.len();
+    if rendered_count < total_records {
+        dispatch_ui_event(
+            &proxy,
+            UiBusEvent::AddLogEntry,
+            json!({
+                "type": "WARN",
+                "msg": format!("История: пропущено сообщений: {}", total_records - rendered_count),
+            }),
+        );
+    }
+    match target {
+        OlderTarget::Direct { .. } => {
+            let script = format!(
+                "window.loadHistory && window.loadHistory({});",
+                Value::Array(rendered)
+            );
+            let _ = proxy.send_event(AppEvent::EvaluateScript(script));
+        }
+        OlderTarget::Channel { server_id, channel_id } => {
+            dispatch_ui_event(
+                &proxy,
+                UiBusEvent::LoadServerHistory,
+                json!({
+                    "serverId": server_id,
+                    "channelId": channel_id,
+                    "messages": rendered,
+                }),
+            );
+        }
+    }
+    respond_older(&proxy, &request_id, true, fetched_count);
+}
+
 pub(crate) async fn refresh_direct_history(
     api_base_url: String,
     auth_token: Option<String>,
@@ -1019,6 +1438,8 @@ pub(crate) async fn refresh_direct_history(
     conversation_keys: HashMap<String, String>,
     current_username: String,
     device_id: String,
+    history_page: String,
+    limit: i64,
     proxy: EventLoopProxy<AppEvent>,
 ) {
     if key.trim().is_empty() {
@@ -1036,6 +1457,7 @@ pub(crate) async fn refresh_direct_history(
         !key.trim().is_empty()
     ));
 
+    sync_history_depth_page(&history_page);
     let inline_scope = format!("dm:{}", peer);
     let inline_archives = take_history_inline_archives(&inline_scope);
     let records = match fetch_messages(
@@ -1044,10 +1466,15 @@ pub(crate) async fn refresh_direct_history(
         device_id.clone(),
         peer.clone(),
         inline_archives,
+        0,
+        limit,
     )
     .await
     {
-        Ok(records) => records,
+        Ok(records) => {
+            record_history_depth(&inline_scope, records.len() as i64);
+            records
+        }
         Err(error) => {
             release_history_inline_archives(&inline_scope, inline_archives);
             trace(format!(
@@ -1069,6 +1496,20 @@ pub(crate) async fn refresh_direct_history(
         records.len()
     ));
 
+    // Дельта: расшифровываем и отдаём только то, что странице ещё не отдавалось (history_delta.rs).
+    let epoch = history_delta::key_epoch(&key, &conversation_keys, &current_username);
+    let (delta, changed) = HistoryDelta::begin(
+        &format!("dm:{}", peer),
+        &history_page,
+        epoch,
+        &records,
+    );
+    let records: Vec<Value> = records
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| changed.binary_search(index).is_ok())
+        .map(|(_, record)| record)
+        .collect();
     let total_records = records.len();
     let record_ids: Vec<String> = records
         .iter()
@@ -1115,6 +1556,7 @@ pub(crate) async fn refresh_direct_history(
     if any_decrypt_failed(&record_ids) {
         release_history_inline_archives(&inline_scope, inline_archives);
     }
+    delta.delivered(&rendered);
     let rendered_count = rendered.len();
     if rendered_count < total_records {
         let skipped = total_records.saturating_sub(rendered_count);
@@ -1144,6 +1586,8 @@ pub(crate) async fn refresh_server_history(
     channel_id: String,
     key: String,
     conversation_keys: HashMap<String, String>,
+    history_page: String,
+    limit: i64,
     proxy: EventLoopProxy<AppEvent>,
 ) {
     if key.trim().is_empty() {
@@ -1162,6 +1606,7 @@ pub(crate) async fn refresh_server_history(
         !key.trim().is_empty()
     ));
 
+    sync_history_depth_page(&history_page);
     let inline_scope = format!("channel:{}:{}", server_id, channel_id);
     let inline_archives = take_history_inline_archives(&inline_scope);
     let records = match fetch_server_messages(
@@ -1171,10 +1616,15 @@ pub(crate) async fn refresh_server_history(
         server_id.clone(),
         channel_id.clone(),
         inline_archives,
+        0,
+        limit,
     )
     .await
     {
-        Ok(records) => records,
+        Ok(records) => {
+            record_history_depth(&inline_scope, records.len() as i64);
+            records
+        }
         Err(error) => {
             release_history_inline_archives(&inline_scope, inline_archives);
             trace(format!(
@@ -1198,6 +1648,19 @@ pub(crate) async fn refresh_server_history(
         records.len()
     ));
 
+    let epoch = history_delta::key_epoch(&key, &conversation_keys, "");
+    let (delta, changed) = HistoryDelta::begin(
+        &format!("channel:{}:{}", server_id, channel_id),
+        &history_page,
+        epoch,
+        &records,
+    );
+    let records: Vec<Value> = records
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| changed.binary_search(index).is_ok())
+        .map(|(_, record)| record)
+        .collect();
     let total_records = records.len();
     let record_ids: Vec<String> = records
         .iter()
@@ -1242,6 +1705,7 @@ pub(crate) async fn refresh_server_history(
     if any_decrypt_failed(&record_ids) {
         release_history_inline_archives(&inline_scope, inline_archives);
     }
+    delta.delivered(&rendered);
     let rendered_count = rendered.len();
     if rendered_count < total_records {
         let skipped = total_records.saturating_sub(rendered_count);
@@ -1348,7 +1812,7 @@ mod download_tests {
             .await
             .unwrap();
 
-        let result = upload_message(
+        let result = upload_message_with_progress(
             ApiSession {
                 api_base_url: server.uri(),
                 auth_token: None,
@@ -1363,11 +1827,43 @@ mod download_tests {
                 channel_id: None,
                 key_version: 2,
             },
+            None,
         )
         .await
         .unwrap();
 
         assert_eq!(result, Some("msg-9".to_string()));
         tokio::fs::remove_file(&archive_path).await.ok();
+    }
+}
+
+#[cfg(test)]
+mod archive_path_tests {
+    use super::archive_path_is_safe;
+
+    #[test]
+    fn archive_path_must_stay_inside_the_unpack_dir() {
+        assert!(archive_path_is_safe("attachments/video.mp4"));
+        assert!(archive_path_is_safe("./a.bin"));
+        assert!(!archive_path_is_safe(""));
+        assert!(!archive_path_is_safe("../secret"));
+        assert!(!archive_path_is_safe("a/../../secret"));
+        assert!(!archive_path_is_safe("/etc/passwd"));
+    }
+}
+
+#[cfg(test)]
+mod transfer_progress_tests {
+    use super::{progress_step, should_report};
+
+    #[test]
+    fn progress_reports_are_throttled_but_always_finish() {
+        let total = 100 * 1024 * 1024;
+        assert_eq!(progress_step(total), 1024 * 1024);
+        assert!(!should_report(100 * 1024, 0, total));
+        assert!(should_report(1024 * 1024, 0, total));
+        assert!(should_report(total, total - 10, total));
+        // Небольшой файл: шаг — 256 КБ, а не доли процента.
+        assert_eq!(progress_step(1024 * 1024), 256 * 1024);
     }
 }

@@ -6810,6 +6810,32 @@ span.msg-sender:hover {
     max-height: 360px;
 }
 
+/* Низкокачественное превью видео: кадр ~48 px растянут и размыт, пока не загрузился первый кадр
+   (класс is-lq снимает events.js по loadeddata). Карточка недоступного видео — то же превью фоном. */
+video.media-video.is-lq {
+    filter: blur(14px);
+    transform: scale(1.06);
+    transition: filter .25s ease, transform .25s ease;
+}
+.file-message.is-unavailable {
+    position: relative;
+    overflow: hidden;
+}
+.file-message.is-unavailable > :not(.file-message-lq) {
+    position: relative;
+}
+.file-message.is-unavailable > .file-message-lq {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    filter: blur(10px);
+    transform: scale(1.1);
+    opacity: .5;
+    pointer-events: none;
+}
+
 /* Animated .tgs stickers — rendered into .media-sticker-stage by
    web/src/modules/tgs.js. Square, transparent and deliberately NOT stretched to
    the bubble width: a sticker is an emoji-sized object, not an attachment card. */
@@ -7452,6 +7478,27 @@ html body[data-design-mode] #viewChat .image-caption-media > .discord-media-shel
 /* .zali — тёмный холст логотипа и лаймовый штрих: лаймовая плитка пропала бы
    в своём (лаймовом) облачке. */
 .file-icon-zali    { --fi-bg: #16191e; --fi-fg: #cbff00; }
+
+/* Кольцо хода передачи на иконке файла (скачивание и отправка). Внутри плитки: у .file-icon
+   стоит overflow: hidden, и кольцо снаружи обрезалось бы. Трек — тусклое кольцо, заполнение —
+   conic-gradient от 12 часов по часовой. --transfer-progress (0…100) ставит setFileIconProgress. */
+.file-icon.is-transferring::before,
+.file-icon.is-transferring::after {
+    content: "";
+    position: absolute;
+    inset: 7%;
+    border-radius: 50%;
+    pointer-events: none;
+    -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2.5px), #000 calc(100% - 2px));
+            mask: radial-gradient(farthest-side, transparent calc(100% - 2.5px), #000 calc(100% - 2px));
+}
+.file-icon.is-transferring::before {
+    background: currentColor;
+    opacity: .28;
+}
+.file-icon.is-transferring::after {
+    background: conic-gradient(currentColor calc(var(--transfer-progress, 0) * 1%), transparent 0);
+}
 
 .file-chip.compact .file-icon,
 .draft-att .file-icon {

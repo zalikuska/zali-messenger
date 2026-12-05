@@ -148,6 +148,8 @@ ZaliMixin(ZaliInterface, class {
             // на устройстве под этим id и подставляются при упаковке сообщения.
             stageId: att.stageId || '',
             archivePath: att.archivePath || att.archive_path || '',
+            // Кадр-превью видео (data:, ~2 КБ); пустая строка — превью нет.
+            poster: typeof att.poster === 'string' ? att.poster : '',
         };
         // Non-enumerable: this object is spread into the persisted cache and into
         // the native bridge payload, and the marker has no business in either.
@@ -174,7 +176,7 @@ ZaliMixin(ZaliInterface, class {
             && cached.raw.every((att, i) => att === attachments[i] && cached.payloads[i] === (attachments[i]?.dataUrl || attachments[i]?.data_url || attachments[i]?.url || ''))) {
             return cached.value;
         }
-        const value = attachments.map(att => this.normalizeAttachment(att));
+        const value = this.foldVideoPosters(attachments.map(att => this.normalizeAttachment(att)));
         try {
             Object.defineProperty(attachments, '__zaliNormalized', {
                 value: {
@@ -235,19 +237,89 @@ ZaliMixin(ZaliInterface, class {
     async fileToAttachment(file) {
         const mimeType = this.inferMimeType(file);
         const kind = this.attachmentKindFor({ name: file.name, mimeType }) || 'file';
+        // Превью видео — кадр 48 px, уходит в архиве рядом с роликом (см. withVideoPosterEntries).
+        const poster = kind === 'video' ? this.makeVideoPoster(file) : Promise.resolve('');
         // Крупный файл телефона идёт в оболочку кусками, а не одной data:-строкой: строка в
         // странице + её копия в JSON моста + разбор + байты — сотни МБ кучи на 50 МБ файла.
         if (this.nativeSupports('stageAttachment') && Number(file.size) > ZaliInterface.STAGE_THRESHOLD_BYTES) {
-            const stageId = await this.stageFileNatively(file);
-            return this.normalizeAttachment({ name: file.name, mimeType, kind, size: file.size, stageId, dataUrl: '' });
+            const [stageId, posterUrl] = await Promise.all([this.stageFileNatively(file), poster]);
+            return this.normalizeAttachment({ name: file.name, mimeType, kind, size: file.size, stageId, dataUrl: '', poster: posterUrl });
         }
-        const dataUrl = await this.fileToDataUrl(file);
+        const [dataUrl, posterUrl] = await Promise.all([this.fileToDataUrl(file), poster]);
         return this.normalizeAttachment({
             name: file.name,
             mimeType,
             kind,
             size: file.size,
             dataUrl,
+            poster: posterUrl,
+        });
+    }
+
+    /**
+     * Низкокачественный кадр видео для размытого превью: ~48 px по ширине, JPEG (несколько КБ).
+     * Кадр берётся не с нулевой секунды — первый часто чёрный. Не вышло — пустая строка: видео
+     * уходит без превью, это не ошибка отправки.
+     */
+    async makeVideoPoster(file) {
+        if (typeof document === 'undefined' || !file || !String(file.type || '').startsWith('video/')) return '';
+        const url = URL.createObjectURL(file);
+        const video = document.createElement('video');
+        video.muted = true;
+        video.playsInline = true;
+        video.preload = 'auto';
+        const waitFor = (target, event, arm) => new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error(`${event} timeout`)), 8000);
+            target[`on${event}`] = () => { clearTimeout(timer); resolve(); };
+            video.onerror = () => { clearTimeout(timer); reject(new Error(`${event} error`)); };
+            if (arm) arm();
+        });
+        try {
+            await waitFor(video, 'loadedmetadata', () => { video.src = url; });
+            const seekTo = Math.min(0.5, (video.duration || 0) / 4);
+            if (seekTo > 0) await waitFor(video, 'seeked', () => { video.currentTime = seekTo; });
+            const width = 48;
+            const ratio = video.videoWidth ? video.videoHeight / video.videoWidth : 9 / 16;
+            const height = Math.max(1, Math.round(width * ratio));
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            canvas.getContext('2d').drawImage(video, 0, 0, width, height);
+            return canvas.toDataURL('image/jpeg', 0.6);
+        } catch (e) {
+            this.trace(`makeVideoPoster failed name=${file.name} error=${e?.message || e}`);
+            return '';
+        } finally {
+            video.removeAttribute('src');
+            video.load();
+            URL.revokeObjectURL(url);
+        }
+    }
+
+    /**
+     * Превью видео едет в архиве отдельным вложением `<имя>.poster.jpg` (kind `poster`): ядро
+     * и оболочки пакуют любые вложения, новый формат не нужен. Старые клиенты покажут его как
+     * файл — отсюда прятать его в ленте (foldVideoPosters).
+     */
+    withVideoPosterEntries(list) {
+        const out = [];
+        for (const att of Array.isArray(list) ? list : []) {
+            out.push(att);
+            if (att?.poster && att.kind === 'video') {
+                out.push({ name: `${att.name}.poster.jpg`, mimeType: 'image/jpeg', kind: 'poster', size: 0, dataUrl: att.poster, stageId: '' });
+            }
+        }
+        return out;
+    }
+
+    /** Обратная операция для входящих и черновых списков: постер прячется в своё видео. */
+    foldVideoPosters(list) {
+        if (!list.some(att => att.kind === 'poster')) return list;
+        const posters = new Map(list.filter(att => att.kind === 'poster').map(att => [att.name, att.dataUrl]));
+        return list.filter(att => att.kind !== 'poster').map(att => {
+            if (att.kind !== 'video') return att;
+            const poster = posters.get(`${att.name}.poster.jpg`);
+            return poster && att.poster !== poster ? this.normalizeAttachment({ ...att, poster }) : att;
         });
     }
 
@@ -751,6 +823,9 @@ ZaliMixin(ZaliInterface, class {
         const src = this.safeAttachmentUrl(
             this.attachmentDisplayUrl(attachment.dataUrl || attachment.url || ''),
         );
+        const posterSrc = attachment.poster
+            ? this.safeAttachmentUrl(this.attachmentDisplayUrl(attachment.poster))
+            : '';
         const gifLike = !!options.gifLike || attachment.kind === 'gif' || attachment.mimeType === 'image/gif';
         const showControls = options.controls !== undefined ? !!options.controls : !gifLike;
         if (!src) {
@@ -764,11 +839,12 @@ ZaliMixin(ZaliInterface, class {
             </span>
         </div>`;
             }
-            // Содержимое не приехало (Android: крупнее лимита нативного слоя, либо история ещё
+            // Содержимое не приехало (крупнее лимита нативного слоя — видео, APK; либо история ещё
             // догружается): карточка, по тапу файл скачивается по id сообщения, минуя страницу
             // (downloadMessageAttachment). Без такой возможности у оболочки — только подпись.
-            if (attachment.size > 0 && attachment.kind !== 'sticker' && this.nativeBridge?.()?.transport === 'android') {
+            if (attachment.size > 0 && attachment.kind !== 'sticker' && this.nativeSupports('downloadMessageAttachment')) {
                 return `<div class="file-message is-unavailable" data-attachment-unavailable="${this.esc(attachment.name)}" data-attachment-size="${this.esc(String(Number(attachment.size) || 0))}" data-attachment-path="${this.esc(attachment.archivePath || '')}" data-attachment-mime="${this.esc(attachment.mimeType || '')}" role="button" tabindex="0">
+            ${posterSrc ? `<img class="file-message-lq" alt="" src="${this.esc(posterSrc)}">` : ''}
             ${this.renderFileIcon(attachment.name)}
             <span class="file-message-info">
                 <span class="file-message-name">${this.esc(attachment.name)}</span>
@@ -844,11 +920,13 @@ ZaliMixin(ZaliInterface, class {
                     shellStyle,
                     videoClass: 'media media-video',
                     videoAttrs: videoSizeAttrs,
+                    posterSrc,
                 });
             }
             const expandBtn = '';
+            // Пока не загрузился первый кадр, видно размытый постер (is-lq снимает events.js).
             return `<div class="${shellClass}"${shellStyle}>
-                <video class="media media-video${compact ? ' compact' : ''}${gifLike ? ' media-gif-like' : ''}" data-gif-like="${gifLike ? '1' : '0'}" data-name="${this.esc(attachment.name)}" src="${this.esc(src)}"${videoSizeAttrs}${showControls ? ' controls' : ''}${gifPlayback} playsinline preload="${gifLike ? 'auto' : 'metadata'}"></video>${expandBtn}
+                <video class="media media-video${compact ? ' compact' : ''}${gifLike ? ' media-gif-like' : ''}${posterSrc ? ' is-lq' : ''}" data-gif-like="${gifLike ? '1' : '0'}" data-name="${this.esc(attachment.name)}" src="${this.esc(src)}"${posterSrc ? ` poster="${this.esc(posterSrc)}"` : ''}${videoSizeAttrs}${showControls ? ' controls' : ''}${gifPlayback} playsinline preload="${gifLike ? 'auto' : 'metadata'}"></video>${expandBtn}
             </div>`;
         }
 

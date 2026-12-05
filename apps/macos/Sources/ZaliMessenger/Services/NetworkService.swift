@@ -2,6 +2,26 @@ import AppKit
 import Foundation
 import Network
 
+/// Держит KVO-наблюдение прогресса, пока задача не завершилась (completion обнуляет его).
+final class TransferProgressToken {
+    var observation: NSKeyValueObservation?
+}
+
+/// Ход передачи по `task.progress` (URLSession ведёт его сам). Шаг — целый процент; без известного
+/// размера (`totalUnitCount` ≤ 0) отчётов нет.
+func observeTransferProgress(of task: URLSessionTask, report: ((Int64, Int64) -> Void)?) -> NSKeyValueObservation? {
+    guard let report else { return nil }
+    var lastPercent = -1
+    return task.progress.observe(\.fractionCompleted, options: [.new]) { progress, _ in
+        let total = progress.totalUnitCount
+        guard total > 0 else { return }
+        let percent = Int(progress.fractionCompleted * 100)
+        guard percent != lastPercent else { return }
+        lastPercent = percent
+        report(progress.completedUnitCount, total)
+    }
+}
+
 class NetworkService: NSObject, URLSessionWebSocketDelegate {
     static let shared = NetworkService()
     
@@ -1638,6 +1658,7 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
         serverId: String? = nil,
         channelId: String? = nil,
         keyVersion: Int = 2,
+        progress: ((Int64, Int64) -> Void)? = nil,
         completion: @escaping (Bool, String?, Int?, String?) -> Void
     ) {
         trace("upload start sender=\(sender) receiver=\(receiver) clientId=\(clientId) server=\(serverId ?? "nil") channel=\(channelId ?? "nil") file=\(fileURL.lastPathComponent)")
@@ -1725,7 +1746,9 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
             return
         }
 
-        httpSession.uploadTask(with: request, fromFile: bodyURL) { data, response, error in
+        let progressToken = TransferProgressToken()
+        let task = httpSession.uploadTask(with: request, fromFile: bodyURL) { data, response, error in
+            progressToken.observation = nil
             if let error = error {
                 self.trace("upload failed error=\(error)")
                 try? FileManager.default.removeItem(at: bodyURL)
@@ -1753,7 +1776,9 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
                 try? FileManager.default.removeItem(at: bodyURL)
                 completion(false, nil, status, bodyPreview)
             }
-        }.resume()
+        }
+        progressToken.observation = observeTransferProgress(of: task, report: progress)
+        task.resume()
     }
 
     /// Replaces an already-sent message's encrypted archive (`PUT /api/message/:id`).
@@ -2394,104 +2419,50 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
     // `inlineArchives`: попросить небольшие архивы прямо в ответе истории
     // (server/src/messages.rs) — иначе каждая строка, которой нет в кэше
     // расшифрованных, стоит отдельного GET /api/download/:id.
-    func fetchMessages(for user: String, inlineArchives: Bool = false, completion: @escaping ([RemoteMessageRecord], Bool) -> Void) {
-        self.fetchMessagesPage(for: user, limit: 200, offset: 0, inlineArchives: inlineArchives, accumulated: []) { messages, ok in
-            completion(messages, ok)
-        }
-    }
+    /// Размер окна переписки: сколько самых новых сообщений шелл отдаёт вебу на открытие и обновление.
+    /// Полной выгрузки больше нет — её цена росла вместе с историей. Старее окна — страница с `offset`.
+    static let historyWindowSize = 40
 
-    func fetchServerMessages(serverId: String, channelId: String, inlineArchives: Bool = false, completion: @escaping ([RemoteMessageRecord], Bool) -> Void) {
-        self.fetchServerMessagesPage(serverId: serverId, channelId: channelId, limit: 200, offset: 0, inlineArchives: inlineArchives, accumulated: []) { messages, ok in
-            completion(messages, ok)
-        }
-    }
-
-    private func fetchMessagesPage(
-        for user: String,
-        limit: Int,
-        offset: Int,
-        inlineArchives: Bool,
-        accumulated: [RemoteMessageRecord],
-        completion: @escaping ([RemoteMessageRecord], Bool) -> Void
-    ) {
-        trace("fetchMessages page start user=\(user) limit=\(limit) offset=\(offset)")
-        // Encode `/` too (.urlPathAllowed leaves it intact): a username is a single
-        // path segment, so a stray slash must not be able to inject extra segments.
+    func fetchMessages(for user: String, inlineArchives: Bool = false, offset: Int = 0, limit: Int = NetworkService.historyWindowSize, completion: @escaping ([RemoteMessageRecord], Bool) -> Void) {
+        // Encode `/` too: a username is a single path segment, so a stray slash must not inject segments.
         let encodedUser = user.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? user
-        guard var components = URLComponents(string: apiURL("messages/\(encodedUser)")) else {
-            completion(accumulated, false)
-            return
-        }
-        components.queryItems = [
-            URLQueryItem(name: "limit", value: String(limit)),
-            URLQueryItem(name: "offset", value: String(offset))
-        ]
-        if inlineArchives {
-            components.queryItems?.append(URLQueryItem(name: "inlineArchives", value: "true"))
-        }
-        guard let messagesURL = components.url else {
-            completion(accumulated, false)
-            return
-        }
-
-        var request = URLRequest(url: messagesURL)
-        addHistoryHeaders(to: &request)
-
-        httpSession.dataTask(with: request) { data, response, error in
-            guard error == nil,
-                  let httpResponse = response as? HTTPURLResponse,
-                  (200..<300).contains(httpResponse.statusCode),
-                  let data = data else {
-                self.trace("fetchMessages fallback user=\(user) http=\((response as? HTTPURLResponse)?.statusCode ?? -1) err=\(error?.localizedDescription ?? "nil")")
-                completion(accumulated, false)
-                return
-            }
-
-            let decoder = JSONDecoder()
-            if let messages = try? decoder.decode([RemoteMessageRecord].self, from: data) {
-                let merged = accumulated + messages
-                self.trace("fetchMessages page success user=\(user) offset=\(offset) count=\(messages.count) total=\(merged.count)")
-                if messages.count < limit {
-                    completion(merged, true)
-                } else {
-                    self.fetchMessagesPage(for: user, limit: limit, offset: offset + limit, inlineArchives: inlineArchives, accumulated: merged, completion: completion)
-                }
-            } else {
-                self.trace("fetchMessages decode failed user=\(user) bytes=\(data.count)")
-                completion(accumulated, false)
-            }
-        }.resume()
+        fetchHistoryPage(path: "messages/\(encodedUser)", name: "fetchMessages", limit: limit, offset: offset, inlineArchives: inlineArchives, completion: completion)
     }
 
-    private func fetchServerMessagesPage(
-        serverId: String,
-        channelId: String,
-        limit: Int,
-        offset: Int,
-        inlineArchives: Bool,
-        accumulated: [RemoteMessageRecord],
-        completion: @escaping ([RemoteMessageRecord], Bool) -> Void
-    ) {
-        trace("fetchServerMessages page start server=\(serverId) channel=\(channelId) limit=\(limit) offset=\(offset)")
+    func fetchServerMessages(serverId: String, channelId: String, inlineArchives: Bool = false, offset: Int = 0, limit: Int = NetworkService.historyWindowSize, completion: @escaping ([RemoteMessageRecord], Bool) -> Void) {
         let sid = serverId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? serverId
         let cid = channelId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelId
-        guard var components = URLComponents(string: apiURL("servers/\(sid)/channels/\(cid)/messages")) else {
-            completion(accumulated, false)
+        fetchHistoryPage(path: "servers/\(sid)/channels/\(cid)/messages", name: "fetchServerMessages", limit: limit, offset: offset, inlineArchives: inlineArchives, completion: completion)
+    }
+
+    /// Одна страница истории: самые новые сначала (`newest_first`), в ответе — по возрастанию времени.
+    private func fetchHistoryPage(
+        path: String,
+        name: String,
+        limit: Int,
+        offset: Int,
+        inlineArchives: Bool,
+        completion: @escaping ([RemoteMessageRecord], Bool) -> Void
+    ) {
+        trace("\(name) page start limit=\(limit) offset=\(offset)")
+        guard var components = URLComponents(string: apiURL(path)) else {
+            completion([], false)
             return
         }
         components.queryItems = [
             URLQueryItem(name: "limit", value: String(limit)),
-            URLQueryItem(name: "offset", value: String(offset))
+            URLQueryItem(name: "offset", value: String(offset)),
+            URLQueryItem(name: "newest_first", value: "true")
         ]
         if inlineArchives {
             components.queryItems?.append(URLQueryItem(name: "inlineArchives", value: "true"))
         }
-        guard let messagesURL = components.url else {
-            completion(accumulated, false)
+        guard let url = components.url else {
+            completion([], false)
             return
         }
 
-        var request = URLRequest(url: messagesURL)
+        var request = URLRequest(url: url)
         addHistoryHeaders(to: &request)
 
         httpSession.dataTask(with: request) { data, response, error in
@@ -2499,24 +2470,17 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
                   let httpResponse = response as? HTTPURLResponse,
                   (200..<300).contains(httpResponse.statusCode),
                   let data = data else {
-                self.trace("fetchServerMessages fallback server=\(serverId) channel=\(channelId) http=\((response as? HTTPURLResponse)?.statusCode ?? -1) err=\(error?.localizedDescription ?? "nil")")
-                completion(accumulated, false)
+                self.trace("\(name) fallback http=\((response as? HTTPURLResponse)?.statusCode ?? -1) err=\(error?.localizedDescription ?? "nil")")
+                completion([], false)
                 return
             }
-
-            let decoder = JSONDecoder()
-            if let messages = try? decoder.decode([RemoteMessageRecord].self, from: data) {
-                let merged = accumulated + messages
-                self.trace("fetchServerMessages page success server=\(serverId) channel=\(channelId) offset=\(offset) count=\(messages.count) total=\(merged.count)")
-                if messages.count < limit {
-                    completion(merged, true)
-                } else {
-                    self.fetchServerMessagesPage(serverId: serverId, channelId: channelId, limit: limit, offset: offset + limit, inlineArchives: inlineArchives, accumulated: merged, completion: completion)
-                }
-            } else {
-                self.trace("fetchServerMessages decode failed server=\(serverId) channel=\(channelId) bytes=\(data.count)")
-                completion(accumulated, false)
+            guard let messages = try? JSONDecoder().decode([RemoteMessageRecord].self, from: data) else {
+                self.trace("\(name) decode failed bytes=\(data.count)")
+                completion([], false)
+                return
             }
+            self.trace("\(name) page success offset=\(offset) count=\(messages.count)")
+            completion(Array(messages.reversed()), true)
         }.resume()
     }
     
@@ -2579,7 +2543,7 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
         return inlineURL
     }
 
-    func downloadMessage(messageId: String, completion: @escaping (URL?, Int?) -> Void) {
+    func downloadMessage(messageId: String, progress: ((Int64, Int64) -> Void)? = nil, completion: @escaping (URL?, Int?) -> Void) {
         trace("downloadMessage start id=\(messageId)")
         guard let downloadURL = URL(string: apiURL("download/\(messageId)")) else {
             completion(nil, nil)
@@ -2589,7 +2553,9 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
         var request = URLRequest(url: downloadURL)
         addHistoryHeaders(to: &request)
 
-	        httpSession.downloadTask(with: request) { sourceURL, response, error in
+	        let progressToken = TransferProgressToken()
+	        let task = httpSession.downloadTask(with: request) { sourceURL, response, error in
+	            progressToken.observation = nil
 	            guard let httpResponse = response as? HTTPURLResponse,
 	                  (200..<300).contains(httpResponse.statusCode),
 	                  let sourceURL = sourceURL,
@@ -2623,7 +2589,9 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
                 self.trace("downloadMessage save failed id=\(messageId) err=\(error)")
                 completion(nil, nil)
             }
-        }.resume()
+        }
+        progressToken.observation = observeTransferProgress(of: task, report: progress)
+        task.resume()
     }
 
     private static func makeDataURL(data: Data, mimeType: String) -> String {

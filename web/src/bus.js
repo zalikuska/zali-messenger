@@ -16,6 +16,8 @@ const ZaliBusEvents = window.ZaliBusEvents || Object.freeze({
     SET_CONNECTION_STATUS: 'set_connection_status',
     ON_SEND_SUCCESS: 'on_send_success',
     ON_SEND_ERROR: 'on_send_error',
+    ON_SEND_PROGRESS: 'on_send_progress',
+    ON_DOWNLOAD_PROGRESS: 'on_download_progress',
     REACTION_UPDATED: 'reaction_updated',
     MESSAGE_DELETED: 'message_deleted',
     AVATAR_UPDATED: 'avatar_updated',

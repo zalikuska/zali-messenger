@@ -89,6 +89,55 @@ struct WebView {
         private var serverHistoryReloadTokens: [String: UUID] = [:]
         private var reloadHistoryTasks: [String: Task<Void, Never>] = [:]
         private var reloadServerHistoryTasks: [String: Task<Void, Never>] = [:]
+        /// `historyPage` из последнего REFRESH_HISTORY / LOAD_SERVER_HISTORY: дельта истории
+        /// (HistoryDelta.swift) отдаёт странице только изменённое. Под historyReloadLock.
+        private var historyPageSession = ""
+        /// Сколько самых новых строк переписки уже отдано вебу в этой загрузке страницы (окно + догрузки
+        /// вверх). LOAD_OLDER_HISTORY берёт отсюда `offset`. Под historyReloadLock, сбрасывается вместе с
+        /// новой страницей.
+        private var historyDepths: [String: Int] = [:]
+
+        private func setHistoryPageSession(_ page: String) {
+            historyReloadLock.lock()
+            if page != historyPageSession { historyDepths = [:] }
+            historyPageSession = page
+            historyReloadLock.unlock()
+        }
+
+        /// Размер окна от веба (`limit`, см. historyWindowLimit в web/src/interface/native_bridge.js):
+        /// по области, зажат в 10…200, по умолчанию — NetworkService.historyWindowSize.
+        private var historyLimits: [String: Int] = [:]
+
+        private func noteHistoryLimit(_ scope: String, _ dict: [String: Any]) {
+            let raw = (dict["limit"] as? NSNumber)?.intValue ?? NetworkService.historyWindowSize
+            historyReloadLock.lock()
+            historyLimits[scope] = min(200, max(10, raw))
+            historyReloadLock.unlock()
+        }
+
+        private func historyLimit(_ scope: String) -> Int {
+            historyReloadLock.lock()
+            defer { historyReloadLock.unlock() }
+            return historyLimits[scope] ?? NetworkService.historyWindowSize
+        }
+
+        private func historyDepth(_ scope: String) -> Int {
+            historyReloadLock.lock()
+            defer { historyReloadLock.unlock() }
+            return historyDepths[scope] ?? 0
+        }
+
+        private func recordHistoryDepth(_ scope: String, through count: Int) {
+            historyReloadLock.lock()
+            defer { historyReloadLock.unlock() }
+            historyDepths[scope] = max(historyDepths[scope] ?? 0, count)
+        }
+
+        private func currentHistoryPageSession() -> String {
+            historyReloadLock.lock()
+            defer { historyReloadLock.unlock() }
+            return historyPageSession
+        }
         /// ...and since reloads no longer cancel each other, the burst is bounded here
         /// instead. Each reload pages the whole history through httpSession, where a
         /// queued request already ages against timeoutIntervalForRequest (see
@@ -137,6 +186,9 @@ struct WebView {
         /// Ceiling on the keys tried against one archive. See the fallback loop in
         /// renderHistoryRecord for why an unbounded sweep is not affordable.
         private static let maxDecryptCandidates = 12
+        /// Вложение крупнее этого в веб строкой не идёт — только описание, байты по нажатию
+        /// (DOWNLOAD_MESSAGE_ATTACHMENT). То же, что INLINE_ATTACHMENT_MAX_BYTES на Android.
+        private static let inlineAttachmentMaxBytes: UInt64 = 16 * 1024 * 1024
 
         /// Message ids that could NOT be opened, and the key material that failed.
         ///
@@ -332,6 +384,8 @@ struct WebView {
             case tenorResolved = "zali_interface:tenor_resolved"
             case onSendSuccess = "zali_interface:on_send_success"
             case onSendError = "zali_interface:on_send_error"
+            case onSendProgress = "zali_interface:on_send_progress"
+            case onDownloadProgress = "zali_interface:on_download_progress"
             case syncActiveConversation = "zali_interface:sync_active_conversation"
             case authResponse = "zali_interface:auth_response"
             case nativeResponse = "zali_interface:native_response"
@@ -856,23 +910,45 @@ struct WebView {
         /// (окно). Ответ — NATIVE_RESPONSE по requestId: страница рисует анимацию и тост
         /// только по успеху; закрытое окно — error "cancelled", пропавшая папка —
         /// "folder_unavailable" (страница тогда спрашивает как в "ask").
+        private func respondSave(_ requestId: String, _ payload: [String: Any]) {
+            guard !requestId.isEmpty else { return }
+            var body = payload
+            body["requestId"] = requestId
+            DispatchQueue.main.async { self.sendNativeResponse(body) }
+        }
+
         private func saveAttachment(dataUrl: String, filename: String, mode: String = "", folder: String = "", requestId: String = "") {
-            func respond(_ payload: [String: Any]) {
-                guard !requestId.isEmpty else { return }
-                var body = payload
-                body["requestId"] = requestId
-                DispatchQueue.main.async { self.sendNativeResponse(body) }
-            }
             let decoded = decodedDataURL(dataUrl)
             guard !decoded.data.isEmpty else {
-                respond(["ok": false, "error": "Пустое вложение"])
+                respondSave(requestId, ["ok": false, "error": "Пустое вложение"])
                 return
             }
-            let name = safeFileName(filename, fallbackExtension: decoded.fileExtension)
+            presentSave(filename: filename, fallbackExtension: decoded.fileExtension, mode: mode, folder: folder, requestId: requestId) { destination in
+                try decoded.data.write(to: destination, options: [.atomic])
+            }
+        }
+
+        /// Общая часть сохранения файла: место (тихо в «Загрузки» или папку режима «Сразу в папку»,
+        /// иначе диалог), имя без перезаписи чужого файла, карантин. `perform` кладёт байты в
+        /// выбранное место; `onDone` вызывается ровно один раз — после ответа веб-слою.
+        private func presentSave(
+            filename: String,
+            fallbackExtension: String,
+            mode: String,
+            folder: String,
+            requestId: String,
+            onDone: @escaping () -> Void = {},
+            perform: @escaping (URL) throws -> Void
+        ) {
+            let name = safeFileName(filename, fallbackExtension: fallbackExtension)
+            func finish(_ payload: [String: Any]) {
+                respondSave(requestId, payload)
+                onDone()
+            }
 
             func write(_ destination: URL) {
                 do {
-                    try decoded.data.write(to: destination, options: [.atomic])
+                    try perform(destination)
                     // Файл от собеседника — помечаем как скачанный из сети, как
                     // браузер: без карантина присланный .command/.app открылся бы
                     // двойным щелчком мимо Gatekeeper (Windows ставит Zone.Identifier;
@@ -882,14 +958,14 @@ struct WebView {
                         kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String,
                     ]
                     try? (destination as NSURL).setResourceValue(quarantine, forKey: .quarantinePropertiesKey)
-                    respond(["ok": true, "data": [
+                    finish(["ok": true, "data": [
                         "path": destination.path,
                         "name": destination.lastPathComponent,
                         "folder": destination.deletingLastPathComponent().path,
                     ]])
                 } catch {
                     NSLog("Failed to save attachment: \(error.localizedDescription)")
-                    respond(["ok": false, "error": error.localizedDescription])
+                    finish(["ok": false, "error": error.localizedDescription])
                 }
             }
 
@@ -903,7 +979,7 @@ struct WebView {
                     dir = URL(fileURLWithPath: folder, isDirectory: true)
                     var isDir: ObjCBool = false
                     guard folder.hasPrefix("/"), fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else {
-                        respond(["ok": false, "error": "folder_unavailable"])
+                        finish(["ok": false, "error": "folder_unavailable"])
                         return
                     }
                 }
@@ -933,10 +1009,81 @@ struct WebView {
             DispatchQueue.main.async {
                 panel.begin { response in
                     guard response == .OK, let destination = panel.url else {
-                        respond(["ok": false, "error": "cancelled"])
+                        finish(["ok": false, "error": "cancelled"])
                         return
                     }
                     write(destination)
+                }
+            }
+        }
+
+        /// Крупное вложение (видео, APK) — по нажатию на карточку в ленте. Архив сообщения
+        /// скачивается на диск, расшифровывается теми же ключами, что и история, и только этот
+        /// файл уходит в «Загрузки» (или куда велит режим). Байты в веб и в кучу не идут.
+        private func downloadMessageAttachment(_ dict: [String: Any]) {
+            let requestId = (dict["requestId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            func text(_ key: String) -> String { (dict[key] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+            let messageId = text("messageId")
+            guard !messageId.isEmpty else {
+                respondSave(requestId, ["ok": false, "error": "Не указано сообщение"])
+                return
+            }
+            let sender = text("sender")
+            let receiver = text("receiver")
+            let serverId = text("serverId").isEmpty ? nil : text("serverId")
+            let channelId = text("channelId").isEmpty ? nil : text("channelId")
+            let archivePath = text("archivePath")
+            let wantedName = text("name")
+            let mode = text("mode")
+            let folder = text("folder")
+            let wantedSize = (dict["size"] as? NSNumber)?.int64Value ?? -1
+
+            NetworkService.shared.downloadMessage(messageId: messageId, progress: { received, total in
+                DispatchQueue.main.async {
+                    self.sendBusEvent(.onDownloadProgress, payload: WebView.javascriptLiteral(["requestId": requestId, "received": received, "total": total]))
+                }
+            }) { fileURL, status in
+                guard let fileURL else {
+                    let message = status == 413 ? "Файл сообщения превышает допустимый размер" : "Не удалось скачать файл"
+                    self.respondSave(requestId, ["ok": false, "error": message])
+                    return
+                }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let fm = FileManager.default
+                    // Архив нужен только для распаковки: удаляем в любом исходе.
+                    defer { try? fm.removeItem(at: fileURL) }
+                    let tempDir = (NSTemporaryDirectory() as NSString).appendingPathComponent(UUID().uuidString)
+                    try? fm.createDirectory(atPath: tempDir, withIntermediateDirectories: true)
+                    let cleanup: () -> Void = { try? fm.removeItem(atPath: tempDir) }
+                    let fail = { (message: String) in
+                        cleanup()
+                        self.respondSave(requestId, ["ok": false, "error": message])
+                    }
+
+                    let keys = self.historyDecryptKeys(sender: sender, receiver: receiver, serverId: serverId, channelId: channelId)
+                    guard let unpacked = ZaliCore.shared.unpackMessage(archivePath: fileURL.path, tempDir: tempDir, keys: keys) else {
+                        return fail("Не удалось расшифровать файл: ключ ещё не получен")
+                    }
+                    // Сначала по пути в архиве; сообщения, закэшированные до появления пути, — по имени и размеру.
+                    let list = unpacked.attachments ?? []
+                    let attachment = list.first { !archivePath.isEmpty && $0.archivePath == archivePath }
+                        ?? list.first { $0.name == wantedName && (wantedSize < 0 || Int64($0.size) == wantedSize) }
+                        ?? list.first { $0.name == wantedName }
+                    guard let attachment,
+                          let source = NetworkService.safeAttachmentURL(tempDir: tempDir, archivePath: attachment.archivePath),
+                          fm.fileExists(atPath: source.path) else {
+                        return fail("Файл не найден в сообщении")
+                    }
+                    self.presentSave(
+                        filename: attachment.name,
+                        fallbackExtension: "bin",
+                        mode: mode,
+                        folder: folder,
+                        requestId: requestId,
+                        onDone: cleanup
+                    ) { destination in
+                        try fm.copyItem(at: source, to: destination)
+                    }
                 }
             }
         }
@@ -987,7 +1134,7 @@ struct WebView {
         private func performReloadHistory(for username: String, reloadToken: UUID) async {
             // Superseded while waiting for the gate: a newer reload of this chat is queued.
             guard isCurrentDirectHistoryReload(username, reloadToken) else { return }
-            let (records, ok) = await fetchMessagesAsync(for: username)
+            let (records, ok) = await fetchMessagesAsync(for: username, limit: historyLimit("dm:\(username)"))
             // Право на архивы в ответе остаётся использованным, только если эта
             // загрузка действительно отрисовала историю и всё в ней открылось.
             // Вытесненная загрузка или строки, которые не расшифровались (ключ
@@ -1018,18 +1165,33 @@ struct WebView {
                 return
             }
 
+            // Дельта (HistoryDelta.swift): расшифровываем и отдаём только новое и изменённое.
+            let epoch = HistoryDelta.keyEpoch(
+                currentKey: NetworkService.shared.currentKey,
+                username: NetworkService.shared.currentUser,
+                conversationKeys: NetworkService.shared.allConversationKeys
+            )
+            let (delta, changed) = HistoryDelta.begin(
+                scope: "dm:\(username)",
+                page: currentHistoryPageSession(),
+                epoch: epoch,
+                records: records
+            )
+            let changedRecords = changed.map { records[$0] }
             let renderedMessages = await renderHistoryRecords(
-                records: records,
+                records: changedRecords,
                 serverId: nil,
                 channelId: nil,
                 logPrefix: "reloadHistory"
             )
 
             guard isCurrentDirectHistoryReload(username, reloadToken) else { return }
-            keepInlineRight = !records.contains { decryptVerdict(for: $0.id.trimmingCharacters(in: .whitespacesAndNewlines)).failedWith != nil }
+            keepInlineRight = !changedRecords.contains { decryptVerdict(for: $0.id.trimmingCharacters(in: .whitespacesAndNewlines)).failedWith != nil }
             let encodedHistory = WebView.javascriptLiteral(renderedMessages)
             DispatchQueue.main.async {
                 guard self.isCurrentDirectHistoryReload(username, reloadToken) else { return }
+                // Отмечаем только тогда, когда страница действительно получит строки.
+                delta.delivered(renderedIDs: renderedMessages.compactMap { $0["id"] as? String })
                 self.loadHistory(encodedHistory)
             }
             print("[ZALI][WEBVIEW] reloadHistory dispatch user=\(username) rendered=\(renderedMessages.count)")
@@ -1178,27 +1340,27 @@ struct WebView {
             historyInlineLock.unlock()
         }
 
-        private func fetchMessagesAsync(for username: String) async -> ([NetworkService.RemoteMessageRecord], Bool) {
+        private func fetchMessagesAsync(for username: String, offset: Int = 0, limit: Int = NetworkService.historyWindowSize) async -> ([NetworkService.RemoteMessageRecord], Bool) {
             let scope = "dm:\(username)"
             let inline = takeHistoryInlineArchives(scope)
             let result: ([NetworkService.RemoteMessageRecord], Bool) = await withCheckedContinuation { continuation in
-                NetworkService.shared.fetchMessages(for: username, inlineArchives: inline) { records, ok in
+                NetworkService.shared.fetchMessages(for: username, inlineArchives: inline, offset: offset, limit: limit) { records, ok in
                     continuation.resume(returning: (records, ok))
                 }
             }
-            if !result.1 { releaseHistoryInlineArchives(scope, taken: inline) }
+            if !result.1 { releaseHistoryInlineArchives(scope, taken: inline) } else { recordHistoryDepth(scope, through: offset + result.0.count) }
             return result
         }
 
-        private func fetchServerMessagesAsync(serverId: String, channelId: String) async -> ([NetworkService.RemoteMessageRecord], Bool) {
+        private func fetchServerMessagesAsync(serverId: String, channelId: String, offset: Int = 0, limit: Int = NetworkService.historyWindowSize) async -> ([NetworkService.RemoteMessageRecord], Bool) {
             let scope = "channel:\(serverId):\(channelId)"
             let inline = takeHistoryInlineArchives(scope)
             let result: ([NetworkService.RemoteMessageRecord], Bool) = await withCheckedContinuation { continuation in
-                NetworkService.shared.fetchServerMessages(serverId: serverId, channelId: channelId, inlineArchives: inline) { records, ok in
+                NetworkService.shared.fetchServerMessages(serverId: serverId, channelId: channelId, inlineArchives: inline, offset: offset, limit: limit) { records, ok in
                     continuation.resume(returning: (records, ok))
                 }
             }
-            if !result.1 { releaseHistoryInlineArchives(scope, taken: inline) }
+            if !result.1 { releaseHistoryInlineArchives(scope, taken: inline) } else { recordHistoryDepth(scope, through: offset + result.0.count) }
             return result
         }
 
@@ -1241,19 +1403,57 @@ struct WebView {
                 let attachments = (unpacked.attachments ?? []).compactMap { attachment -> [String: Any]? in
                     // Same peer-authored-archivePath validation as live delivery
                     // (NetworkService) and the Windows shell (native/messages.rs).
-                    guard let attachmentURL = NetworkService.safeAttachmentURL(tempDir: tempDir, archivePath: attachment.archivePath),
-                          let data = try? Data(contentsOf: attachmentURL) else { return nil }
-
-                    return [
+                    guard let attachmentURL = NetworkService.safeAttachmentURL(tempDir: tempDir, archivePath: attachment.archivePath) else { return nil }
+                    var entry: [String: Any] = [
                         "name": attachment.name,
                         "mimeType": attachment.mimeType,
                         "kind": attachment.kind,
                         "size": attachment.size,
-                        "dataUrl": Coordinator.makeDataURL(data: data, mimeType: attachment.mimeType)
+                        "archivePath": attachment.archivePath
                     ]
+                    // Крупное (видео, APK) строкой не едет: веб покажет карточку, байты — по нажатию.
+                    let fileSize = (try? FileManager.default.attributesOfItem(atPath: attachmentURL.path)[.size] as? UInt64) ?? 0
+                    if max(attachment.size, fileSize) > Coordinator.inlineAttachmentMaxBytes { return entry }
+                    guard let data = try? Data(contentsOf: attachmentURL) else { return nil }
+                    entry["dataUrl"] = Coordinator.makeDataURL(data: data, mimeType: attachment.mimeType)
+                    return entry
                 }
                 return (unpacked, attachments)
             }.value
+        }
+
+        /// Ключи-кандидаты для расшифровки сообщения истории и вложения (общие для обоих путей).
+        private func historyDecryptKeys(sender: String, receiver: String, serverId: String?, channelId: String?) -> [String] {
+            var candidates = ZaliCore.candidateMessageKeys(
+                currentKey: NetworkService.shared.currentKey,
+                conversationKeys: NetworkService.shared.allConversationKeys,
+                participantA: sender,
+                participantB: receiver,
+                serverId: serverId,
+                channelId: channelId
+            )
+            // Last-resort fallback: try every other known conversation key too.
+            //
+            // Bounded, because this is charged per message: every candidate that
+            // does not fit costs two PBKDF2-SHA256 passes at 210 000 iterations
+            // (the archive session key, then the message body), so an account that
+            // has accumulated dozens of `alt:` keys was paying seconds of CPU per
+            // unreadable message. The scope's own keys are added first by
+            // candidateMessageKeys and are the ones that can realistically work;
+            // this tail is a heuristic for mis-scoped material, and a heuristic
+            // does not deserve an unbounded budget.
+            //
+            // Walked in sorted scope order, not Dictionary order. Once the tail is
+            // capped, an unordered walk would make the *contents* of the list vary
+            // between calls for the same message — decryption would succeed or fail
+            // depending on which twelve keys the dictionary happened to yield first.
+            for scope in NetworkService.shared.allConversationKeys.keys.sorted() {
+                if candidates.count >= Coordinator.maxDecryptCandidates { break }
+                let normalized = (NetworkService.shared.allConversationKeys[scope] ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !normalized.isEmpty, !candidates.contains(normalized) { candidates.append(normalized) }
+            }
+            return candidates
         }
 
         /// Расшифровки в полёте по id сообщения (под decryptCacheLock).
@@ -1343,38 +1543,7 @@ struct WebView {
                 )
             }
 
-            let keys: [String] = {
-                var candidates = ZaliCore.candidateMessageKeys(
-                    currentKey: NetworkService.shared.currentKey,
-                    conversationKeys: NetworkService.shared.allConversationKeys,
-                    participantA: record.sender,
-                    participantB: record.receiver,
-                    serverId: serverId,
-                    channelId: channelId
-                )
-                // Last-resort fallback: try every other known conversation key too.
-                //
-                // Bounded, because this is charged per message: every candidate that
-                // does not fit costs two PBKDF2-SHA256 passes at 210 000 iterations
-                // (the archive session key, then the message body), so an account that
-                // has accumulated dozens of `alt:` keys was paying seconds of CPU per
-                // unreadable message. The scope's own keys are added first by
-                // candidateMessageKeys and are the ones that can realistically work;
-                // this tail is a heuristic for mis-scoped material, and a heuristic
-                // does not deserve an unbounded budget.
-                //
-                // Walked in sorted scope order, not Dictionary order. Once the tail is
-                // capped, an unordered walk would make the *contents* of the list vary
-                // between calls for the same message — decryption would succeed or fail
-                // depending on which twelve keys the dictionary happened to yield first.
-                for scope in NetworkService.shared.allConversationKeys.keys.sorted() {
-                    if candidates.count >= Coordinator.maxDecryptCandidates { break }
-                    let normalized = (NetworkService.shared.allConversationKeys[scope] ?? "")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !normalized.isEmpty, !candidates.contains(normalized) { candidates.append(normalized) }
-                }
-                return candidates
-            }()
+            let keys = historyDecryptKeys(sender: record.sender, receiver: record.receiver, serverId: serverId, channelId: channelId)
 
             var lastDownloadError: String? = nil
             var decryptFailed = false
@@ -1624,7 +1793,7 @@ struct WebView {
         private func performReloadServerHistory(serverId: String, channelId: String, reloadToken: UUID) async {
             // Superseded while waiting for the gate: a newer reload of this channel is queued.
             guard isCurrentServerHistoryReload(serverId, channelId, reloadToken) else { return }
-            let (records, ok) = await fetchServerMessagesAsync(serverId: serverId, channelId: channelId)
+            let (records, ok) = await fetchServerMessagesAsync(serverId: serverId, channelId: channelId, limit: historyLimit("channel:\(serverId):\(channelId)"))
             // См. performReloadHistory: право на архивы в ответе — только за
             // загрузкой, которая отрисовалась и всё расшифровала.
             var keepInlineRight = false
@@ -1652,21 +1821,96 @@ struct WebView {
                 return
             }
 
+            // Дельта (HistoryDelta.swift): как у личной переписки.
+            let epoch = HistoryDelta.keyEpoch(
+                currentKey: NetworkService.shared.currentKey,
+                username: NetworkService.shared.currentUser,
+                conversationKeys: NetworkService.shared.allConversationKeys
+            )
+            let (delta, changed) = HistoryDelta.begin(
+                scope: "channel:\(serverId):\(channelId)",
+                page: currentHistoryPageSession(),
+                epoch: epoch,
+                records: records
+            )
+            let changedRecords = changed.map { records[$0] }
             let renderedMessages = await renderHistoryRecords(
-                records: records,
+                records: changedRecords,
                 serverId: serverId,
                 channelId: channelId,
                 logPrefix: "reloadServerHistory"
             )
 
             guard isCurrentServerHistoryReload(serverId, channelId, reloadToken) else { return }
-            keepInlineRight = !records.contains { decryptVerdict(for: $0.id.trimmingCharacters(in: .whitespacesAndNewlines)).failedWith != nil }
+            keepInlineRight = !changedRecords.contains { decryptVerdict(for: $0.id.trimmingCharacters(in: .whitespacesAndNewlines)).failedWith != nil }
             let encodedHistory = WebView.javascriptLiteral(renderedMessages)
             DispatchQueue.main.async {
                 guard self.isCurrentServerHistoryReload(serverId, channelId, reloadToken) else { return }
+                delta.delivered(renderedIDs: renderedMessages.compactMap { $0["id"] as? String })
                 self.loadServerHistory(serverId: serverId, channelId: channelId, encodedHistory: encodedHistory)
             }
             print("[ZALI][WEBVIEW] reloadServerHistory dispatch server=\(serverId) channel=\(channelId) rendered=\(renderedMessages.count)")
+        }
+
+        /// LOAD_OLDER_HISTORY: страница старее окна (`offset` — сколько уже отдано, см. historyDepth).
+        /// Строки уходят в ту же дельту и ту же загрузку, что и обновление; ответ — `requestId` с числом
+        /// строк. 0 — старее ничего нет, веб перестаёт спрашивать.
+        private func loadOlderHistory(dict: [String: Any]) {
+            let requestId = (dict["requestId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let peer = (dict["peer"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let serverId = (dict["serverId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let channelId = (dict["channelId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let isChannel = !serverId.isEmpty && !channelId.isEmpty
+            let scope = isChannel ? "channel:\(serverId):\(channelId)" : "dm:\(peer)"
+            noteHistoryLimit(scope, dict)
+            func respond(ok: Bool, count: Int) {
+                DispatchQueue.main.async {
+                    self.sendNativeResponse(["requestId": requestId, "ok": ok, "data": ["count": count]])
+                }
+            }
+            guard isChannel || !peer.isEmpty else { return respond(ok: false, count: 0) }
+            Task { [weak self] in
+                guard let self else { return }
+                let offset = self.historyDepth(scope)
+                let (records, ok) = isChannel
+                    ? await self.fetchServerMessagesAsync(serverId: serverId, channelId: channelId, offset: offset, limit: self.historyLimit(scope))
+                    : await self.fetchMessagesAsync(for: peer, offset: offset, limit: self.historyLimit(scope))
+                // Право на архивы в ответе — за страницей, которая отрисовалась и всё расшифровала.
+                var keepInlineRight = false
+                defer { if !keepInlineRight { self.releaseHistoryInlineArchives(scope, taken: true) } }
+                guard ok else { return respond(ok: false, count: 0) }
+                guard !records.isEmpty else { return respond(ok: true, count: 0) }
+
+                let epoch = HistoryDelta.keyEpoch(
+                    currentKey: NetworkService.shared.currentKey,
+                    username: NetworkService.shared.currentUser,
+                    conversationKeys: NetworkService.shared.allConversationKeys
+                )
+                let (delta, changed) = HistoryDelta.begin(
+                    scope: scope,
+                    page: self.currentHistoryPageSession(),
+                    epoch: epoch,
+                    records: records
+                )
+                let changedRecords = changed.map { records[$0] }
+                let rendered = await self.renderHistoryRecords(
+                    records: changedRecords,
+                    serverId: isChannel ? serverId : nil,
+                    channelId: isChannel ? channelId : nil,
+                    logPrefix: "loadOlderHistory"
+                )
+                keepInlineRight = !changedRecords.contains { self.decryptVerdict(for: $0.id.trimmingCharacters(in: .whitespacesAndNewlines)).failedWith != nil }
+                let encoded = WebView.javascriptLiteral(rendered)
+                DispatchQueue.main.async {
+                    delta.delivered(renderedIDs: rendered.compactMap { $0["id"] as? String })
+                    if isChannel {
+                        self.loadServerHistory(serverId: serverId, channelId: channelId, encodedHistory: encoded)
+                    } else {
+                        self.loadHistory(encoded)
+                    }
+                    self.sendNativeResponse(["requestId": requestId, "ok": true, "data": ["count": records.count]])
+                }
+            }
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -1977,7 +2221,11 @@ struct WebView {
                             print("[ZALI][WEBVIEW] SEND_MESSAGE packed clientId=\(clientId) tempPath=\(tempPath) packedAttachments=\(packedAttachments.count)")
                         
                             let fileURL = URL(fileURLWithPath: tempPath)
-                            NetworkService.shared.uploadMessage(sender: sender, receiver: recipient, clientId: clientId, fileURL: fileURL, serverId: serverId, channelId: channelId, keyVersion: keyVersion) { success, messageId, statusCode, responseBody in
+                            NetworkService.shared.uploadMessage(sender: sender, receiver: recipient, clientId: clientId, fileURL: fileURL, serverId: serverId, channelId: channelId, keyVersion: keyVersion, progress: { sent, total in
+                                DispatchQueue.main.async {
+                                    self.sendBusEvent(.onSendProgress, payload: WebView.javascriptLiteral(["clientId": clientId, "sent": sent, "total": total]))
+                                }
+                            }) { success, messageId, statusCode, responseBody in
                                 print("[ZALI][WEBVIEW] SEND_MESSAGE upload callback clientId=\(clientId) success=\(success) messageId=\(messageId ?? "nil") status=\(statusCode.map(String.init) ?? "nil") body=\((responseBody ?? "").prefix(200))")
                                 Coordinator.releaseSendClientId(clientId)
                                 DispatchQueue.main.async {
@@ -2167,14 +2415,23 @@ struct WebView {
                     let serverId = dict["serverId"] as? String ?? ""
                     let channelId = dict["channelId"] as? String ?? ""
                     let key = (dict["key"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let historyPage = (dict["historyPage"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !historyPage.isEmpty { self.setHistoryPageSession(historyPage) }
                     if !serverId.isEmpty && !channelId.isEmpty {
                         print("[ZALI][WEBVIEW] LOAD_SERVER_HISTORY request server=\(serverId) channel=\(channelId)")
                         if !key.isEmpty {
                             NetworkService.shared.currentKey = key
                             NetworkService.shared.persistCurrentKey()
                         }
+                        self.noteHistoryLimit("channel:\(serverId):\(channelId)", dict)
                         self.reloadServerHistory(serverId: serverId, channelId: channelId)
                     }
+                }
+
+                case .loadOlderHistory: do {
+                    let historyPage = (dict["historyPage"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !historyPage.isEmpty { self.setHistoryPageSession(historyPage) }
+                    self.loadOlderHistory(dict: dict)
                 }
 
                 case .resolveTenor: do {
@@ -2226,8 +2483,11 @@ struct WebView {
                         NetworkService.shared.persistCurrentKey()
                         Coordinator.saveLegacyCryptoKey(key)
                     }
+                    let historyPage = (dict["historyPage"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !historyPage.isEmpty { self.setHistoryPageSession(historyPage) }
                     if !peer.isEmpty {
                         print("[ZALI][WEBVIEW] REFRESH_HISTORY peer=\(peer)")
+                        self.noteHistoryLimit("dm:\(peer)", dict)
                         DispatchQueue.main.async {
                             self.scheduleReloadHistory(for: peer, reason: "refreshHistory")
                         }
@@ -2426,7 +2686,11 @@ struct WebView {
                     // их только при возможности `mediaGallery`, которой здесь нет.
                     break
 
-                case .callState, .screenRotation, .clearNotifications, .downloadMessageAttachment, .stageAttachment:
+                case .downloadMessageAttachment: do {
+                    self.downloadMessageAttachment(dict)
+                }
+
+                case .callState, .screenRotation, .clearNotifications, .stageAttachment:
                     // Android-only: сервис переднего плана на время звонка
                     // (OngoingCallService.kt), поворот экрана только для медиа на весь
                     // экран (MainActivity) и снятие уведомлений открытого чата
@@ -2690,10 +2954,14 @@ struct WebView {
             "appearance": true,
             "saveMessageCache": true,
             "downloadAttachment": true,
+            // Крупные вложения по нажатию (DOWNLOAD_MESSAGE_ATTACHMENT, downloadMessageAttachment).
+            "downloadMessageAttachment": true,
             // «Скачивание файлов» в настройках: выбор папки и ответ о сохранении.
             "downloadFolder": true,
             "openExternalUrl": true,
             "serverHistory": true,
+            // Догрузка старее окна переписки по прокрутке (LOAD_OLDER_HISTORY).
+            "olderHistory": true,
             "avatarFetch": true,
             "tenor": true,
             "voice": true,

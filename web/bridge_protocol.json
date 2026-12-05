@@ -36,6 +36,9 @@
       "fields": [
         "key",
         "peer"
+      ],
+      "optional": [
+        "historyPage"
       ]
     },
     "LOAD_SERVER_HISTORY": {
@@ -43,6 +46,20 @@
         "serverId",
         "channelId",
         "key"
+      ],
+      "optional": [
+        "historyPage"
+      ]
+    },
+    "LOAD_OLDER_HISTORY": {
+      "fields": [
+        "requestId"
+      ],
+      "optional": [
+        "peer",
+        "serverId",
+        "channelId",
+        "historyPage"
       ]
     },
     "SAVE_STYLE": {

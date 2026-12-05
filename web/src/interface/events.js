@@ -7,6 +7,11 @@ ZaliMixin(ZaliInterface, class {
     // --- UI Event Binding ---
 
     bindEvents() {
+        // Размытое превью видео (is-lq, attachments.js) снимается, когда загрузился первый кадр.
+        // loadeddata не всплывает — слушаем в фазе перехвата.
+        document.addEventListener('loadeddata', (e) => {
+            if (e.target instanceof HTMLVideoElement) e.target.classList.remove('is-lq');
+        }, true);
         // Метод был на 1512 строк. Разложен по назначению; порядок вызовов —
         // порядок исходных блоков, поэтому очерёдность регистрации слушателей
         // на одном и том же элементе не изменилась.
