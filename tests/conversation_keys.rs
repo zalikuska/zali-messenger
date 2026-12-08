@@ -688,6 +688,22 @@ async fn an_envelope_addressed_in_lowercase_reaches_its_recipient() {
         Some(1),
         "GRIBOED must see the envelope addressed to 'griboed'"
     );
+
+    // Курсор `after` — createdAt из ответа (RFC 3339), в базе другой формат: граничная
+    // секунда входит (`>=`), всё, что раньше курсора, — нет.
+    let created = envelopes[0]["createdAt"].as_str().expect("createdAt").to_string();
+    for (after, expected) in [(created.as_str(), 1usize), ("2999-01-01T00:00:00Z", 0)] {
+        let resp = app
+            .http
+            .get(app.url(&format!("/api/key-envelopes?deviceId=dev_griboed_one&after={}", after.replace('+', "%2B"))))
+            .header("Authorization", griboed.auth_header())
+            .send()
+            .await
+            .expect("list envelopes after");
+        assert!(resp.status().is_success());
+        let list: serde_json::Value = resp.json().await.expect("envelopes json");
+        assert_eq!(list.as_array().map(|e| e.len()), Some(expected), "after={after}");
+    }
 }
 
 /// A republish sweep writes one envelope per device per scope. Notifying on every

@@ -82,6 +82,20 @@ ZaliMixin(ZaliInterface, class {
                 apply: (raw) => this.gifSyncApply(raw),
             },
             {
+                // Заглушённые чаты — одинаково на всех устройствах. Этот ключ сервер читает
+                // сам (settings_sync.rs, is_conversation_muted): пуш по заглушённому чату не
+                // уходит ни в браузер, ни на телефон. Формат — ключи тега пуша:
+                // `dm:<собеседник>` / `<сервер>:<канал>` (локально личка — просто имя).
+                name: 'muted_chats',
+                storageKey: this.mutedChatsStorageKey(),
+                read: () => this.mutedChatsSyncEncode(),
+                apply: (raw) => this.mutedChatsSyncApply(raw),
+                // Первая синхронизация устройства: объединить, а не «сервер перебивает» —
+                // иначе мут, накопленный на втором устройстве до появления синхронизации,
+                // стёрся бы списком первого.
+                mergeFirst: (local, remote) => this.mutedChatsSyncUnion(local, remote),
+            },
+            {
                 // Громкости и выбранные звуки; устройства и подавление эха остаются у машины.
                 name: 'audio_volumes',
                 storageKey: this.audioPrefsStorageKey(),
@@ -122,6 +136,42 @@ ZaliMixin(ZaliInterface, class {
                 },
             },
         ];
+    }
+
+    // Локальный мут → строка для облака. Сервер принимает до 4 КБ на значение: хвост
+    // сверх этого не уходит (сотня с лишним чатов влезает).
+    mutedChatsSyncEncode() {
+        let raw = null;
+        try { raw = localStorage.getItem(this.mutedChatsStorageKey()); } catch (e) { raw = null; }
+        if (raw === null) return null;
+        let map = {};
+        try { map = JSON.parse(raw) || {}; } catch (e) { map = {}; }
+        const keys = Object.keys(map)
+            .filter(key => map[key])
+            .map(key => (key.includes(':') ? key : `dm:${key}`))
+            .sort();
+        while (keys.length && JSON.stringify(keys).length > 4000) keys.pop();
+        return JSON.stringify(keys);
+    }
+
+    mutedChatsSyncUnion(local, remote) {
+        const parse = (raw) => { try { const v = JSON.parse(raw); return Array.isArray(v) ? v : []; } catch (e) { return []; } };
+        return JSON.stringify(Array.from(new Set([...parse(local), ...parse(remote)])).sort());
+    }
+
+    mutedChatsSyncApply(raw) {
+        const keys = JSON.parse(raw);
+        if (!Array.isArray(keys)) return;
+        const next = {};
+        for (const key of keys) {
+            const k = String(key || '').trim();
+            if (!k) continue;
+            next[k.startsWith('dm:') ? k.slice(3) : k] = true;
+        }
+        this.S.mutedChats = next;
+        this.saveStoredMutedChats();
+        this.renderContacts?.();
+        this.renderServerInterface?.();
     }
 
     settingsSyncLoadMeta() {
@@ -221,6 +271,16 @@ ZaliMixin(ZaliInterface, class {
                 const r = remote?.[entry.name];
                 const current = entry.read();
                 let m = meta[entry.name];
+                // Первая встреча с серверной записью у ключа, который умеет сливать
+                // (`mergeFirst`): объединение уходит на сервер как новое значение.
+                if (!m && current !== null && entry.mergeFirst && r && typeof r.v === 'string') {
+                    const union = entry.mergeFirst(current, r.v);
+                    try { if (union !== current) entry.apply(union); } catch (e) { this.trace?.(`settingsSync merge ${entry.name}: ${e?.message || e}`); continue; }
+                    const t = Math.max(Date.now(), Number(r.t || 0) + 1);
+                    meta[entry.name] = { v: union, t };
+                    if (union !== r.v) outgoing[entry.name] = { v: union, t };
+                    continue;
+                }
                 // Первый запуск: считаем локальное «давним» (t=0) — серверное его перебьёт.
                 if (!m && current !== null) m = meta[entry.name] = { v: current, t: 0 };
                 if (m && current !== null && current !== m.v) m = meta[entry.name] = { v: current, t: Date.now() };

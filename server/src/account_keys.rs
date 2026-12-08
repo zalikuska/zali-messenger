@@ -552,6 +552,8 @@ pub(crate) async fn put_account_key_bundle(
         warn!("Новая версия ключа аккаунта {}: v{}", owner, stored.key_version);
         // Собеседники перезаворачивают ключи переписок под новую версию.
         crate::notify_key_republish_peers(&state, &owner, "account-key").await;
+        // Выводимые ключи личных переписок зависят от версии ключа аккаунта.
+        crate::dm_kem::notify_dm_peers_account_key_changed(&state, &owner, stored.key_version).await;
     }
     Json(serde_json::json!({ "revision": stored.revision, "keyVersion": stored.key_version })).into_response()
 }
@@ -584,7 +586,9 @@ pub(crate) async fn get_user_account_keys(
                     }))
                 })
                 .collect();
-            Json(serde_json::json!({ "owner": owner, "keys": keys })).into_response()
+            // Флаги клиента (dm_kem.rs): без `dm-derived-v1` в личку выводимым ключом не пишут.
+            let capabilities = crate::dm_kem::capabilities_of(&state.db, &owner).await;
+            Json(serde_json::json!({ "owner": owner, "keys": keys, "capabilities": capabilities })).into_response()
         }
         Err(e) => {
             error!("account keys {}: {}", owner, e);

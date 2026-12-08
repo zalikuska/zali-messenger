@@ -2,6 +2,8 @@
 // Часть класса ZaliInterface (см. web/src/interface.js). Тела методов
 // перенесены сюда дословно; ZaliMixin копирует дескрипторы на прототип,
 // поэтому поведение и неперечисляемость методов те же, что у class-тела.
+// Сколько обрыв сокета остаётся незаметным в подписи связи (см. paintConnectionNotice).
+const ZALI_WS_NOTICE_GRACE_MS = 10000;
 ZaliMixin(ZaliInterface, class {
 
     // Fills the attachment bytes back into a locally cached copy of a message you
@@ -32,6 +34,21 @@ ZaliMixin(ZaliInterface, class {
         return true;
     }
 
+    // Строка истории без байтов вложения не стирает байты, которые лента уже держит. Так
+    // приходят записи, которые оболочка macOS берёт из своего кеша (cachedHistoryMessage):
+    // байты там лежат отдельно (AttachmentStore), и страница досыпает их сама. Только
+    // заполнение пустого и только для того же вложения: та же позиция и то же имя.
+    keepAttachmentPayloads(incoming, previous) {
+        if (!incoming.some(att => att && !att.dataUrl)) return incoming;
+        const prev = this.normalizeAttachments(previous);
+        if (!prev.some(att => att?.dataUrl)) return incoming;
+        return incoming.map((att, index) => {
+            const from = prev[index];
+            if (!att || att.dataUrl || !from?.dataUrl || from.name !== att.name) return att;
+            return { ...att, dataUrl: from.dataUrl };
+        });
+    }
+
     // Второе, что сверка обязана взять из входящей копии, — правку.
     //
     // finalizePendingMessage находит запись по clientId, а после загрузки истории
@@ -60,6 +77,28 @@ ZaliMixin(ZaliInterface, class {
         return true;
     }
 
+    // Реакции из истории — правда сервера, в том числе пустая. Сервер присылает
+    // `reactions`/`myReactions` в каждой записи (MessageResponse), а оболочки отдают их
+    // массивом всегда, поэтому пустой массив значит «реакций больше нет». Раньше пустой
+    // приход оставлял прежние: реакцию, снятую на другом устройстве, пока это было
+    // офлайн, оно показывало вечно; у своих сообщений (ветка сверки по clientId) реакции
+    // из истории не брались вовсе. Поле отсутствует — не трогаем (старая оболочка).
+    adoptHistoryReactions(store, { msgId = '', reactions, myReactions } = {}) {
+        if (!Array.isArray(store) || !store.length) return false;
+        if (!Array.isArray(reactions)) return false;
+        const id = String(msgId || '').trim();
+        if (!id) return false;
+        const index = store.findIndex(m => String(m.id || '').trim() === id);
+        if (index < 0) return false;
+        const prev = store[index];
+        const nextReactions = this.normalizeReactions(reactions);
+        const nextMine = Array.isArray(myReactions) ? this.normalizeMyReactions(myReactions) : this.normalizeMyReactions(prev.myReactions);
+        if (JSON.stringify(nextReactions) === JSON.stringify(this.normalizeReactions(prev.reactions))
+            && JSON.stringify(nextMine) === JSON.stringify(this.normalizeMyReactions(prev.myReactions))) return false;
+        store[index] = { ...prev, reactions: nextReactions, myReactions: nextMine };
+        return true;
+    }
+
     /**
      * Единый маршрутизатор WS-событий, общий для браузера и нативных оболочек.
      *
@@ -79,6 +118,17 @@ ZaliMixin(ZaliInterface, class {
         if (!payload || typeof payload !== 'object') return false;
         const type = String(payload.type || '').trim();
         if (!type) return false;
+
+        // Выводимые ключи личных переписок (dm_keys.js, server/src/dm_kem.rs):
+        // собеседник опубликовал шифротекст своего направления или сменил ключ аккаунта.
+        if (type === 'dm_kem_available') {
+            void this.handleDmKemAvailable(payload);
+            return true;
+        }
+        if (type === 'account_key_changed') {
+            void this.handleAccountKeyChanged(payload);
+            return true;
+        }
 
         if (type === 'titlebar_announcement') {
             this.showTitlebarAnnouncement(payload);
@@ -331,7 +381,10 @@ ZaliMixin(ZaliInterface, class {
             }
             if (this.S.current) {
                 this.ensureConversationCryptoKey({ peer: this.S.current, reason: 'setContacts' });
-                this.syncActiveConversation({ force: true });
+                // Без force: список контактов о новых сообщениях открытого чата ничего не
+                // говорит. Чат, который ещё не читали, троттлинг не держит (отметки нет);
+                // только что перечитанный switchChat'ом или догонялкой — держит.
+                this.syncActiveConversation();
             }
         }
         this.renderContacts();
@@ -380,6 +433,26 @@ ZaliMixin(ZaliInterface, class {
         setTimeout(run, 250);
     }
 
+    // Одна строка истории упала. Шелл уже отметил её доставленной и в дельте её не пришлёт,
+    // поэтому без вмешательства она пропадает до перезагрузки страницы. Остальную пачку
+    // не теряем (этот catch — на строку). Сброс страницы — не чаще раза в минуту и однократно
+    // на id строки: строка, которая падает всегда, не должна гонять полную пересылку на каждом refresh.
+    historyRowFailed(err, msg, peer) {
+        const id = String(msg?.id || '').trim();
+        this.countStat?.('history.row_failed');
+        this.trace(`loadHistory row failed id=${id} peer=${peer || ''} error=${err?.message || err}`);
+        if (!id) return;
+        if (!this._historyRowFailedIds) this._historyRowFailedIds = new Set();
+        if (this._historyRowFailedIds.has(id)) return;
+        if (this._historyRowFailedIds.size > 500) this._historyRowFailedIds.clear();
+        this._historyRowFailedIds.add(id);
+        const now = Date.now();
+        if (this._historyRowResetAt && now - this._historyRowResetAt < 60000) return;
+        this._historyRowResetAt = now;
+        this.resetHistoryPageSession?.();
+        if (peer) this.scheduleConversationRefresh?.({ peer, reason: 'historyRowFailed' });
+    }
+
     loadHistory(messages) {
         const queue = Array.isArray(messages) ? messages.filter(msg => msg && typeof msg === 'object') : [];
         const seq = ++this.historyLoadSeq;
@@ -391,6 +464,9 @@ ZaliMixin(ZaliInterface, class {
         const historyStartedAt = this.nowMs();
         this.trace(`loadHistory count=${queue.length}`);
         const touchedPeers = new Set();
+        // Для поиска дыры после долгого офлайна (noteHistoryGap): по собеседнику — сколько
+        // строк пришло, было ли среди них уже известное и было ли что-то в переписке до них.
+        const gapStats = new Map();
         // Snapshot taken once for the whole call (not re-checked per message): a
         // peer's first-ever loadHistory batch can span many messages across several
         // requestAnimationFrame slices, and re-checking _historyPrimedPeers per
@@ -441,74 +517,101 @@ ZaliMixin(ZaliInterface, class {
                 if (!peer) continue;
                 // Этого собеседника уже принёс более новый вызов — разбирает он.
                 if (!ownsPeer(peer)) continue;
-                touchedPeers.add(peer);
-                const peerAlreadyPrimed = peersPrimedBeforeThisCall.has(peer);
-                this._historyPrimedPeers.add(peer);
-                this.ensureContact(peer);
-                this.initChat(peer);
-                const arr = this.S.chats[peer];
-                const normalizedAttachments = this.normalizeAttachments(msg.attachments);
-                const normalizedReactions = this.normalizeReactions(msg.reactions);
-                const msgId = String(msg.id || '').trim();
-                const clientId = String(msg.clientId || msg.client_id || '').trim();
-                if (clientId && this.finalizePendingMessage(clientId, msgId, { render: false })) {
-                    this.dropPendingOutbox(clientId);
-                    this.adoptAttachmentPayloads(arr, { msgId, clientId, attachments: normalizedAttachments });
-                    this.markMessageSeen(msg);
-                    continue;
-                }
-                const incoming = {
-                    ...msg,
-                    attachments: normalizedAttachments,
-                    reactions: normalizedReactions,
-                    myReactions: this.normalizeMyReactions(msg.myReactions),
-                    text: this.sanitizeDecryptionErrorText(msg.text),
-                };
-                const incomingKey = this.messageRenderKey(incoming);
-                const existingIndex = msgId
-                    ? arr.findIndex(m => String(m.id || '').trim() === msgId)
-                    : arr.findIndex(m => this.messageRenderKey(m) === incomingKey);
-                if (existingIndex >= 0) {
-                    const prev = arr[existingIndex];
-                    arr[existingIndex] = {
-                        ...prev,
+                try {
+                    touchedPeers.add(peer);
+                    const peerAlreadyPrimed = peersPrimedBeforeThisCall.has(peer);
+                    this._historyPrimedPeers.add(peer);
+                    this.ensureContact(peer);
+                    this.initChat(peer);
+                    const arr = this.S.chats[peer];
+                    const normalizedAttachments = this.normalizeAttachments(msg.attachments);
+                    const normalizedReactions = this.normalizeReactions(msg.reactions);
+                    const msgId = String(msg.id || '').trim();
+                    let gap = gapStats.get(peer);
+                    if (!gap) {
+                        gap = {
+                            delivered: 0,
+                            overlapped: false,
+                            hadBefore: arr.some(m => m && m.status !== 'sending'),
+                            known: new Set(arr.map(m => String(m?.id || '').trim()).filter(Boolean)),
+                        };
+                        gapStats.set(peer, gap);
+                    }
+                    gap.delivered += 1;
+                    if (msgId && gap.known.has(msgId)) gap.overlapped = true;
+                    // Удалено, пока страница истории была в пути (deleted_sync.js).
+                    if (msgId && this.isTombstonedMessage?.(msgId)) continue;
+                    const clientId = String(msg.clientId || msg.client_id || '').trim();
+                    if (clientId && this.finalizePendingMessage(clientId, msgId, { render: false, timestamp: msg.timestamp })) {
+                        this.dropPendingOutbox(clientId);
+                        this.adoptAttachmentPayloads(arr, { msgId, clientId, attachments: normalizedAttachments });
+                        // clientId есть у любого своего сообщения после загрузки истории, так что
+                        // эта ветка — не только «эхо отправки». Правка и реакции, сделанные на
+                        // другом устройстве, пока это было офлайн, приходят только сюда — без
+                        // них устройства расходились навсегда (кэш сообщений хранил старое).
+                        this.adoptEditedContent(arr, { msgId, text: msg.text, reply: msg.reply });
+                        this.adoptHistoryReactions(arr, { msgId, reactions: msg.reactions, myReactions: msg.myReactions });
+                        this.markMessageSeen(msg);
+                        continue;
+                    }
+                    const incoming = {
                         ...msg,
-                        id: msgId || msg.id || prev.id || '',
-                        attachments: normalizedAttachments.length ? normalizedAttachments : this.normalizeAttachments(prev.attachments),
-                        reactions: normalizedReactions.length ? normalizedReactions : this.normalizeReactions(prev.reactions),
-                        myReactions: this.normalizeMyReactions(msg.myReactions?.length ? msg.myReactions : prev.myReactions),
-                        text: this.sanitizeDecryptionErrorText(msg.text) || prev.text || '',
-                        status: 'sent'
-                    };
-                } else {
-                    arr.push({
-                        ...msg,
-                        id: msgId || msg.id || '',
                         attachments: normalizedAttachments,
                         reactions: normalizedReactions,
                         myReactions: this.normalizeMyReactions(msg.myReactions),
                         text: this.sanitizeDecryptionErrorText(msg.text),
-                        status: 'sent'
-                    });
-                    // Catch-up sweeps (reconnect, background contact refresh) land here
-                    // too, not just the live WS push — this is the root fix for
-                    // notifications that used to silently vanish whenever a message
-                    // arrived while the socket was down. Skip the peer's very first
-                    // sync this session (peerAlreadyPrimed=false) so opening a chat
-                    // with existing history doesn't replay it as a notification flood.
-                    if (peerAlreadyPrimed && msg.kind !== 'call' && !this.isDmChatAttended(peer)) {
-                        this.notifyBackgroundMessage({
-                            sender: msg.sender,
+                    };
+                    const incomingKey = this.messageRenderKey(incoming);
+                    const existingIndex = msgId
+                        ? arr.findIndex(m => String(m.id || '').trim() === msgId)
+                        : arr.findIndex(m => this.messageRenderKey(m) === incomingKey);
+                    if (existingIndex >= 0) {
+                        const prev = arr[existingIndex];
+                        arr[existingIndex] = {
+                            ...prev,
+                            ...msg,
+                            id: msgId || msg.id || prev.id || '',
+                            attachments: normalizedAttachments.length
+                                ? this.keepAttachmentPayloads(normalizedAttachments, prev.attachments)
+                                : this.normalizeAttachments(prev.attachments),
+                            // Пустой массив из истории — «реакций нет» (см. adoptHistoryReactions).
+                            reactions: Array.isArray(msg.reactions) ? normalizedReactions : this.normalizeReactions(prev.reactions),
+                            myReactions: this.normalizeMyReactions(Array.isArray(msg.myReactions) ? msg.myReactions : prev.myReactions),
+                            text: this.mergeHistoryText(msg.text, prev.text),
+                            status: 'sent'
+                        };
+                    } else {
+                        arr.push({
+                            ...msg,
+                            id: msgId || msg.id || '',
+                            attachments: normalizedAttachments,
+                            reactions: normalizedReactions,
+                            myReactions: this.normalizeMyReactions(msg.myReactions),
                             text: this.sanitizeDecryptionErrorText(msg.text),
-                            attachmentCount: normalizedAttachments.length,
-                            peer,
-                            messageId: msgId,
-                            timestamp: msg.timestamp,
-                            catchUp: true,
+                            status: 'sent'
                         });
+                        // Catch-up sweeps (reconnect, background contact refresh) land here
+                        // too, not just the live WS push — this is the root fix for
+                        // notifications that used to silently vanish whenever a message
+                        // arrived while the socket was down. Skip the peer's very first
+                        // sync this session (peerAlreadyPrimed=false) so opening a chat
+                        // with existing history doesn't replay it as a notification flood.
+                        if (peerAlreadyPrimed && msg.kind !== 'call' && !this.isDmChatAttended(peer)) {
+                            this.notifyBackgroundMessage({
+                                sender: msg.sender,
+                                text: this.sanitizeDecryptionErrorText(msg.text),
+                                attachmentCount: normalizedAttachments.length,
+                                peer,
+                                messageId: msgId,
+                                timestamp: msg.timestamp,
+                                catchUp: true,
+                            });
+                        }
                     }
+                    this.markMessageSeen(msg);
+                } catch (err) {
+                    this.historyRowFailed(err, msg, peer);
                 }
-                this.markMessageSeen(msg);
             }
             if (index < queue.length) {
                 this.scheduleHistorySlice(() => processBatch(index));
@@ -526,8 +629,16 @@ ZaliMixin(ZaliInterface, class {
                 // Чат перед глазами: всё, что догрузилось, человек видит — это прочитано.
                 if (this.isDmChatAttended(peer)) this.markConversationRead(false, peer);
             });
+            gapStats.forEach((stats, peer) => this.noteHistoryGap?.({ id: `dm:${peer}`, fields: { peer } }, stats));
+            // macOS: строки из кеша оболочки приходят без байтов вложений — досыпаем.
+            this.scheduleNativeAttachmentRestore?.();
+            // Отложенно и только тронутые чаты. Синхронный полный проход здесь шёл на
+            // каждый вызов — а шелл при запуске присылает историю по вызову на переписку
+            // (15–17 подряд): каждый пересобирал весь кеш, а macOS ещё и получал его целиком
+            // с байтами вложений (десятки МБ строкой через мост). Перестановку ключей
+            // normalizeDmChatStore сохраняет сам, полным проходом.
             this.normalizeDmChatStore();
-            this.saveStoredMessageCache();
+            this.scheduleSaveStoredMessageCache(undefined, [...touchedPeers].map(peer => ['chats', peer]));
             if (this.S.navMode !== 'servers') {
                 const storedCurrent = this.loadStoredCurrentContact();
                 const pendingPeers = this.loadPendingOutbox()
@@ -601,23 +712,53 @@ ZaliMixin(ZaliInterface, class {
         this.setConnectionStatus(connected);
     }
 
-    setConnectionStatus(connected) {
-        const wasOn = !!this.S.wsOn;
-        this.S.wsOn = !!connected;
+    // Заметная подпись о связи (#wsPill, полоса на телефоне `body.ws-offline`) не показывает
+    // обрыв сразу. Сокет переподключается сам, и большинство обрывов секундные: смена сети,
+    // сон, серия «receive failure» подряд (журнал macOS: четыре обрыва за 8 с, сокет поднялся).
+    // Раньше каждый такой обрыв показывал «Переподключение…», хотя связь не терялась. Обрыв
+    // показываем, только если сокет не поднялся за окно. Подключение — сразу. Таймер не
+    // перезапускается серией обрывов: иначе частые флапы не показали бы настоящий обрыв вовсе.
+    // S.wsOn здесь не задерживается: от него зависят отправка, присутствие и догонялка.
+    paintConnectionNotice(connected) {
+        if (connected) {
+            if (this._wsNoticeTimer) clearTimeout(this._wsNoticeTimer);
+            this._wsNoticeTimer = null;
+            this.applyConnectionNotice(true);
+            return;
+        }
+        if (this._wsNoticeOffline || this._wsNoticeTimer) return;
+        this._wsNoticeTimer = setTimeout(() => {
+            this._wsNoticeTimer = null;
+            if (this.S.wsOn) return;
+            this.applyConnectionNotice(false);
+            // Сокет не поднимается дольше окна — возможно, токен мёртв (401 на /ws). Проверяем сессию
+            // принудительно: продлить или, если сервер отказал, вернуть на экран входа.
+            void this.ensureSessionTokenFresh('socket-down', { force: true });
+        }, ZALI_WS_NOTICE_GRACE_MS);
+    }
+
+    applyConnectionNotice(connected) {
+        this._wsNoticeOffline = !connected;
         const pill = document.getElementById('wsPill');
         const lbl  = document.getElementById('wsLabel');
         if (pill) pill.className = 'ws-pill' + (connected ? ' on' : '');
         if (lbl)  lbl.textContent = connected ? 'Подключено' : 'Переподключение...';
+        // Body-level flag so the mobile shell can surface a slim reconnect strip
+        // (the desktop #wsPill is hidden on mobile). Only marks "not connected"
+        // once a first status has arrived, so the strip doesn't flash on boot.
+        document.body?.classList.toggle('ws-offline', !connected);
+    }
+
+    setConnectionStatus(connected) {
+        const wasOn = !!this.S.wsOn;
+        this.S.wsOn = !!connected;
+        this.paintConnectionNotice(!!connected);
         // Точка статуса на своей аватарке в сайдбаре (device_activity.js).
         this.updateMeStatusDot();
         this.refreshConnectionInfo?.();
         if (connected && !wasOn) void this.refreshMeDeviceActivity();
         // Точки «в сети» у собеседников (presence.js).
         if (connected !== wasOn) this.onPresenceConnectionChange(!!connected);
-        // Body-level flag so the mobile shell can surface a slim reconnect strip
-        // (the desktop #wsPill is hidden on mobile). Only marks "not connected"
-        // once a first status has arrived, so the strip doesn't flash on boot.
-        document.body?.classList.toggle('ws-offline', !connected);
         // Частота страховочного опроса зависит от того, жив ли сокет
         // (scheduleConversationSyncPolling) — пересчитать при смене состояния.
         if (wasOn !== !!connected && this.messageSyncTimer) this.scheduleConversationSyncPolling();
@@ -648,7 +789,7 @@ ZaliMixin(ZaliInterface, class {
                 if (this._reconnectRefreshTimer) clearTimeout(this._reconnectRefreshTimer);
                 this._reconnectRefreshTimer = setTimeout(() => {
                     this._reconnectRefreshTimer = null;
-                    void this.syncActiveConversation({ force: true });
+                    void this.syncActiveConversation({ force: true, catchUp: true });
                     // Only the ACTIVE conversation was ever caught up above — a message
                     // sent to any OTHER contact while we were offline had nothing pulling
                     // it in: no WS push (we were offline when it fired) and no history
@@ -667,25 +808,42 @@ ZaliMixin(ZaliInterface, class {
                     // On a flaky link that flaps repeatedly, running the whole sweep on
                     // every reconnect saturates the connection pool ("чат не грузит").
                     // At most once per window is enough to catch up missed history.
-                    const catchUpNow = Date.now();
-                    if (catchUpNow - (this._lastReconnectCatchUpAt || 0) >= 20000) {
-                        this._lastReconnectCatchUpAt = catchUpNow;
-                        void this.catchUpBackgroundContactsAfterReconnect();
-                        // Same class of bug as the DM catch-up above, for server channels:
-                        // deliver_server_message (src/main.rs) only pushes to currently
-                        // connected viewers via WS — a channel message posted while this
-                        // client was offline, or simply in a channel/server you weren't
-                        // looking at, has nothing pulling it in afterwards. Only the
-                        // actively open channel got a history refresh; every other channel
-                        // in every other server the user belongs to stayed stale until
-                        // manually clicked.
-                        void this.catchUpBackgroundChannelsAfterReconnect();
-                    }
+                    //
+                    // Same class of bug for server channels: deliver_server_message only
+                    // pushes to currently connected viewers via WS — a channel message posted
+                    // while this client was offline has nothing pulling it in afterwards.
+                    //
+                    // Обрыв внутри окна раньше просто пропускал полный проход — и всё, что
+                    // пришло за ВТОРОЙ обрыв в другие переписки, лежало до следующего обрыва
+                    // через 20+ с или до клика по контакту. Теперь проход откладывается на
+                    // конец окна (один на окно), а не выбрасывается.
+                    this.runReconnectCatchUpSweep();
                 }, 500);
             }
         } else {
             this._reconnectCaughtUp = false;
         }
+    }
+
+    runReconnectCatchUpSweep() {
+        const CATCH_UP_WINDOW_MS = 20000;
+        const since = Date.now() - (this._lastReconnectCatchUpAt || 0);
+        if (since >= CATCH_UP_WINDOW_MS) {
+            if (this._deferredCatchUpTimer) clearTimeout(this._deferredCatchUpTimer);
+            this._deferredCatchUpTimer = null;
+            this._lastReconnectCatchUpAt = Date.now();
+            void this.catchUpBackgroundContactsAfterReconnect();
+            void this.catchUpBackgroundChannelsAfterReconnect();
+            return;
+        }
+        if (this._deferredCatchUpTimer) return;
+        this.trace(`reconnect catch-up deferred in=${CATCH_UP_WINDOW_MS - since}ms`);
+        this._deferredCatchUpTimer = setTimeout(() => {
+            this._deferredCatchUpTimer = null;
+            // Сокет снова лёг — проход сделает следующее подключение.
+            if (!this.S.wsOn || !this.S.session?.token) return;
+            this.runReconnectCatchUpSweep();
+        }, CATCH_UP_WINDOW_MS - since + 50);
     }
 
     async catchUpBackgroundContactsAfterReconnect() {
@@ -695,7 +853,9 @@ ZaliMixin(ZaliInterface, class {
         // fresh launch/reconnect right after login it hadn't necessarily resolved yet —
         // an empty list made this whole catch-up silently iterate zero peers. Refresh
         // it ourselves first so the contact list is authoritative regardless of timing.
-        await this.loadContacts();
+        // Загрузку, начатую стартом меньше 15 с назад, переиспользуем (дожидаемся её),
+        // а не повторяем: на старте это был второй GET /api/contacts через ~0,5 с.
+        await this.loadContactsUnlessFresh(15000);
         const activePeer = String(this.S.current || '').trim();
         const peers = (this.S.contacts || []).filter(peer => peer && peer !== activePeer);
         for (const peer of peers) {
@@ -706,7 +866,7 @@ ZaliMixin(ZaliInterface, class {
                 // other than the open one never re-synced, leaving their sidebar preview
                 // and unread badge stuck on pre-disconnect state until you clicked in.
                 if (this.nativeSupports('sendMessage')) {
-                    this.postNativeMessage({ type: NativeMessageTypes.REFRESH_HISTORY, key, peer });
+                    this.postNativeMessage({ type: NativeMessageTypes.REFRESH_HISTORY, key, peer, catchUp: true });
                 } else {
                     await this.loadBrowserDmHistory(peer, key);
                 }
@@ -720,8 +880,8 @@ ZaliMixin(ZaliInterface, class {
         if (!this.S.session?.token) return;
         // Same staleness-on-launch race as loadContacts() above: refresh the server
         // list ourselves rather than trusting whatever bootstrapSession's independent
-        // loadServers() call has resolved by now.
-        await this.loadServers({ silent: true });
+        // loadServers() call has resolved by now. Свежую (<15 с) загрузку — дождаться.
+        await this.loadServersUnlessFresh(15000);
         const activeServer = String(this.S.activeServer || '').trim();
         const activeChannel = String(this.S.activeChannel || '').trim();
         for (const server of this.S.servers || []) {
@@ -732,7 +892,7 @@ ZaliMixin(ZaliInterface, class {
                 if (!cid || this.isVoiceChannel(channel)) continue;
                 if (sid === activeServer && cid === activeChannel) continue;
                 try {
-                    await this.loadServerMessages(sid, cid, { silent: true });
+                    await this.loadServerMessages(sid, cid, { silent: true, catchUp: true });
                 } catch (e) {
                     this.trace(`catchUpBackgroundChannelsAfterReconnect failed server=${sid} channel=${cid} error=${e?.message || e}`);
                 }
@@ -917,6 +1077,9 @@ ZaliMixin(ZaliInterface, class {
     removeMessageFromState(messageId) {
         const id = String(messageId || '').trim();
         if (!id) return false;
+        // До поиска: кадр удаления мог обогнать страницу истории с этим сообщением
+        // (deleted_sync.js) — тогда её разбор не должен вернуть его обратно.
+        this.rememberTombstone?.(id);
         const found = this.findMessageById(id);
         if (!found) return false;
         const list = found.serverKey ? this.S.serverChats[found.serverKey] : this.S.chats[found.peer];

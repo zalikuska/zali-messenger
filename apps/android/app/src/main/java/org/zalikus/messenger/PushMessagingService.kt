@@ -73,6 +73,12 @@ class PushMessagingService : FirebaseMessagingService() {
                 put("receiver", recipient)
                 put("text", payload.text)
                 put("attachments", org.json.JSONArray())
+                // Время отправки: сюда сообщение попадает в веб только при открытии приложения,
+                // иногда через часы, и без метки веб ставил ему время открытия. `sentAt` — время
+                // сервера из пуша; старый сервер его не шлёт — тогда время из архива.
+                val sentAt = data["sentAt"].orEmpty()
+                if (sentAt.isNotEmpty()) put("timestamp", sentAt)
+                else if (payload.timestamp > 0) put("timestamp", payload.timestamp)
                 payload.reply?.let { put("reply", it) }
                 serverId?.let { put("serverId", it) }
                 channelId?.let { put("channelId", it) }

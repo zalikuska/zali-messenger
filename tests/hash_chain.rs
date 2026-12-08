@@ -1434,3 +1434,97 @@ async fn a_malformed_scope_is_refused_rather_than_treated_as_a_new_conversation(
         );
     }
 }
+
+// ============================================================
+// DELETION FEED: tombstones for devices that missed `message_deleted`
+// ============================================================
+
+async fn deleted_feed(app: &TestApp, user: &RegisteredUser, params: &[(&str, &str)]) -> serde_json::Value {
+    let resp = app
+        .http
+        .get(app.url("/api/conversations/deleted-messages"))
+        .query(params)
+        .header("Authorization", user.auth_header())
+        .send()
+        .await
+        .expect("deleted feed request");
+    assert_eq!(resp.status(), 200, "deleted feed failed");
+    resp.json().await.expect("deleted feed json")
+}
+
+fn feed_ids(feed: &serde_json::Value) -> Vec<String> {
+    feed["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .map(|item| item["id"].as_str().expect("id").to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_device_that_missed_the_delete_frame_learns_it_from_the_feed() {
+    let app = spawn_app().await;
+    let alice = register_user(&app, "alice", "hunter22").await;
+    let bob = register_user(&app, "bob", "hunter22").await;
+    let carol = register_user(&app, "carol", "hunter22").await;
+
+    let kept = send_dm(&app, &alice, "bob", &message_archive("alice", "останется", "k", vec![])).await;
+    let gone = send_dm(&app, &alice, "bob", &message_archive("alice", "исчезнет", "k", vec![])).await;
+    // A first call with no cursor, as a device that never asked before.
+    let first = deleted_feed(&app, &bob, &[]).await;
+    assert!(feed_ids(&first).is_empty());
+    let cursor = first["cursor"].as_i64().expect("cursor");
+
+    assert_eq!(delete(&app, &alice, &gone).await.status(), 204);
+
+    // Bob (the other side) sees the tombstone, with the peer it belongs to.
+    let feed = deleted_feed(&app, &bob, &[("after", &cursor.to_string())]).await;
+    assert_eq!(feed_ids(&feed), vec![gone.clone()]);
+    assert_eq!(feed["items"][0]["peer"], serde_json::json!("alice"));
+    assert_eq!(feed["items"][0]["scope"], serde_json::json!("dm:alice:bob"));
+    assert!(!feed_ids(&feed).contains(&kept));
+    // The sender's other devices need it just the same.
+    let own = deleted_feed(&app, &alice, &[("after", &cursor.to_string())]).await;
+    assert_eq!(feed_ids(&own), vec![gone.clone()]);
+    assert_eq!(own["items"][0]["peer"], serde_json::json!("bob"));
+    // A stranger learns nothing about someone else's conversation.
+    let stranger = deleted_feed(&app, &carol, &[("after", &cursor.to_string())]).await;
+    assert!(feed_ids(&stranger).is_empty());
+    // ...but the cursor still advances for them, so the scan does not repeat.
+    assert!(stranger["cursor"].as_i64().unwrap() >= feed["cursor"].as_i64().unwrap());
+
+    // The next call from the returned cursor is empty: nothing is reported twice.
+    let next_cursor = feed["cursor"].as_i64().unwrap().to_string();
+    let again = deleted_feed(&app, &bob, &[("after", next_cursor.as_str())]).await;
+    assert!(feed_ids(&again).is_empty());
+
+    // A device with no cursor at all sees recent deletions by time.
+    let fresh = deleted_feed(&app, &bob, &[("since", "2000-01-01T00:00:00Z")]).await;
+    assert_eq!(feed_ids(&fresh), vec![gone]);
+}
+
+#[tokio::test]
+async fn the_deletion_feed_pages_by_scanned_rows() {
+    let app = spawn_app().await;
+    let alice = register_user(&app, "alice", "hunter22").await;
+    let bob = register_user(&app, "bob", "hunter22").await;
+
+    let start = deleted_feed(&app, &bob, &[]).await["cursor"].as_i64().unwrap();
+    let mut ids = Vec::new();
+    for n in 0..3 {
+        let id = send_dm(&app, &alice, "bob", &message_archive("alice", &format!("m{n}"), "k", vec![])).await;
+        assert_eq!(delete(&app, &alice, &id).await.status(), 204);
+        ids.push(id);
+    }
+    let mut seen = Vec::new();
+    let mut cursor = start;
+    for _ in 0..5 {
+        let page = deleted_feed(&app, &bob, &[("after", &cursor.to_string()), ("limit", "2")]).await;
+        seen.extend(feed_ids(&page));
+        cursor = page["cursor"].as_i64().unwrap();
+        if page["more"] != serde_json::json!(true) {
+            break;
+        }
+    }
+    assert_eq!(seen, ids);
+}

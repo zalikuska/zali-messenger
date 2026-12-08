@@ -289,12 +289,19 @@ ZaliMixin(ZaliInterface, class {
             channelId: found.msg.channelId || null,
             reason: 'submitMessageEdit',
         }) || this.loadStoredCryptoKey();
+        const editPeer = isServers ? null : (found.msg.sender === this.myName() ? found.msg.receiver : found.msg.sender);
+        const isDmEdit = !isServers && this.isDmScope(this.conversationScopeKey(editPeer));
         if (!cryptoKey) {
+            const reason = isDmEdit ? this.dmKeyBlockFor(editPeer) : '';
+            if (isDmEdit) {
+                this.showToast?.({ title: 'Сообщение не изменено', text: this.dmKeyBlockText(reason, editPeer), tone: 'warning' });
+            }
             this.addLogEntry({ type: 'ERROR', msg: 'Для редактирования нужен E2E-ключ', ts: new Date().toLocaleTimeString() });
             return false;
         }
 
-        const keyVersion = Number(found.msg.keyVersion || 2) || 2;
+        // Правка личной переписки шифруется выведенным ключом — так и помечается.
+        const keyVersion = isDmEdit ? ZaliInterface.DM_DERIVED_KEY_VERSION : (Number(found.msg.keyVersion || 2) || 2);
         // The quote and the call record ride along unchanged: an edit changes the
         // text, not what the message was a reply to.
         const replyPayload = found.msg.reply

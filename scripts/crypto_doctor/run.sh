@@ -32,6 +32,8 @@ run "post-quantum envelopes (ML-KEM-768 vs OpenSSL, v3, device pins)" \
     node scripts/crypto_doctor/check_pq.mjs
 run "account keys (Rust/WASM Argon2id + ML-KEM, login keys, bundle, v4, pins)" \
     node scripts/crypto_doctor/check_account_keys.mjs
+run "derived DM keys (ECDH + deterministic ML-KEM, no envelopes)" \
+    node scripts/crypto_doctor/check_dm_keys.mjs
 run "embedded WASM matches crypto/kdf_wasm" python3 scripts/build_kdf_wasm.py --check
 
 if [ "$WITH_ARCHIVE" = "1" ]; then

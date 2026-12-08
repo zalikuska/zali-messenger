@@ -32,8 +32,10 @@ const NativeMessageTypes = window.ZaliNativeMessageTypes || Object.freeze({
     SET_SESSION: 'SET_SESSION',
     REFRESH_HISTORY: 'REFRESH_HISTORY',
     LOAD_SERVER_HISTORY: 'LOAD_SERVER_HISTORY',
+    LOAD_OLDER_HISTORY: 'LOAD_OLDER_HISTORY',
     SAVE_STYLE: 'SAVE_STYLE',
     SAVE_MESSAGE_CACHE: 'SAVE_MESSAGE_CACHE',
+    ATTACHMENT_STORE: 'ATTACHMENT_STORE',
     SAVE_PENDING_OUTBOX: 'SAVE_PENDING_OUTBOX',
     DOWNLOAD_ATTACHMENT: 'DOWNLOAD_ATTACHMENT',
     OPEN_EXTERNAL_URL: 'OPEN_EXTERNAL_URL',
@@ -164,7 +166,8 @@ const DefaultApiRoutes = Object.freeze({
     // Время сервера: окно конвертов v2 (key_resolution.js) — зеркало api_routes.js.
     time: apiRoute('/time'),
     keyEnvelopes: {
-        list: (deviceId = '', { account = false } = {}) => apiRoute(`/key-envelopes${deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : ''}${account ? `${deviceId ? '&' : '?'}account=1` : ''}`),
+        // after — только конверты не старше этой отметки (createdAt из ответа): курсор клиента.
+        list: (deviceId = '', { account = false, after = '' } = {}) => apiRoute(`/key-envelopes${deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : ''}${account ? `${deviceId ? '&' : '?'}account=1` : ''}${after ? `${deviceId || account ? '&' : '?'}after=${encodeURIComponent(after)}` : ''}`),
         base: apiRoute('/key-envelopes'),
     },
     conversationKeys: {
@@ -200,6 +203,11 @@ const DefaultApiRoutes = Object.freeze({
     account: {
         keyBundle: apiRoute('/account/key-bundle'),
         keysOf: (username) => apiRoute(`/users/${encodeURIComponent(username)}/account-keys`),
+        // Шифротексты ML-KEM выводимых ключей личных переписок (dm_keys.js, server/src/dm_kem.rs).
+        dmKem: apiRoute('/dm-kem'),
+        dmKemFrom: (sender) => apiRoute(`/dm-kem?sender=${encodeURIComponent(sender)}`),
+        // Флаги клиента: `dm-derived-v1` — умеет выводимые ключи личек.
+        capabilities: apiRoute('/account/capabilities'),
     },
     gifs: {
         config: apiRoute('/gifs/config'),
@@ -224,7 +232,7 @@ const DefaultApiRoutes = Object.freeze({
         join: (code) => apiRoute(`/invites/${encodeURIComponent(code)}/join`),
     },
     messages: {
-        direct: (user, { inlineArchives = false, limit = 0, offset = 0 } = {}) => apiRoute(`/messages/${encodeURIComponent(user)}?${[limit ? `limit=${limit}&offset=${offset}` : '', inlineArchives ? 'inlineArchives=true' : ''].filter(Boolean).join('&')}`.replace(/\?$/, '')),
+        direct: (user, { inlineArchives = false, limit = 0, offset = 0, since = '' } = {}) => apiRoute(`/messages/${encodeURIComponent(user)}?${[limit ? `limit=${limit}&offset=${offset}` : '', inlineArchives ? 'inlineArchives=true' : '', since ? `since=${encodeURIComponent(since)}` : ''].filter(Boolean).join('&')}`.replace(/\?$/, '')),
         reaction: (id) => apiRoute(`/message/${encodeURIComponent(id)}/reaction`),
         remove: (id) => apiRoute(`/message/${encodeURIComponent(id)}`),
         edit: (id) => apiRoute(`/message/${encodeURIComponent(id)}`),
@@ -502,7 +510,14 @@ class ZaliInterface {
         // Замер видеокодеков движка (voice_sfu.js) — заранее: список должен уйти уже с
         // первым событием звонка (инвайт/принятие), иначе отправитель через SFU выбирает
         // H.264, а повышать кодек посреди показа нельзя (перезапуск потока у всех).
-        setTimeout(() => { try { void this.ensureVoiceCodecCaps?.(); } catch (e) {} }, 0);
+        // Но не в самом старте: замер стоит 115–128 мс основного потока при CPU ×6
+        // (RTCRtpSender.getCapabilities + mediaCapabilities), а старт и так самый
+        // загруженный момент. Первое простое окно (не позже 4 с) успевает к любому
+        // звонку, кроме принятого в первые секунды — тот запросит замер сам
+        // (voiceVideoDecodeCodecs). WebKit без requestIdleCallback — таймер.
+        const probeCodecs = () => { try { void this.ensureVoiceCodecCaps?.(); } catch (e) {} };
+        if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(probeCodecs, { timeout: 4000 });
+        else setTimeout(probeCodecs, 2500);
 
         // Register UI update commands on the bus
         const E = window.ZaliBusEvents || {};

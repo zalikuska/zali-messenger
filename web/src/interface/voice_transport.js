@@ -570,7 +570,6 @@ ZaliMixin(ZaliInterface, class {
                     // Без interactive: пуш не должен открывать окно пароля без действия
                     // человека — запрос пароля остаётся в настройках и в шапке чата.
                     void this.refreshOwnAccountState?.({ reason: 'device_approved_push', interactive: false });
-                    void this.retryPublishConversationKeys({ reason: 'device_approved_push' });
                 } else if (payload && typeof payload === 'object' && payload.type && this.dispatchRealtimeEvent(payload)) {
                     // Общий маршрутизатор (state_sync.js) — ТОТ ЖЕ, в который
                     // нативные оболочки отдают нераспознанные кадры. Ветка стоит

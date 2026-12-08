@@ -914,6 +914,11 @@ pub(crate) struct KeyEnvelopeQuery {
     /// 1 — отдать и конверты, адресованные аккаунту (v4).
     #[serde(default)]
     pub(crate) account: Option<i64>,
+    /// Только конверты с `created_at >= after` — курсор клиента (строка того же вида,
+    /// что `createdAt` в ответе, RFC 3339): обычная синхронизация не
+    /// скачивает заново весь набор. Старый клиент параметра не шлёт.
+    #[serde(default)]
+    pub(crate) after: Option<String>,
 }
 
 pub(crate) async fn post_vault_event(
@@ -1290,6 +1295,13 @@ pub(crate) async fn get_key_envelopes(
     // this cuts off can only be material that has since been superseded or that the
     // client already imported. `ORDER BY created_at DESC` picks the window, then the
     // rows are handed back oldest-first so the client's import order is unchanged.
+    let after = query
+        .after
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.len() <= 40)
+        .unwrap_or("")
+        .to_string();
     let rows = sqlx::query_as::<_, KeyEnvelopeRecord>(
         // `rowid` breaks ties, and it is load-bearing rather than tidy: created_at has
         // one-second resolution, so a burst of envelopes written in the same second
@@ -1303,6 +1315,9 @@ pub(crate) async fn get_key_envelopes(
              FROM conversation_key_envelopes
              WHERE owner = ? AND (? IS NULL OR recipient_device_id = ?
                                   OR (? AND recipient_device_id = 'account'))
+               -- `after` приходит в виде createdAt из ответа (RFC 3339, `…T…Z`), а в базе
+               -- CURRENT_TIMESTAMP (`YYYY-MM-DD HH:MM:SS`): datetime() приводит оба к одному.
+               AND (? = '' OR datetime(created_at) >= datetime(?))
              ORDER BY created_at DESC, rowid DESC
              LIMIT ?
            ) ORDER BY created_at ASC, rid ASC",
@@ -1313,6 +1328,8 @@ pub(crate) async fn get_key_envelopes(
     // Конверты аккаунту — только клиенту, который их понимает (`account=1`): старый
     // клиент пытался бы открыть каждый своим ключом устройства.
     .bind(query.account.unwrap_or(0) != 0)
+    .bind(after.clone())
+    .bind(after)
     .bind(MAX_KEY_ENVELOPES_PER_FETCH)
     .fetch_all(&state.db)
     .await;

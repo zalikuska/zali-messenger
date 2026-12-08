@@ -16,6 +16,9 @@ run() {
 }
 
 run "уведомления" node scripts/notify_doctor/check_notifications.mjs
+run "время сообщения и догрузка" node scripts/notify_doctor/check_message_time.mjs
+run "расхождение истории между устройствами" node scripts/notify_doctor/check_history_divergence.mjs
+run "заглушённые чаты в синхронизации настроек" node scripts/notify_doctor/check_muted_sync.mjs
 run "service worker" node scripts/notify_doctor/check_service_worker.mjs
 run "звуки" node scripts/notify_doctor/check_sounds.mjs
 

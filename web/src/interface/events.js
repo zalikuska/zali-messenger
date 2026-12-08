@@ -626,6 +626,15 @@ ZaliMixin(ZaliInterface, class {
                         return;
                     }
                 }
+                // ПКМ по фото из ленты — своё меню (копировать без разворачивания),
+                // а не меню реакций.
+                const photo = e.target.closest('img.media-img');
+                if (photo && !photo.classList.contains('compact') && photo.closest('.msg[data-message-id]')) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this.openImageContextMenu(photo, e.clientX, e.clientY);
+                    return;
+                }
                 const msgEl = e.target.closest('.msg[data-message-id]');
                 if (!msgEl) return;
                 const messageId = msgEl.getAttribute('data-message-id');

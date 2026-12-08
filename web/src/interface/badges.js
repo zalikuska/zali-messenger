@@ -104,7 +104,9 @@ ZaliMixin(ZaliInterface, class {
     setChatHdrPeerName(name, peer) {
         const el = document.getElementById('chatHdrName');
         if (!el) return;
-        el.textContent = name;
+        // Имя — в отдельном span с обрезкой «…»: голый текст в flex-строке шапки
+        // переносился на несколько строк и выталкивал подпись («в сети») за экран.
+        el.innerHTML = `<span class="chat-hdr-peer">${this.esc(name)}</span>`;
         const badge = peer ? this.badgeHTML('user', peer) : '';
         if (badge) el.insertAdjacentHTML('beforeend', badge);
     }

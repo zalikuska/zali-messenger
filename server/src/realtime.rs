@@ -26,6 +26,46 @@ use tracing::{info, trace, warn};
 /// исходящим событием не совпадёт.
 pub(crate) const WS_CLOSE_SENTINEL: &str = "\u{0}zali:close";
 
+/// Сколько ждём, пока запись кадра в сокет уйдёт в ядро. Запись без предела вешала
+/// цикл соединения на мёртвом пути (ноутбук уснул, телефон сменил сеть) до таймаута
+/// TCP — на Linux до ~15 минут; всё это время очередь соединения копилась и кадры
+/// выбрасывались, а клиент, раз сокет «жив», не догружал пропущенное.
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Тишина на входе, после которой соединение считается мёртвым. Все клиенты шлют
+/// своё `ping` раз в 25 с, а браузер и URLSession/OkHttp ещё и сами отвечают Pong на
+/// наш Ping раз в 20 с — 3 минуты без единого входящего кадра живой сокет не даёт.
+/// (Прежний таймаут 70 с снимал здоровые соединения, пока у части клиентов не было
+/// своего heartbeat: tokio-tungstenite не отправлял Pong без записи.)
+const WS_INBOUND_SILENCE: Duration = Duration::from_secs(180);
+
+/// Сколько ждём места в очереди для команды «закройся» переполненному соединению.
+const WS_CLOSE_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Закрывает соединение, чья очередь переполнена: «закройся» встаёт в очередь
+/// следом за уже накопленным, когда освободится место. Так соединение не остаётся
+/// «живым» с дырой: клиент переподключается, и догрузка после реконнекта приносит
+/// выброшенное. Если сокет не разгребается вовсе, его снимет `WS_WRITE_TIMEOUT` —
+/// тогда `send` вернёт ошибку и ждать нечего.
+fn close_overflowed_connection(conn: mpsc::Sender<String>) {
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(
+            WS_CLOSE_ENQUEUE_TIMEOUT,
+            conn.send(WS_CLOSE_SENTINEL.to_string()),
+        )
+        .await;
+    });
+}
+
+/// Отправка кадра в сокет с пределом времени (`WS_WRITE_TIMEOUT`). `false` — сокет
+/// мёртв или не принимает: соединение надо закрыть.
+async fn send_frame(socket: &mut WebSocket, frame: WsMessage) -> bool {
+    matches!(
+        tokio::time::timeout(WS_WRITE_TIMEOUT, socket.send(frame)).await,
+        Ok(Ok(()))
+    )
+}
+
 /// Закрывает все живые WebSocket пользователя. Авторизация WS проверяется только на
 /// хендшейке, поэтому без этого смена пароля, выход «везде», отзыв устройства и
 /// блокировка оставляли открытый сокет (с украденным токеном) рабочим навсегда
@@ -34,7 +74,13 @@ pub(crate) fn disconnect_user_sockets(state: &AppState, username: &str) {
     if let Some((_, conns)) = state.user_connections.remove(username) {
         info!("[WS] '{}': закрываю {} соединений (сессия отозвана)", username, conns.len());
         for tx in conns {
-            let _ = tx.try_send(WS_CLOSE_SENTINEL.to_string());
+            // Очередь полна — «закройся» потерялся бы, и сокет с отозванной сессией
+            // остался бы рабочим. Ждём места (или смерти сокета).
+            if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
+                tx.try_send(WS_CLOSE_SENTINEL.to_string())
+            {
+                close_overflowed_connection(tx);
+            }
         }
     }
 }
@@ -73,18 +119,23 @@ pub(crate) async fn send_payload_to_user(
         match conn.try_send(payload.clone()) {
             Ok(()) => sent += 1,
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                // Buffer is momentarily full (bursty/slow consumer). Drop just this
-                // payload and KEEP the connection registered. Previously we removed
-                // the sender here, but the socket task holds its own `tx` clone (used
-                // for cleanup on disconnect), so the socket stayed open — the client
-                // believed it was connected yet silently stopped receiving anything
-                // until a manual reconnect. Genuinely dead sockets are still reaped by
-                // the is_closed() sweep below and on the next delivery.
+                // Очередь полна (медленный или мёртвый получатель). Кадр выброшен — и
+                // раньше соединение оставалось зарегистрированным: клиент считал себя
+                // подключённым, а выброшенное сообщение появлялось только после
+                // следующего обрыва (догрузка запускается переподключением). Теперь
+                // соединение снимается с рассылки и закрывается вслед за накопленным
+                // (close_overflowed_connection): клиент переподключится и догрузит.
+                // Простое удаление из реестра, как было до этого, не годилось — задача
+                // сокета держит свой `tx` и не узнавала, что её больше не кормят.
                 failed = true;
+                if let Some(mut conns) = state.user_connections.get_mut(username) {
+                    conns.retain(|existing| !existing.same_channel(&conn));
+                }
                 warn!(
-                    "WS send buffer full label={} username={} payload dropped, connection kept",
+                    "WS send buffer full label={} username={} payload dropped, closing connection for catch-up",
                     label, username
                 );
+                close_overflowed_connection(conn);
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                 failed = true;
@@ -425,6 +476,7 @@ pub(crate) async fn handle_socket(
     // failing instead, which is what the `rx.recv()` arm below already does.
     let mut inbound_window_start = Instant::now();
     let mut inbound_in_window: u32 = 0;
+    let mut last_inbound = Instant::now();
     let mut keepalive = tokio::time::interval(Duration::from_secs(20));
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // interval()'s first tick resolves immediately — consume it so a freshly opened
@@ -434,18 +486,26 @@ pub(crate) async fn handle_socket(
     loop {
         tokio::select! {
             _ = keepalive.tick() => {
-                if socket.send(WsMessage::Ping(Vec::new())).await.is_err() {
+                if last_inbound.elapsed() >= WS_INBOUND_SILENCE {
+                    warn!(
+                        "WS inbound silent for {}s, closing username={}",
+                        last_inbound.elapsed().as_secs(),
+                        username
+                    );
+                    break;
+                }
+                if !send_frame(&mut socket, WsMessage::Ping(Vec::new())).await {
                     warn!("WS keepalive ping failed username={}", username);
                     break;
                 }
             }
             Some(msg) = rx.recv() => {
                 if msg == WS_CLOSE_SENTINEL {
-                    let _ = socket.send(WsMessage::Close(None)).await;
+                    let _ = send_frame(&mut socket, WsMessage::Close(None)).await;
                     break;
                 }
                 trace!("WS outbound username={} bytes={}", username, msg.len());
-                if socket.send(WsMessage::Text(msg)).await.is_err() {
+                if !send_frame(&mut socket, WsMessage::Text(msg)).await {
                     warn!("WS outbound send failed username={}", username);
                     break;
                 }
@@ -454,6 +514,7 @@ pub(crate) async fn handle_socket(
                 if matches!(result, Some(Ok(_))) {
                     // Proof of life for this socket's push presence (a pong counts).
                     crate::note_connection_inbound(&state, presence_id);
+                    last_inbound = Instant::now();
                 }
                 match result {
                     Some(Ok(WsMessage::Text(_) | WsMessage::Binary(_) | WsMessage::Ping(_))) if {
@@ -557,7 +618,7 @@ pub(crate) async fn handle_socket(
                                         "type": "pong",
                                         "ts": Utc::now().timestamp_millis(),
                                     });
-                                    if socket.send(WsMessage::Text(pong.to_string())).await.is_err() {
+                                    if !send_frame(&mut socket, WsMessage::Text(pong.to_string())).await {
                                         warn!("WS pong send failed username={}", username);
                                         break;
                                     }
@@ -574,7 +635,7 @@ pub(crate) async fn handle_socket(
                     }
                     Some(Ok(WsMessage::Ping(data))) => {
                         trace!("WS ping username={} bytes={}", username, data.len());
-                        let _ = socket.send(WsMessage::Pong(data)).await;
+                        let _ = send_frame(&mut socket, WsMessage::Pong(data)).await;
                     }
                     Some(Ok(WsMessage::Pong(_))) => {
                         trace!("WS pong username={}", username);
@@ -656,5 +717,75 @@ pub(crate) async fn handle_socket(
             );
             leave_voice_room(&state_for_cleanup, &username_for_cleanup, VoiceLeave::Implicit).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{build_app_state, Config};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    async fn test_state() -> Arc<AppState> {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "zali-realtime-test-{}-{}",
+            std::process::id(),
+            n
+        ));
+        build_app_state(dir, Config::from_env()).await
+    }
+
+    #[tokio::test]
+    async fn an_overflowed_connection_is_closed_so_the_client_catches_up() {
+        let state = test_state().await;
+        let (tx, mut rx) = mpsc::channel::<String>(2);
+        state
+            .user_connections
+            .entry("bob".to_string())
+            .or_default()
+            .push(tx);
+
+        assert_eq!(send_payload_to_user(&state, "bob", "one".into(), "test").await, 1);
+        assert_eq!(send_payload_to_user(&state, "bob", "two".into(), "test").await, 1);
+        // The queue is full: this frame is lost, so the connection must not stay
+        // registered as if nothing happened.
+        assert_eq!(send_payload_to_user(&state, "bob", "three".into(), "test").await, 0);
+        let still_registered = state
+            .user_connections
+            .get("bob")
+            .map(|conns| conns.len())
+            .unwrap_or(0);
+        assert_eq!(still_registered, 0, "overflowed connection stays in the fan-out");
+        // Nothing more is dropped into it.
+        assert_eq!(send_payload_to_user(&state, "bob", "four".into(), "test").await, 0);
+
+        // What was queued is still delivered, then the socket is told to close.
+        assert_eq!(rx.recv().await.as_deref(), Some("one"));
+        assert_eq!(rx.recv().await.as_deref(), Some("two"));
+        let close = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("close command enqueued once there is room");
+        assert_eq!(close.as_deref(), Some(WS_CLOSE_SENTINEL));
+    }
+
+    #[tokio::test]
+    async fn revoking_a_session_closes_even_a_full_socket() {
+        let state = test_state().await;
+        let (tx, mut rx) = mpsc::channel::<String>(1);
+        tx.try_send("busy".into()).unwrap();
+        state
+            .user_connections
+            .entry("eve".to_string())
+            .or_default()
+            .push(tx);
+        disconnect_user_sockets(&state, "eve");
+        assert_eq!(rx.recv().await.as_deref(), Some("busy"));
+        let close = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("close command after the backlog");
+        assert_eq!(close.as_deref(), Some(WS_CLOSE_SENTINEL));
     }
 }

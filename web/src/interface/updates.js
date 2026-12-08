@@ -377,6 +377,11 @@ ZaliMixin(ZaliInterface, class {
             // Блокирует только подписанный релиз: неподписанный поставить нельзя, и экран
             // без выхода стал бы вечным замком по одному слову сервера.
             const blocking = critical && releaseSigned;
+            // Ниже минимальной поддерживаемой версии обновление обязательно, даже если
+            // последний релиз необязательный: иначе пропустивший обязательную сборку
+            // получил бы «Позже» вместо неё (сервер: app_min_supported).
+            const minSupported = String(data?.minSupported || '').trim();
+            const belowMin = !!minSupported && this.compareVersions(currentVersion, minSupported) < 0;
             // Патчноут (картинки, видео, текст) — экран обновления, update_screen.js.
             const patchNotes = this.sanitizePatchNotes?.(data?.patchNotes) || null;
             if (blocking) {
@@ -403,7 +408,7 @@ ZaliMixin(ZaliInterface, class {
                 sha256: String(data?.sha256 || ''),
                 signature: String(data?.signature || ''),
                 releaseSigned,
-                mandatory: !!data?.mandatory || blocking,
+                mandatory: !!data?.mandatory || blocking || belowMin,
                 critical: blocking,
                 downloading: false,
                 progress: 0,

@@ -271,6 +271,22 @@ impl PushNotification {
         self
     }
 
+    /// Время, когда сервер принял сообщение (RFC 3339), — `sentAt` в данных пуша.
+    ///
+    /// Android кладёт расшифрованный в фоне текст в очередь (`PendingPush.kt`) и отдаёт
+    /// вебу при открытии приложения — иногда через часы. Без метки веб ставил сообщению
+    /// время открытия; время из архива пишут часы отправителя, а у строк истории и кадра
+    /// доставки — время сервера, и лента должна сходиться с ними.
+    pub(crate) fn with_sent_at(mut self, sent_at: chrono::DateTime<chrono::Utc>) -> Self {
+        if let Some(data) = self.data.as_object_mut() {
+            data.insert(
+                "sentAt".to_string(),
+                serde_json::Value::String(sent_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+            );
+        }
+        self
+    }
+
     /// Переписка уведомления — ключ, которым клиент называет открытый чат (`client_view`).
     pub(crate) fn conversation(&self) -> String {
         self.tag.strip_prefix("zali:").unwrap_or(&self.tag).to_string()
@@ -314,6 +330,7 @@ impl PushNotification {
             ("serverId", field("serverId")),
             ("channelId", field("channelId")),
             ("messageId", field("messageId")),
+            ("sentAt", field("sentAt")),
             ("silent", if self.silent { "1" } else { "" }.to_string()),
             (
                 "force",
@@ -714,6 +731,11 @@ pub(crate) async fn send_push_routed(
     notification: &PushNotification,
     route: &crate::NotifyRoute,
 ) {
+    // Заглушённый чат — без пуша ни в браузер, ни на телефон (settings_sync.rs,
+    // `muted_chats`). Звонки идут другим тегом (`call:<комната>`) и сюда не попадают.
+    if crate::settings_sync::is_conversation_muted(state, username, &notification.conversation()).await {
+        return;
+    }
     tokio::join!(
         send_web_push(state, username, notification, route),
         crate::send_fcm_push(state, username, notification, route),

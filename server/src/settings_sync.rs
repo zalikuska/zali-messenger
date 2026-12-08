@@ -23,12 +23,66 @@
 //!
 //! - **Не E2E.** Это внешний вид, а не переписка: сервер видит значения.
 //!   Секретов и ключей в этот документ класть нельзя.
+//!
+//! - **Одно исключение из «сервер не знает»: `muted_chats`.** Заглушённые чаты
+//!   (JSON-массив ключей переписки в формате тега пуша: `dm:<собеседник>` /
+//!   `<сервер>:<канал>`) сервер читает сам — `is_conversation_muted`, — чтобы не слать
+//!   пуш по заглушённому чату. Раньше мут жил только на устройстве: пуш по нему
+//!   приходил на телефон всё равно, а на другом компьютере чат звенел.
 
 use crate::{realtime::send_json_to_user, AppState, AuthenticatedUser};
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use serde_json::{json, Map, Value};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tracing::warn;
+
+/// Ключ документа со списком заглушённых чатов (см. шапку модуля).
+const MUTED_CHATS_KEY: &str = "muted_chats";
+/// Сколько живёт прочитанный список: пуш уходит на каждое сообщение каждому
+/// участнику, а читать документ из базы на каждый — лишнее. Запись сбрасывает сразу.
+const MUTED_CACHE_TTL: Duration = Duration::from_secs(60);
+
+fn muted_cache() -> &'static dashmap::DashMap<String, (Instant, Arc<HashSet<String>>)> {
+    static CACHE: OnceLock<dashmap::DashMap<String, (Instant, Arc<HashSet<String>>)>> = OnceLock::new();
+    CACHE.get_or_init(dashmap::DashMap::new)
+}
+
+/// Ключ переписки в сравнимом виде: имена — без учёта регистра.
+fn normalize_conversation(key: &str) -> String {
+    key.trim().to_lowercase()
+}
+
+fn parse_muted(doc: &Map<String, Value>) -> HashSet<String> {
+    doc.get(MUTED_CHATS_KEY)
+        .and_then(|entry| entry.get("v"))
+        .and_then(Value::as_str)
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .unwrap_or_default()
+        .iter()
+        .map(|key| normalize_conversation(key))
+        .filter(|key| !key.is_empty())
+        .collect()
+}
+
+/// Заглушил ли `username` переписку `conversation` (`PushNotification::conversation`).
+pub(crate) async fn is_conversation_muted(state: &AppState, username: &str, conversation: &str) -> bool {
+    let user = username.to_lowercase();
+    let cached = muted_cache()
+        .get(&user)
+        .filter(|entry| entry.0.elapsed() < MUTED_CACHE_TTL)
+        .map(|entry| Arc::clone(&entry.1));
+    let muted = match cached {
+        Some(set) => set,
+        None => {
+            let set = Arc::new(parse_muted(&load(state, username).await));
+            muted_cache().insert(user, (Instant::now(), Arc::clone(&set)));
+            set
+        }
+    };
+    muted.contains(&normalize_conversation(conversation))
+}
 
 const MAX_KEYS: usize = 64;
 const MAX_KEY_LEN: usize = 48;
@@ -147,7 +201,47 @@ pub(crate) async fn put_settings(
             warn!("settings_sync: запись username={} err={}", username, e);
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
+        muted_cache().remove(&username.to_lowercase());
         send_json_to_user(&state, &username, json!({ "type": "settings_sync" })).await;
     }
     Json(json!({ "entries": doc })).into_response()
+}
+
+#[cfg(test)]
+mod muted_tests {
+    use super::*;
+    use crate::{build_app_state, Config};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    async fn test_state() -> Arc<AppState> {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("zali-muted-test-{}-{}", std::process::id(), n));
+        build_app_state(dir, Config::from_env()).await
+    }
+
+    #[tokio::test]
+    async fn muted_conversations_are_read_from_the_synced_document() {
+        let state = test_state().await;
+        let user = format!("mute{}", COUNTER.fetch_add(1, Ordering::Relaxed));
+        assert!(!is_conversation_muted(&state, &user, "dm:alice").await);
+
+        let muted = serde_json::to_string(&vec!["dm:Alice", "srv1:general"]).unwrap();
+        let doc = json!({ MUTED_CHATS_KEY: { "v": muted, "t": 1 } }).to_string();
+        sqlx::query("INSERT INTO user_settings (username, data) VALUES (?, ?)")
+            .bind(&user)
+            .bind(&doc)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        // The negative answer above is cached; a write through put_settings drops it,
+        // here the cache is dropped by hand the same way.
+        muted_cache().remove(&user.to_lowercase());
+
+        assert!(is_conversation_muted(&state, &user, "dm:alice").await, "case-insensitive DM key");
+        assert!(is_conversation_muted(&state, &user, "srv1:general").await);
+        assert!(!is_conversation_muted(&state, &user, "srv1:random").await);
+        assert!(!is_conversation_muted(&state, &user, "call:room-1").await);
+    }
 }

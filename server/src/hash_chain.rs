@@ -757,6 +757,163 @@ async fn can_view_chain(state: &Arc<AppState>, scope: &str, user: &str) -> bool 
     }
 }
 
+/// Query of `GET /api/conversations/deleted-messages`.
+#[derive(Debug, Deserialize)]
+pub(crate) struct DeletedMessagesQuery {
+    /// Cursor from the previous answer (`seq` of the chain). Takes precedence over `since`.
+    pub(crate) after: Option<i64>,
+    /// First call of a device: deletions newer than this RFC 3339 time.
+    pub(crate) since: Option<String>,
+    pub(crate) limit: Option<i64>,
+}
+
+/// How far back a device with no cursor looks when `since` is absent or unparsable.
+const DELETED_FEED_DEFAULT_LOOKBACK_DAYS: i64 = 30;
+const DELETED_FEED_DEFAULT_LIMIT: i64 = 500;
+const DELETED_FEED_MAX_LIMIT: i64 = 1000;
+
+/// Whether `user` may learn that a message in `scope` was deleted — the same bar as
+/// reading the chain, except that DM sides compare without case: the scope is built
+/// from the names stored on the message, and the JWT name may differ in case.
+async fn can_see_deletion(state: &Arc<AppState>, scope: &str, user: &str) -> bool {
+    let parts: Vec<&str> = scope.split(':').collect();
+    match parts.as_slice() {
+        ["dm", a, b] => a.eq_ignore_ascii_case(user) || b.eq_ignore_ascii_case(user),
+        _ => can_view_chain(state, scope, user).await,
+    }
+}
+
+/// `GET /api/conversations/deleted-messages?after=<seq>|since=<rfc3339>&limit=`
+///
+/// Deletion is hard on the server: the row and the archive are gone, and the only
+/// signal a client ever got was the live `message_deleted` frame. A device that was
+/// offline (socket down, app closed, phone asleep) missed it and kept the message
+/// in its local cache forever — history reconciliation only ever adds, so it never
+/// learns that an id stopped existing. That is one of the ways histories on two
+/// devices of one account drifted apart.
+///
+/// The chain already keeps a `delete` event per removed message, so it doubles as a
+/// tombstone log: ids only (no content, no author), filtered to conversations the
+/// caller can read. The cursor is the chain's global `seq`; a page covers scanned
+/// rows, not matching ones, so `cursor` always advances even when nothing matched.
+pub(crate) async fn list_deleted_messages(
+    Query(query): Query<DeletedMessagesQuery>,
+    AuthenticatedUser(user): AuthenticatedUser,
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+) -> Response {
+    if !crate::rate_allow(&state, format!("deleted-feed:{}", user.to_lowercase()), 60) {
+        return (StatusCode::TOO_MANY_REQUESTS, "Слишком много запросов. Повторите через минуту.").into_response();
+    }
+    let limit = query
+        .limit
+        .unwrap_or(DELETED_FEED_DEFAULT_LIMIT)
+        .clamp(1, DELETED_FEED_MAX_LIMIT);
+
+    // Head first: everything at or below it is committed, so a page that ends short
+    // can safely hand out `head` as the next cursor without skipping a later insert.
+    let head: i64 = match sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT MAX(seq) FROM message_hash_chain",
+    )
+    .fetch_one(&state.db)
+    .await
+    {
+        Ok(value) => value.unwrap_or(0),
+        Err(e) => {
+            error!("DELETED_FEED head failed: {}", e);
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+
+    let rows: Result<Vec<(i64, String, String, String)>, sqlx::Error> = match query.after {
+        Some(after) => {
+            sqlx::query_as(
+                "SELECT seq, conversation_scope, message_id, created_at FROM message_hash_chain
+                 WHERE event = 'delete' AND seq > ? AND seq <= ? ORDER BY seq LIMIT ?",
+            )
+            .bind(after.max(0))
+            .bind(head)
+            .bind(limit)
+            .fetch_all(&state.db)
+            .await
+        }
+        None => {
+            let since = query
+                .since
+                .as_deref()
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw.trim()).ok())
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|| {
+                    chrono::Utc::now() - chrono::Duration::days(DELETED_FEED_DEFAULT_LOOKBACK_DAYS)
+                });
+            // Same canonical form the chain writes (`now_canonical`), so the text
+            // comparison orders like the instants do.
+            let since = since.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+            sqlx::query_as(
+                "SELECT seq, conversation_scope, message_id, created_at FROM message_hash_chain
+                 WHERE event = 'delete' AND created_at > ? AND seq <= ? ORDER BY seq LIMIT ?",
+            )
+            .bind(since)
+            .bind(head)
+            .bind(limit)
+            .fetch_all(&state.db)
+            .await
+        }
+    };
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(e) => {
+            error!("DELETED_FEED query failed: {}", e);
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+
+    let more = rows.len() as i64 >= limit;
+    let cursor = if more {
+        rows.last().map(|row| row.0).unwrap_or(head)
+    } else {
+        head
+    };
+    let mut allowed: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut items = Vec::new();
+    for (_, scope, message_id, created_at) in rows {
+        let visible = match allowed.get(&scope) {
+            Some(value) => *value,
+            None => {
+                let value = can_see_deletion(&state, &scope, &user).await;
+                allowed.insert(scope.clone(), value);
+                value
+            }
+        };
+        if !visible {
+            continue;
+        }
+        let mut item = serde_json::json!({
+            "id": message_id,
+            "scope": scope,
+            "deletedAt": created_at,
+        });
+        let parts: Vec<&str> = scope.split(':').collect();
+        match parts.as_slice() {
+            ["dm", a, b] => {
+                let peer = if a.eq_ignore_ascii_case(&user) { *b } else { *a };
+                item["peer"] = serde_json::Value::String(peer.to_string());
+            }
+            ["server", server_id, channel_id] => {
+                item["serverId"] = serde_json::Value::String(server_id.to_string());
+                item["channelId"] = serde_json::Value::String(channel_id.to_string());
+            }
+            _ => {}
+        }
+        items.push(item);
+    }
+    Json(serde_json::json!({
+        "items": items,
+        "cursor": cursor,
+        "more": more,
+    }))
+    .into_response()
+}
+
 async fn authorize(
     state: &Arc<AppState>,
     scope: &str,

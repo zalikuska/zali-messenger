@@ -59,21 +59,66 @@ ZaliMixin(ZaliInterface, class {
         if (!this.nativeSupports('olderHistory')) return;
         const target = this.olderHistoryTarget();
         if (!target) return;
+        this.requestOlderHistory(target);
+    }
+
+    /** Одна догрузка старее окна на переписку за раз; пустой ответ — «старее нет». */
+    requestOlderHistory(target) {
         if (!this._olderHistory) this._olderHistory = new Map();
         const state = this._olderHistory.get(target.id) || { loading: false, exhausted: false };
-        if (state.loading || state.exhausted) return;
+        if (state.loading || state.exhausted) return false;
         state.loading = true;
         this._olderHistory.set(target.id, state);
         this.requestNativeAction({ type: NativeMessageTypes.LOAD_OLDER_HISTORY, ...target.fields }, 30 * 1000)
             .then(payload => {
-                if ((Number(payload?.data?.count) || 0) === 0) state.exhausted = true;
+                if ((Number(payload?.data?.count) || 0) === 0) {
+                    state.exhausted = true;
+                    this._historyGapFill?.delete(target.id);
+                }
             })
             .catch(() => {
                 this.trace(`loadOlderHistory failed key=${target.id}`);
+                this._historyGapFill?.delete(target.id);
             })
             .finally(() => {
                 state.loading = false;
             });
+        return true;
+    }
+
+    /**
+     * Дыра в середине переписки после долгого офлайна.
+     *
+     * Догрузка отдаёт N самых новых строк (после обрыва — 200). Если за сон в переписку пришло
+     * больше, между тем, что было на устройстве, и этой страницей оставалась дыра. Её не видно:
+     * над ней — старые сообщения из кэша, поэтому листание никогда не упирается в верх окна, и
+     * догрузка старее (maybeLoadOlderHistory) не срабатывала. Снаружи — «у меня этих сообщений
+     * нет, а на телефоне есть».
+     *
+     * Признак: страница полная (строк не меньше отправленного `limit`), ни одна строка не была
+     * известна устройству, а до неё в переписке что-то было. Тогда просим страницу старее — и так,
+     * пока не появится перекрытие, пустой ответ или не кончится запас страниц.
+     * `stats` — {delivered, overlapped, hadBefore} по одной переписке из одного разбора истории.
+     */
+    noteHistoryGap(target, stats) {
+        if (!target || !stats || !this.nativeSupports('olderHistory')) return;
+        if (!this._historyGapFill) this._historyGapFill = new Map();
+        const limit = Number(this._historyLimitSent?.get(target.id) || 0);
+        const delivered = Number(stats.delivered || 0);
+        if (!stats.hadBefore || !delivered || !limit) return;
+        if (stats.overlapped || delivered < limit) {
+            this._historyGapFill.delete(target.id);
+            return;
+        }
+        const pages = Number(this._historyGapFill.get(target.id)?.pages || 0) + 1;
+        if (pages > 10) {
+            this.trace(`history gap fill gave up key=${target.id}`);
+            this._historyGapFill.delete(target.id);
+            return;
+        }
+        this._historyGapFill.set(target.id, { pages });
+        this.trace(`history gap key=${target.id} delivered=${delivered} page=${pages}`);
+        this.requestOlderHistory(target);
     }
 
     ensureConversationLoaded(peer = null) {
@@ -166,8 +211,81 @@ ZaliMixin(ZaliInterface, class {
         }
     }
 
+    // Окно урезано (computeMessageWindow, открытие внизу): каждый кадр добавляет к нему
+    // ещё WINDOW_GROW_STEP строк сверху, пока не догонит полное. Переписка сменилась — догон отменяется.
+    scheduleWindowGrow(conversationKey) {
+        if (this._windowGrowRaf) return;
+        this._windowGrowRaf = requestAnimationFrame(() => {
+            this._windowGrowRaf = 0;
+            const now = this.S.navMode === 'servers' ? this.currentServerChatKey() : String(this.S.current || '').trim();
+            if (now !== conversationKey) {
+                this._windowCap = 0;
+                return;
+            }
+            this._windowCap = (Number(this._windowCap) || 0) + 12;
+            this.scheduleRenderMessages();
+        });
+    }
+
     renderMessages() {
         this.scheduleRenderMessages();
+    }
+
+    // Поток истории (браузерный декриптор, _loadBrowserDmHistoryOnce): строки приходят по одной,
+    // примерно раз в 50 мс. Перерисовка ленты и списка на каждую строку — ~17 раз в секунду на
+    // 420 сообщениях, на слабом CPU (×6) главный поток занят третью времени. Пока поток идёт,
+    // перерисовываем не чаще раза в STREAM_RENDER_MS; по окончании потока — одна полная перерисовка.
+    scheduleStreamRender(visible = true) {
+        if (visible) this._streamRenderVisible = true;
+        if (this._streamRenderTimer) return;
+        this._streamRenderTimer = setTimeout(() => {
+            this._streamRenderTimer = 0;
+            if (this._historyStreamDepth > 0) this.flushStreamRender(this._streamRenderVisible);
+        }, 300);
+    }
+
+    // Лента перерисовывается, только если потоковая переписка видна: строки другой переписки
+    // не должны перестраивать открытую ленту.
+    flushStreamRender(visible = true) {
+        if (this._streamRenderTimer) {
+            clearTimeout(this._streamRenderTimer);
+            this._streamRenderTimer = 0;
+        }
+        this._streamRenderVisible = false;
+        if (!(this._historyStreamDepth > 0) && this._streamMeasurePending) {
+            this._streamMeasurePending = false;
+            this._lastRecordHeights?.();
+        }
+        if (visible) this.scheduleRenderMessages();
+        this.scheduleStreamSidebarRender();
+        // Окно, урезанное на время потока, догоняется по кадрам — и после последнего потока,
+        // даже если конец потока не перерисовывал ленту (переписка не видна). Иначе окно оставалось
+        // на 12 строках до смены переписки.
+        if (!(this._historyStreamDepth > 0) && Number(this._windowCap)) {
+            const key = this.S.navMode === 'servers' ? this.currentServerChatKey() : String(this.S.current || '').trim();
+            this.scheduleWindowGrow(key);
+        }
+    }
+
+    // Боковой список и шапка сервера пишутся ПОСЛЕ ленты, в том же кадре (rAF зарегистрирован позже
+    // scheduleRenderMessages). Синхронная запись из таймера потока грязнила раскладку, и первое чтение
+    // геометрии в начале ленты (scrollHeight, якорь) раскладывало её принудительно — ~120 раз за 40 с
+    // потока на CPU ×6 (замер 2026-12-08). Здесь браузер раскладывает уже после последнего чтения.
+    scheduleStreamSidebarRender() {
+        if (this._streamSidebarRaf) return;
+        const run = () => {
+            if (!this._streamSidebarRaf) return;
+            cancelAnimationFrame(this._streamSidebarRaf);
+            clearTimeout(this._streamSidebarTimer);
+            this._streamSidebarRaf = 0;
+            this._streamSidebarTimer = 0;
+            this.renderServerInterface?.();
+            this.renderContacts();
+        };
+        this._streamSidebarRaf = requestAnimationFrame(run);
+        if (typeof document === 'undefined' || !document.hidden) {
+            this._streamSidebarTimer = setTimeout(run, 50);
+        }
     }
 
     // Замер отрисовки ленты: в сводку `stats perf render=…`, строкой — если дольше 50 мс
@@ -575,6 +693,11 @@ ZaliMixin(ZaliInterface, class {
                 const deferState = conversationChanged && !restore && this.pendingMessagesScroll !== 'top'
                     ? this.deferOffscreenMessageRows(box, msgNodes, windowInfo, conversationKey)
                     : null;
+                // Во время потока истории замер высот откладываем: каждый замер — принудительная раскладка
+                // всего окна (главный расход перерисовки на CPU ×6). Конец потока замеряет окно одним проходом
+                // (flushStreamRender) — иначе высоты строк потока остались бы оценками, и геометрия ленты
+                // (сумма заглушек) разошлась бы с обычной отрисовкой.
+                this._lastRecordHeights = recordHeights;
                 if (deferState) deferState.onDone = recordHeights;
                 else recordHeights();
             }
@@ -584,6 +707,7 @@ ZaliMixin(ZaliInterface, class {
         this.messageWindow.end = windowInfo.useWindow ? windowInfo.end : msgs.length;
         this.messageWindow.count = msgs.length;
         this.messageWindow.useWindow = !!windowInfo.useWindow;
+        if (windowInfo.capped && !(this._historyStreamDepth > 0)) this.scheduleWindowGrow(conversationKey);
 
         const preserveScroll = !conversationChanged && this.pendingMessagesScroll !== 'top' && !stickToBottom;
         if (preserveScroll && previousScrollHeight > 0 && htmlChanged) {
@@ -677,6 +801,8 @@ ZaliMixin(ZaliInterface, class {
         // being left; carrying them over would send the reply into the wrong chat
         // (or, worse, apply the edit to a message the composer no longer shows).
         this.cancelComposerContext();
+        // Повторное открытие уже открытого чата — не повод перекачивать историю.
+        const reopened = this.S.current === peer && this.S.navMode !== 'servers';
         this.S.current = peer;
         // NB: lastRenderedConversationKey must NOT be pre-set to the new peer here.
         // _renderMessagesNow() derives `conversationChanged` from it, and that flag
@@ -726,7 +852,11 @@ ZaliMixin(ZaliInterface, class {
         }
         this.updateSendButtonState();
         this.renderComposerFocusNote();
-        this.syncActiveConversation({ force: true });
+        // Другой чат — перечитать сразу; тот же — обычный троттлинг. При живом сокете
+        // переписку, перечитанную пару секунд назад (A → B → A), не трогаем: всё новое
+        // в ней пришло пушем.
+        if (reopened) this.syncActiveConversation();
+        else this.syncActiveConversation({ force: true, recentMs: this.S.wsOn ? 5000 : 0 });
         this.closeMobileSidebar();
         this.syncMobileChrome();
     }

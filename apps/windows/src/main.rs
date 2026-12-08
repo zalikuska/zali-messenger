@@ -940,11 +940,19 @@ fn main() -> wry::Result<()> {
     // аппаратно, AV1 нет) шёл в H.264 при вдвое большем битрейте (живой звонок 2026-11-24:
     // зритель Windows декодировал AV1/H264/VP8/VP9). Аппаратного декодера HEVC нет — Chromium
     // кодек всё равно не объявит; незнакомое имя фичи он молча пропускает.
+    // Фон: свёрнутое окно и окно в трее Chromium считает скрытым и душит таймеры (раз в
+    // минуту после 5 мин), а закрытое другими окнами — ещё и рендерер. Так в трее замирали
+    // heartbeat сокета, очередь отправки и разбор пришедших сообщений — сообщение ждало, пока
+    // окно развернут. Флаги — те же, что у общего браузера показа экрана
+    // (`shared_browser.rs`); `CalculateNativeWinOcclusion` — в общем `--disable-features`,
+    // второй такой ключ Chromium не складывает с первым, а заменяет им.
     #[cfg(target_os = "windows")]
     let webview_builder = {
         use wry::WebViewBuilderExtWindows;
         webview_builder.with_additional_browser_args(
-            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion \
+             --disable-background-timer-throttling --disable-renderer-backgrounding \
+             --disable-backgrounding-occluded-windows \
              --enable-features=WebRtcAllowH265Receive,WebRtcAllowH265Send,PlatformHEVCDecoderSupport,PlatformHEVCEncoderSupport \
              --autoplay-policy=no-user-gesture-required",
         )

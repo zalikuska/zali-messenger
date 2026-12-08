@@ -180,6 +180,25 @@ ZaliMixin(ZaliInterface, class {
         return Number.isFinite(ts) ? ts : 0;
     }
 
+    // Метка времени сообщения в одном виде — ISO-строка, или '' если её нет / она битая.
+    // Источники разные: сервер шлёт RFC 3339 (кадр доставки, строка истории), архив `.zali` —
+    // unix-секунды, браузерный путь раньше клал миллисекунды числом. Число меньше 1e12 — это
+    // секунды (1e12 мс — 2001 год, секунд столько не бывает). Строку сервера не переписываем:
+    // её точность (микросекунды) и вид совпадают с тем, что приходит из истории.
+    normalizeMessageTimestamp(value) {
+        if (value === null || value === undefined || value === '') return '';
+        if (typeof value === 'number') {
+            if (!Number.isFinite(value) || value <= 0) return '';
+            const ms = value < 1e12 ? value * 1000 : value;
+            const date = new Date(ms);
+            return Number.isNaN(date.getTime()) ? '' : date.toISOString();
+        }
+        const text = String(value).trim();
+        if (!text) return '';
+        if (/^\d+(\.\d+)?$/.test(text)) return this.normalizeMessageTimestamp(Number(text));
+        return Number.isFinite(Date.parse(text)) ? text : '';
+    }
+
     // Comparator for chronological message order. Exists so the sort sites stop
     // writing `new Date(a.timestamp) - new Date(b.timestamp)`, which allocated
     // two Date objects per comparison — tens of thousands of them per history

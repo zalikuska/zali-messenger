@@ -69,6 +69,10 @@ pub(crate) struct ReleaseResponse {
     /// Патчноут: `{ title, blocks: [...] }` (см. `normalize_patch_notes`) или null.
     #[serde(rename = "patchNotes")]
     patch_notes: Option<serde_json::Value>,
+    /// Минимальная поддерживаемая версия платформы; клиент ниже неё считает обновление
+    /// обязательным. Отсутствует, если на платформе не задана.
+    #[serde(rename = "minSupported", skip_serializing_if = "Option::is_none")]
+    min_supported: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -89,6 +93,10 @@ pub(crate) struct PublishReleaseRequest {
     signature: String,
     #[serde(default, rename = "patchNotes")]
     patch_notes: Option<serde_json::Value>,
+    /// Если задано — становится минимальной поддерживаемой версией платформы
+    /// (`app_min_supported`); пусто — прежнее значение не трогается.
+    #[serde(default, rename = "minSupported")]
+    min_supported: Option<String>,
 }
 
 /// Каталог медиа патчноутов внутри `releases_dir`.
@@ -322,6 +330,17 @@ pub(crate) async fn init_release_channels(pool: &sqlx::SqlitePool) {
     .execute(pool)
     .await
     .expect("Ошибка создания таблицы app_releases_v2");
+    // Минимальная поддерживаемая версия по платформе: клиент ниже неё получает
+    // `mandatory`, даже если последний релиз уже необязательный (см. `publish_version`).
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS app_min_supported (
+            platform TEXT PRIMARY KEY,
+            version TEXT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await
+    .expect("Ошибка создания таблицы app_min_supported");
     // Таблица на проде появилась раньше флага: ошибка «колонка уже есть» ожидаема.
     sqlx::query("ALTER TABLE app_releases_v2 ADD COLUMN critical INTEGER NOT NULL DEFAULT 0")
         .execute(pool)
@@ -482,6 +501,15 @@ pub(crate) async fn get_latest_version(
             .or_else(|| newest_row(rows.iter().collect())),
     };
 
+    let min_supported = sqlx::query_scalar::<_, String>(
+        "SELECT version FROM app_min_supported WHERE platform = ?",
+    )
+    .bind(&platform)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+
     match chosen {
         Some(row) => Json(ReleaseResponse {
             platform: row.get("platform"),
@@ -495,6 +523,7 @@ pub(crate) async fn get_latest_version(
             signature: row.get("signature"),
             channel: row.get("channel"),
             patch_notes: serde_json::from_str(&row.get::<String, _>("patch_notes")).ok(),
+            min_supported,
         })
         .into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -524,6 +553,18 @@ pub(crate) async fn publish_version(
         || !sha256.chars().all(|c| c.is_ascii_hexdigit())
     {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    let min_supported = body
+        .min_supported
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(min) = &min_supported {
+        if parse_version(min).is_none() {
+            return (StatusCode::BAD_REQUEST, "minSupported: версия не по схеме MAJOR.MINOR{a|b|r}BUILD").into_response();
+        }
     }
 
     // Подпись, если приложена, проверяется сразу: опечатка в ссылке или не тот ключ
@@ -586,9 +627,23 @@ pub(crate) async fn publish_version(
 
     match result {
         Ok(_) => {
+            if let Some(min) = &min_supported {
+                let stored = sqlx::query(
+                    "INSERT INTO app_min_supported (platform, version) VALUES (?, ?)
+                     ON CONFLICT(platform) DO UPDATE SET version = excluded.version",
+                )
+                .bind(&platform)
+                .bind(min)
+                .execute(&state.db)
+                .await;
+                if let Err(e) = stored {
+                    warn!("Ошибка записи minSupported platform={}: {}", platform, e);
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            }
             info!(
-                "Опубликован релиз platform={} channel={} version={} critical={}",
-                platform, channel, version, body.critical
+                "Опубликован релиз platform={} channel={} version={} critical={} minSupported={:?}",
+                platform, channel, version, body.critical, min_supported
             );
             // Клиенты узнают о релизе сразу, а не при следующем входе: событие несёт
             // только «что появилось», а ссылку, SHA-256 и подпись клиент по-прежнему

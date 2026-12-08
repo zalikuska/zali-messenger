@@ -73,9 +73,18 @@ ZaliMixin(ZaliInterface, class {
                 this.trace(`publishConversationKeyEnvelopes skipped reason=${reason} recipient=${target} devices=0`);
                 return 'no_devices';
             }
+            // Свои устройства: что уже доставлено (см. rememberEnvelopeDelivered), не шлём заново.
+            const isSelf = target === String(this.myName() || '').trim();
             const jobs = [];
             for (const device of usable) {
-                secrets.forEach((secret, i) => jobs.push({ device, secret, keyId: keyIds[i] }));
+                secrets.forEach((secret, i) => {
+                    if (isSelf && this.envelopeDeliveredRecently(scoped, keyIds[i], device)) return;
+                    jobs.push({ device, secret, keyId: keyIds[i] });
+                });
+            }
+            if (!jobs.length) {
+                this.trace(`publishConversationKeyEnvelopes reason=${reason} recipient=${target} already_delivered=${usable.length}`);
+                return true;
             }
             const results = await Promise.allSettled(jobs.map(async ({ device, secret, keyId }) => {
                 const encryptedKey = await this.encryptConversationKeyEnvelope({
@@ -97,6 +106,7 @@ ZaliMixin(ZaliInterface, class {
                     }),
                 });
                 if (!post.ok) throw new Error(await post.text().catch(() => 'Не удалось сохранить key envelope'));
+                if (isSelf) this.rememberEnvelopeDelivered(scoped, keyId, device);
             }));
             const succeeded = results.filter(r => r.status === 'fulfilled').length + accountPublished;
             if (!succeeded) {
@@ -144,6 +154,8 @@ ZaliMixin(ZaliInterface, class {
         // Self is not a peer: own devices go through publishConversationKeyToOwnDevices,
         // which excludes this device and reports separately.
         if (!recipient || recipient === this.myName()) return false;
+        // Ключи личных переписок выводятся, а не пересылаются (dm_keys.js).
+        if (this.isDmScope(scope)) return true;
         return this.publishConversationKeyEnvelopes({ recipient, scope, key, keys, reason, deviceDirectory });
     }
 
@@ -160,9 +172,50 @@ ZaliMixin(ZaliInterface, class {
     // This widens nothing: each envelope is sealed to one of our own devices'
     // ECDH public keys, and the cloud vault already hands every own device the
     // full key set — this is the same reach over a channel that actually works.
+    // Память доставки собственным устройствам. Свип при каждом входе переотправлял все
+    // конверты на своё устройство (15 POST и поиск устройств, ~26 с в фоне, 2026-12-08).
+    // Строка сервера upsert-ится по (owner, scope, sender, recipient, key_id), так что повтор
+    // безвреден; пропускаем только после 2xx и на 24 ч — если сервер строку всё же потерял,
+    // она уйдёт снова. Ключ памяти — устройство + его публичный x, чтобы смена ключа
+    // устройства не давала пропуска.
+    selfEnvelopeMemoKey() {
+        return `zali_self_envelopes_v1${this._userSuffix()}`;
+    }
+
+    loadSelfEnvelopeMemo() {
+        try {
+            const parsed = JSON.parse(localStorage.getItem(this.selfEnvelopeMemoKey()) || '{}');
+            return parsed && typeof parsed === 'object' ? parsed : {};
+        } catch (e) {
+            return {};
+        }
+    }
+
+    envelopeDeliveredKey(scope, keyId, device) {
+        const jwk = this.devicePublicJwk(device) || {};
+        return `${scope}|${keyId}|${device?.deviceId || ''}|${jwk.x || ''}`;
+    }
+
+    envelopeDeliveredRecently(scope, keyId, device) {
+        const at = Number(this.loadSelfEnvelopeMemo()[this.envelopeDeliveredKey(scope, keyId, device)]);
+        return Number.isFinite(at) && Date.now() - at < 24 * 60 * 60 * 1000;
+    }
+
+    rememberEnvelopeDelivered(scope, keyId, device) {
+        const memo = this.loadSelfEnvelopeMemo();
+        memo[this.envelopeDeliveredKey(scope, keyId, device)] = Date.now();
+        const kept = Object.entries(memo).sort((a, b) => b[1] - a[1]).slice(0, 500);
+        try {
+            localStorage.setItem(this.selfEnvelopeMemoKey(), JSON.stringify(Object.fromEntries(kept)));
+        } catch (e) {}
+    }
+
     async publishConversationKeyToOwnDevices({ scope, key, keys = null, reason = 'auto', deviceDirectory = null } = {}) {
         const me = String(this.myName() || '').trim();
         if (!me) return false;
+        // Свои устройства вычисляют ключи личных переписок сами (dm_keys.js), а ключ
+        // канала — из его scope: пересылать себе нечего.
+        if (this.isDmScope(scope) || this.isServerChannelScope(scope)) return true;
         return this.publishConversationKeyEnvelopes({
             recipient: me,
             scope,
@@ -254,10 +307,22 @@ ZaliMixin(ZaliInterface, class {
     // If we hold that scope's key, push it straight back to them — this is the
     // targeted counterpart of retryPublishConversationKeys' full sweep and is what
     // lets a brand-new device become readable in seconds instead of at next login.
-    async handleKeyRepublishRequest(payload) {
+    // `explicit` — явный запрос человека «восстановить историю» (history_recovery.js),
+    // а не автоматический key_republish_request.
+    async handleKeyRepublishRequest(payload, { explicit = false } = {}) {
         const scope = String(payload?.scope || '').trim();
         const requester = String(payload?.requester || '').trim();
         if (!scope || !this.S.session?.token) return false;
+        // Личная переписка: новые сообщения собеседник читает выводимым ключом.
+        // Автоматическая переотправка по каждому запросу и была той лишней работой, от
+        // которой ушли. Но старая история (key_version 2) открывается только прежним
+        // случайным ключом — и если собеседник его потерял и попросил явно, отвечаем
+        // теми старыми ключами, что лежат здесь (выводимых в этом хранилище нет).
+        const dm = this.isDmScope(this.canonicalConversationScope(scope));
+        if (dm && !explicit) {
+            this.trace(`handleKeyRepublishRequest ignored dm scope=${scope} requester=${requester}`);
+            return false;
+        }
         // EVERY key we hold for this scope, not just the active one. The requester
         // is asking because something is unreadable for it, and the active key is
         // the one it is most likely to already have — the messages it cannot read
@@ -320,12 +385,16 @@ ZaliMixin(ZaliInterface, class {
             return selfResult === true;
         }
         if (!peer) return false;
-        const result = await this.publishConversationKeyToPeer({
-            peer,
-            scope,
-            keys: candidates,
-            reason: 'republish_request',
-        });
+        // publishConversationKeyToPeer для лички — заглушка (ключи выводятся), поэтому
+        // явный ответ старыми ключами идёт конвертами напрямую.
+        const result = dm
+            ? await this.publishConversationKeyEnvelopes({ recipient: peer, scope, keys: candidates, reason: 'history_recovery' })
+            : await this.publishConversationKeyToPeer({
+                peer,
+                scope,
+                keys: candidates,
+                reason: 'republish_request',
+            });
         this.trace(`handleKeyRepublishRequest scope=${scope} peer=${peer} keys=${candidates.length} result=${result}`);
         return result === true;
     }
@@ -346,123 +415,12 @@ ZaliMixin(ZaliInterface, class {
     // Requests are coalesced, never dropped: anything arriving during the window
     // schedules exactly one trailing sweep, so a genuinely new device still gets its
     // envelopes — just once, after the burst, instead of once per notification.
-    async retryPublishConversationKeys({ reason = 'auto', limit = 200, cooldownMs = 60000 } = {}) {
-        if (!this.S.session?.token) return 0;
-        const now = Date.now();
-        const last = Number(this._lastKeyPublishSweepAt || 0);
-        if (last && (now - last) < cooldownMs) {
-            if (!this._keyPublishSweepTrailing) {
-                this._keyPublishSweepTrailing = setTimeout(() => {
-                    this._keyPublishSweepTrailing = null;
-                    void this.retryPublishConversationKeys({ reason: `${reason}:trailing`, limit, cooldownMs });
-                }, Math.max(0, cooldownMs - (now - last)));
-            }
-            this.trace(`retryPublishConversationKeys coalesced reason=${reason}`);
-            return 0;
-        }
-        // The cooldown alone does not serialise anything: it is stamped here, before
-        // the sweep starts, while the sweep itself runs for minutes (one devices
-        // lookup plus an envelope POST per device for every scope, all queued through
-        // a five-slot pool). A trailing timer armed during that run fires as soon as
-        // the window elapses — with the first sweep still in flight — and a second
-        // full sweep piles onto the same pool, doubling the storm this coalescing was
-        // added to prevent. Anything arriving while one is running becomes a trailing
-        // sweep instead, so nothing is dropped.
-        if (this._keyPublishSweepInFlight) {
-            if (!this._keyPublishSweepTrailing) {
-                this._keyPublishSweepTrailing = setTimeout(() => {
-                    this._keyPublishSweepTrailing = null;
-                    void this.retryPublishConversationKeys({ reason: `${reason}:trailing`, limit, cooldownMs });
-                }, cooldownMs);
-            }
-            this.trace(`retryPublishConversationKeys deferred reason=${reason} in_flight=true`);
-            return 0;
-        }
-        this._lastKeyPublishSweepAt = now;
-        this._keyPublishSweepInFlight = true;
-        try {
-            return await this._retryPublishConversationKeysImpl({ reason, limit });
-        } finally {
-            this._keyPublishSweepInFlight = false;
-            // Stamped again on the way out: the window that matters is the gap between
-            // sweeps, not the moment one happened to start.
-            this._lastKeyPublishSweepAt = Date.now();
-        }
-    }
-
-    async _retryPublishConversationKeysImpl({ reason = 'auto', limit = 200 } = {}) {
-        if (!this.S.session?.token) return 0;
-        const stored = this.loadStoredConversationKeys();
-        // Server-scope: the server answers 403 for a scope whose server we are no longer
-        // a member of (left / deleted — `server:dev-team:*` in prod) and for the junk
-        // `server:null:null` that Android's `optString` used to mint from a JSON null
-        // (see JsonExt.kt). Both stay in the stored/vault key map forever, so every
-        // login re-POSTed them (~200 rejected envelopes in one day). Skip them; the
-        // membership filter only applies once the server list has actually loaded.
-        const knownServers = Array.isArray(this.S.servers) && this.S.servers.length
-            ? new Set(this.S.servers.map(server => String(server?.id || '')))
-            : null;
-        const sweepable = (scope) => {
-            if (!String(scope || '').startsWith('server:')) return true;
-            const channel = this.channelFromConversationScope(scope);
-            if (!channel) return true;
-            if (channel.serverId === 'null' || channel.serverId === 'undefined') return false;
-            return !knownServers || knownServers.has(channel.serverId);
-        };
-        const scopes = Object.keys(stored)
-            .filter(scope => (String(scope || '').startsWith('dm:') || String(scope || '').startsWith('server:'))
-                && sweepable(scope)
-                && String(stored[scope] || '').trim())
-            .slice(0, Math.max(1, Number(limit) || 20));
-        // ACTIVE key per scope only. This sweep briefly published every `alt:`
-        // candidate too, so that a historical key whose first publish failed could
-        // still reach the peer — correct in principle, ruinous in practice: each
-        // (scope, key) pair costs a devices lookup plus one envelope POST per
-        // device, every request is serialized through the API slot pool, and a real
-        // account has ~18 scopes with several candidates each. The client spent
-        // minutes saturating its own pool, `syncIncomingKeyEnvelopes` and history
-        // loads timed out behind it, and the chat came up empty — observed in
-        // production 2026-08-02 as a continuous POST /api/key-envelopes storm with
-        // "The request timed out." on every envelope fetch.
-        //
-        // Historical keys still get out, but only down the targeted path:
-        // handleKeyRepublishRequest answers a specific "I cannot decrypt this scope"
-        // with every candidate. That fires once per affected scope instead of on
-        // every login for every scope.
-        const entries = scopes.map(scope => [scope, String(stored[scope] || '').trim()]);
-        let published = 0;
-        // См. fetchPublicDevicesOf(): один запрос справочника на пользователя за свип.
-        const deviceDirectory = new Map();
-        for (const [scope, key] of entries) {
-            // Unconditional, and before the peer/channel split: this sweep is the
-            // one path that can retroactively hand our other devices the keys they
-            // never received, so it must cover every scope we hold — including
-            // channel scopes and DMs whose peer is momentarily unresolvable.
-            await this.publishConversationKeyToOwnDevices({ scope, key, reason: `retry:${reason}`, deviceDirectory });
-            const channel = this.channelFromConversationScope(scope);
-            if (channel) {
-                published += await this.publishConversationKeyToServerMembers({
-                    serverId: channel.serverId,
-                    channelId: channel.channelId,
-                    scope,
-                    key,
-                    reason: `retry:${reason}`,
-                });
-                continue;
-            }
-            const peer = this.peerFromConversationScope(scope);
-            if (!peer) continue;
-            const result = await this.publishConversationKeyToPeer({ peer, scope, key, reason: `retry:${reason}`, deviceDirectory });
-            // 'no_devices' is truthy but means nothing was delivered — the peer has
-            // no registered devices yet, so the envelope must be retried later.
-            if (result === true) {
-                published += 1;
-            }
-        }
-        if (published) {
-            this.trace(`retryPublishConversationKeys reason=${reason} published=${published}`);
-        }
-        return published;
+    // Свип переотправки выключен: ключи личных переписок выводятся каждым устройством
+    // само (dm_keys.js), ключи каналов — из scope. Доставлять конвертами больше нечего,
+    // а именно этот свип и был штормом POST /api/key-envelopes на каждом входе.
+    async retryPublishConversationKeys({ reason = 'auto' } = {}) {
+        this.trace(`retryPublishConversationKeys skipped reason=${reason} derived_keys=true`);
+        return 0;
     }
 
     // Concurrent callers (e.g. bootstrapDeviceTrust's background sync overlapping
@@ -512,6 +470,23 @@ ZaliMixin(ZaliInterface, class {
     // Один проход на всех: параллельный вызов получает тот же промис. Проход, закончившийся
     // меньше 3 с назад, тоже не повторяем — кроме force: вызовам, которым нужны свежие
     // конверты (WS-событие, сбой расшифровки, пропавший ключ), передают force:true.
+    keyEnvelopeCursorStorageKey() {
+        return `zali_envelope_cursor_v1${this._userSuffix()}`;
+    }
+
+    keyEnvelopeCursor(deviceId) {
+        try {
+            const raw = JSON.parse(localStorage.getItem(this.keyEnvelopeCursorStorageKey()) || 'null');
+            return raw && raw.deviceId === deviceId ? String(raw.after || '') : '';
+        } catch (e) {
+            return '';
+        }
+    }
+
+    saveKeyEnvelopeCursor(deviceId, after) {
+        try { localStorage.setItem(this.keyEnvelopeCursorStorageKey(), JSON.stringify({ deviceId, after })); } catch (e) {}
+    }
+
     async syncIncomingKeyEnvelopes(opts = {}) {
         if (this._syncEnvelopesInFlight) return this._syncEnvelopesInFlight;
         if (!opts.force && this._syncEnvelopesFinishedAt && Date.now() - this._syncEnvelopesFinishedAt < 3000) return 0;
@@ -535,12 +510,26 @@ ZaliMixin(ZaliInterface, class {
             // against 689 fetches, 465 of the fetches (67%) timing out behind them.
             // Recovery was queued behind the storm it was supposed to end, so a device
             // holding the wrong key stayed that way and its messages stayed unreadable.
-            const res = await this.apiFetch(this.apiRoutes.keyEnvelopes.list(identity.deviceId, { account: !!this.loadAccountState() }), {
+            // Курсор: обычная синхронизация (вход, пуш key_envelope_available) берёт только
+            // конверты не старше последнего виденного — раньше каждый вход скачивал весь набор
+            // (до лимита сервера). Полный проход — там, где ищут потерянный ключ: сбой
+            // расшифровки, восстановление истории, сверка. Граничная секунда приходит
+            // повторно (`>=`), её строки отсекает память разобранных конвертов.
+            const full = /^(decrypt_failure|history_recovery|reconcile)/.test(String(reason));
+            const cursor = full ? '' : this.keyEnvelopeCursor(identity.deviceId);
+            const res = await this.apiFetch(this.apiRoutes.keyEnvelopes.list(identity.deviceId, { account: !!this.loadAccountState(), after: cursor }), {
                 includeDeviceId: true,
                 interactive: true,
             });
             if (!res.ok) throw new Error(await res.text().catch(() => 'Не удалось получить key envelopes'));
             const envelopes = await res.json();
+            if (Array.isArray(envelopes) && envelopes.length) {
+                // createdAt — RFC 3339 от сервера; сравнивать как время, не как строки
+                // (дробная часть секунд у chrono переменной длины).
+                const at = (v) => { const t = Date.parse(v); return Number.isFinite(t) ? t : -Infinity; };
+                const newest = envelopes.map(e => String(e?.createdAt || '')).reduce((a, b) => (at(b) > at(a) ? b : a), '');
+                if (newest && at(newest) > at(cursor)) this.saveKeyEnvelopeCursor(identity.deviceId, newest);
+            }
             if (!Array.isArray(envelopes) || !envelopes.length) {
                 this.addLogEntry({ type: 'INFO', msg: `Ключи: на сервере нет конвертов для этого устройства (${String(identity.deviceId || '').slice(0, 12)})`, ts: new Date().toLocaleTimeString() });
                 return 0;
@@ -791,9 +780,6 @@ ZaliMixin(ZaliInterface, class {
         // again — the memo would otherwise skip exactly the rows that refill it.
         this._openedEnvelopeStamps = null;
         try { localStorage.removeItem(this.openedEnvelopeStampsStorageKey()); } catch (e) {}
-        // The user explicitly asked for new keys, so the sweep that fans them out
-        // must not sit out retryPublishConversationKeys' coalescing window.
-        this._lastKeyPublishSweepAt = 0;
         // Remember which scopes are being reset. Without this the registry would
         // defeat the reset: every regenerated key would lose the (non-forced)
         // claim to the pre-reset row and the client would keep asking the peer to
@@ -1060,9 +1046,9 @@ ZaliMixin(ZaliInterface, class {
         // Имя собеседника уже в заголовке, а «Ключ: задан» — нормальное состояние,
         // о котором не нужно напоминать при каждом взгляде на шапку. Остаётся
         // только предупреждение, когда ключа нет.
-        // Пока ключ в порядке, строка свободна — в ней показывается «Играет в …»
-        // собеседника (game_activity.js).
-        // Нет игры — «печатает…» (typing.js), иначе «в сети» / «неактивен 20 мин» (presence.js).
+        // Пока ключ в порядке, строка свободна: «печатает…» (typing.js) важнее игры,
+        // дальше «Играет в …» (game_activity.js), иначе «в сети» / «неактивен 20 мин» /
+        // «был(а) N ч назад» (presence.js).
         this.updateChatHeaderPresence?.();
         // Ключ аккаунта собеседника сменился без подписи прежним — это важнее
         // «в сети»: до подтверждения ключи переписки ему не уходят.
@@ -1071,9 +1057,16 @@ ZaliMixin(ZaliInterface, class {
             this.checkPeerAccountKey?.(peer);
         }
         const keyNotice = peer ? (this.accountKeyHeaderNoticeHTML?.(peer) || '') : '';
+        // Ключ личной переписки не вычислить — сказать почему: «обновите приложение»
+        // у собеседника понятнее, чем «ключ не задан».
+        const dmBlock = !key && peer ? this.dmKeyBlockFor?.(peer) : '';
         chatHdrSub.innerHTML = key
-            ? (peer ? (keyNotice || this.gameActivityLineHTML(peer) || this.typingHeaderHTML(peer) || this.chatHeaderPresenceHTML(peer)) : '')
-            : `<span class="chat-hdr-key is-missing">Ключ не задан: сообщения не расшифруются</span>`;
+            ? (peer ? (keyNotice || this.typingHeaderHTML(peer) || this.gameActivityLineHTML(peer) || this.chatHeaderPresenceHTML(peer)) : '')
+            : (keyNotice || (dmBlock
+                ? `<span class="chat-hdr-key is-missing dm-key-block">${this.esc(this.dmKeyBlockText(dmBlock, peer))}</span>`
+                : (peer && this.isDmScope?.(this.conversationScopeKey(peer))
+                    ? `<span class="chat-hdr-key">Вычисляем ключ переписки…</span>`
+                    : `<span class="chat-hdr-key is-missing">Ключ не задан: сообщения не расшифруются</span>`)));
     }
 
     saveStoredCryptoKey(key) {

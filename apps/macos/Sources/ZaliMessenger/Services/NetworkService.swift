@@ -76,6 +76,8 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
     // Separate session for WebSocket (needs delegate); shared session for HTTP requests
     private var wsSession: URLSession?
     private let httpSession: URLSession
+    /// Отправка сообщений — своя сессия, см. `uploadMessage`.
+    private let uploadSession: URLSession
     private let apiSession: URLSession
     private var configuredServerURL: String?
     private var configuredWSBaseURL: String?
@@ -131,7 +133,9 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
     }
     
     // Callback to notify UI when a message is successfully received and unpacked
-    var onMessageReceived: ((_ id: String, _ clientId: String?, _ sender: String, _ receiver: String, _ text: String, _ call: String?, _ attachments: [[String: Any]], _ serverId: String?, _ channelId: String?) -> Void)?
+    /// `timestamp` — время сервера из кадра доставки (RFC 3339). Без него веб ставил
+    /// сообщению момент, когда оно дошло до страницы, — «время отправки = время получения».
+    var onMessageReceived: ((_ id: String, _ clientId: String?, _ sender: String, _ receiver: String, _ text: String, _ call: String?, _ attachments: [[String: Any]], _ serverId: String?, _ channelId: String?, _ timestamp: String?) -> Void)?
     var onMessageDecryptFailed: ((_ id: String, _ sender: String, _ receiver: String, _ serverId: String?, _ channelId: String?) -> Void)?
     var onReactionUpdated: ((_ payload: [String: Any]) -> Void)?
     var onMessageDeleted: ((_ payload: [String: Any]) -> Void)?
@@ -165,6 +169,15 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
         // this cap alone would still let a big enough history outrun the pool.
         httpConfig.httpMaximumConnectionsPerHost = 8
         httpSession = URLSession(configuration: httpConfig)
+
+        // Отправка сообщений — отдельно от загрузок: открытие переписки ставит в
+        // httpSession пачку скачиваний, и отправка ждала своей очереди за ними.
+        let uploadConfig = URLSessionConfiguration.default
+        uploadConfig.timeoutIntervalForRequest = 60
+        uploadConfig.timeoutIntervalForResource = 300
+        uploadConfig.httpMaximumConnectionsPerHost = 4
+        uploadConfig.waitsForConnectivity = false
+        uploadSession = URLSession(configuration: uploadConfig)
 
         let apiConfig = URLSessionConfiguration.default
         apiConfig.timeoutIntervalForRequest = 12
@@ -209,6 +222,7 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
             pendingOutboxJSON = "[]"
         }
         messageCacheJSON = loadMessageCache(storageKey: messageCacheStorageKey)
+        scheduleMessageCachePayloadMigration(storageKey: messageCacheStorageKey)
         if let storedKeysJSON = UserDefaults.standard.string(forKey: conversationKeysStorageKey),
            let data = storedKeysJSON.data(using: .utf8),
            let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
@@ -246,6 +260,7 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
             if let dir = Self.messageCacheDirectory {
                 try? FileManager.default.removeItem(at: dir)
             }
+            AttachmentStore.shared.forgetAll()
         }
         authToken = nil
         currentUsername = ""
@@ -365,7 +380,8 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
     /// Годится только запись, расшифрованная из ТОГО ЖЕ архива: поле `archive`
     /// ставит WebView.renderHistoryRecord, а правка сообщения пишет на сервере новый
     /// файл под новым именем — отредактированное сообщение расшифруется заново.
-    /// Вложения обязаны быть с данными, иначе веб-слой подменил бы ими свои.
+    /// Вложения обязаны быть с данными — в записи или в хранилище вложений
+    /// (AttachmentStore): иначе веб-слою нечем было бы их показать.
     /// Своё отправленное сообщение (тот же clientId) веб-слой при загрузке истории
     /// сопоставляет по clientId и содержимое ответа не берёт (state_sync.js,
     /// finalizePendingMessage) — его расшифровка была чистой потерей.
@@ -373,7 +389,7 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
     /// Зовётся из фоновых задач: первый вызов после изменения кэша разбирает JSON.
     func cachedHistoryMessage(id: String, archive: String, clientId: String, sender: String) -> [String: Any]? {
         guard !id.isEmpty else { return nil }
-        let (json, generation) = connectionQueue.sync { (messageCacheJSON, messageCacheGeneration) }
+        let (json, generation, storageKey) = connectionQueue.sync { (messageCacheJSON, messageCacheGeneration, messageCacheStorageKey) }
         let me = currentUser
         historyReuseLock.lock()
         defer { historyReuseLock.unlock() }
@@ -393,8 +409,12 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
         }
         guard !archive.isEmpty, (cached["archive"] as? String) == archive, cached["text"] is String else { return nil }
         let attachments = (cached["attachments"] as? [[String: Any]]) ?? []
-        for attachment in attachments {
-            guard let dataUrl = attachment["dataUrl"] as? String, !dataUrl.isEmpty else { return nil }
+        for (index, attachment) in attachments.enumerated() {
+            if let dataUrl = attachment["dataUrl"] as? String, !dataUrl.isEmpty { continue }
+            // Байты — в хранилище вложений (AttachmentStore), кеш их больше не держит:
+            // веб-слой досыпает их сам и при слиянии истории своих не стирает.
+            let name = (attachment["name"] as? String) ?? ""
+            guard AttachmentStore.shared.has(storageKey: storageKey, key: "\(id)#\(index)#\(name)") else { return nil }
         }
         return cached
     }
@@ -454,6 +474,45 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
 
     private static let emptyMessageCacheJSON = #"{"chats":{},"serverChats":{}}"#
 
+    /// Больше этого файл кеша на старте не читается (см. loadMessageCache): текстовый
+    /// кеш без байтов вложений до такого размера не дорастает.
+    private static let messageCacheInlineLimit: Int64 = 16 * 1024 * 1024
+
+    /// Переносит байты вложений из файла кеша в AttachmentStore и оставляет в файле
+    /// текст. На messageCacheIOQueue — раньше любой записи кеша страницей и раньше её
+    /// запроса списка вложений. Файл без байтов проверяется поиском подстроки, без разбора.
+    private func scheduleMessageCachePayloadMigration(storageKey: String) {
+        messageCacheIOQueue.async { [weak self] in
+            guard let self, let url = Self.messageCacheFileURL(storageKey: storageKey),
+                  let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return }
+            let startedAt = Date()
+            guard let result = AttachmentStore.shared.extractPayloads(fromCacheData: data, storageKey: storageKey) else { return }
+            do {
+                try Data(result.lite.utf8).write(to: url, options: .atomic)
+                self.lastWrittenMessageCache = (storageKey, result.lite)
+            } catch {
+                self.trace("messageCache payload migration write failed error=\(error.localizedDescription)")
+                return
+            }
+            let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
+            self.trace("messageCache payloads moved=\(result.moved) dropped=\(result.dropped) before=\(data.count) after=\(result.lite.utf8.count) ms=\(ms)")
+            self.connectionQueue.async { [weak self] in
+                guard let self, self.messageCacheStorageKey == storageKey else { return }
+                self.messageCacheJSON = result.lite
+            }
+        }
+    }
+
+    /// ATTACHMENT_STORE из веб-слоя: аккаунт фиксируется на connectionQueue (его меняет
+    /// setSession), диск — на messageCacheIOQueue, в порядке прихода запросов.
+    func withAttachmentStore(_ work: @escaping (AttachmentStore, String) -> Void) {
+        connectionQueue.async { [weak self] in
+            guard let self else { return }
+            let storageKey = self.messageCacheStorageKey
+            self.messageCacheIOQueue.async { work(AttachmentStore.shared, storageKey) }
+        }
+    }
+
     /// Каталог кэша сообщений: по файлу на аккаунт, в той же папке Application
     /// Support, что и остальные файлы приложения (WebView.Coordinator.sharedAppSupportDir).
     ///
@@ -507,6 +566,18 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
     /// дописанного сохранения (быстрое переключение аккаунтов туда-обратно).
     private func loadMessageCache(storageKey: String) -> String {
         messageCacheIOQueue.sync {
+            // Кеш прежних версий держал байты вложений внутри и дорастал до сотен МБ
+            // (221 МБ на живой машине). Такой файл здесь не читается — этот вызов идёт
+            // на старте синхронно, а текст из него всё равно вставлялся бы в страницу
+            // целиком. Байты перенесёт scheduleMessageCachePayloadMigration (та же
+            // очередь, сразу следом), текст придёт в messageCacheJSON оттуда же. Страница
+            // тем временем берёт свою копию из localStorage.
+            if let url = Self.messageCacheFileURL(storageKey: storageKey),
+               let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber,
+               size.int64Value > Self.messageCacheInlineLimit {
+                trace("messageCache deferred to migration bytes=\(size.int64Value)")
+                return Self.emptyMessageCacheJSON
+            }
             if let url = Self.messageCacheFileURL(storageKey: storageKey),
                let data = try? Data(contentsOf: url),
                let text = String(data: data, encoding: .utf8) {
@@ -645,6 +716,7 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if self.pendingOutboxJSON.isEmpty { self.pendingOutboxJSON = "[]" }
                 self.messageCacheJSON = self.loadMessageCache(storageKey: self.messageCacheStorageKey)
+                self.scheduleMessageCachePayloadMigration(storageKey: self.messageCacheStorageKey)
                 if let storedKeysJSON = UserDefaults.standard.string(forKey: self.conversationKeysStorageKey),
                    let data = storedKeysJSON.data(using: .utf8),
                    let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
@@ -1428,6 +1500,8 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
             let sender: String
             let receiver: String
             let filename: String
+            /// Время сервера (RFC 3339) — момент, когда сообщение принято сервером.
+            let timestamp: String?
             /// Архив целиком, base64, если он влез в кадр доставки
             /// (server/src/messages.rs, потолок 32 КиБ) — тогда отдельного
             /// GET /api/download/:id не нужно. Отсутствует — качаем как раньше.
@@ -1632,7 +1706,7 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
                             // regardless of visibility, duplicating/short-circuiting the JS gate.
                             // Автор — тот, кого сервер проставил из JWT; `sender` внутри архива пишет
                             // сам отправитель, им можно назваться кем угодно (аудит 2026-11-19).
-                            self?.onMessageReceived?(wsMsg.id, wsMsg.clientId ?? wsMsg.client_id, wsMsg.sender.isEmpty ? unpacked.sender : wsMsg.sender, wsMsg.receiver, unpacked.text, unpacked.call, renderedAttachments, serverId, channelId)
+                            self?.onMessageReceived?(wsMsg.id, wsMsg.clientId ?? wsMsg.client_id, wsMsg.sender.isEmpty ? unpacked.sender : wsMsg.sender, wsMsg.receiver, unpacked.text, unpacked.call, renderedAttachments, serverId, channelId, wsMsg.timestamp)
                         }
                     } else {
                         let keyPreview = candidateKeys
@@ -1746,15 +1820,50 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
             return
         }
 
-        let progressToken = TransferProgressToken()
-        let task = httpSession.uploadTask(with: request, fromFile: bodyURL) { data, response, error in
-            progressToken.observation = nil
-            if let error = error {
-                self.trace("upload failed error=\(error)")
-                try? FileManager.default.removeItem(at: bodyURL)
-                completion(false, nil, nil, error.localizedDescription)
-                return
+        // Отправка — своя сессия и две попытки.
+        //
+        // Раньше она шла через общий `httpSession` (загрузки истории и вложений, 8
+        // соединений) с 60-секундным пределом простоя. После сна или смены сети первая
+        // отправка садилась на мёртвое соединение из пула и висела до этого предела;
+        // веб снимал «зависшую» отправку и повторял её только через 45 с. Сообщение
+        // уходило через минуту. Теперь первая попытка ждёт тишины не дольше 10 с (предел
+        // простоя: идущая загрузка большого вложения его не трогает), вторая — по новому
+        // соединению. Повтор безопасен: сервер склеивает одинаковый `client_id`.
+        // Зеркало Windows (`upload_message`) и Android (`uploadMessage`).
+        func attempt(_ number: Int) {
+            var attemptRequest = request
+            attemptRequest.timeoutInterval = number == 1 ? NetworkService.uploadFirstAttemptIdleTimeout : 60
+            let session: URLSession
+            if number == 1 {
+                session = uploadSession
+            } else {
+                let config = URLSessionConfiguration.ephemeral
+                config.timeoutIntervalForRequest = 60
+                config.timeoutIntervalForResource = 300
+                session = URLSession(configuration: config)
             }
+            let progressToken = TransferProgressToken()
+            let task = session.uploadTask(with: attemptRequest, fromFile: bodyURL) { data, response, error in
+                progressToken.observation = nil
+                if number > 1 { session.finishTasksAndInvalidate() }
+                if let error = error {
+                    if number == 1, NetworkService.isRetryableTransportError(error) {
+                        self.trace("upload attempt=1 failed error=\(error) — retry on a fresh connection")
+                        attempt(2)
+                        return
+                    }
+                    self.trace("upload failed attempt=\(number) error=\(error)")
+                    try? FileManager.default.removeItem(at: bodyURL)
+                    completion(false, nil, nil, error.localizedDescription)
+                    return
+                }
+                handleResponse(data, response)
+            }
+            progressToken.observation = observeTransferProgress(of: task, report: progress)
+            task.resume()
+        }
+
+        func handleResponse(_ data: Data?, _ response: URLResponse?) {
             
             if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 201 {
                 let messageId: String? = {
@@ -1777,8 +1886,27 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
                 completion(false, nil, status, bodyPreview)
             }
         }
-        progressToken.observation = observeTransferProgress(of: task, report: progress)
-        task.resume()
+        attempt(1)
+    }
+
+    /// Предел простоя первой попытки отправки — см. `uploadMessage`.
+    static let uploadFirstAttemptIdleTimeout: TimeInterval = 10
+
+    /// Ошибки, после которых имеет смысл повторить на новом соединении: таймаут,
+    /// оборванное или потерянное соединение. Отказ сервера (HTTP-статус) сюда не
+    /// попадает — он приходит ответом, а не ошибкой.
+    static func isRetryableTransportError(_ error: Error) -> Bool {
+        let code = (error as NSError).code
+        guard (error as NSError).domain == NSURLErrorDomain else { return false }
+        return [
+            NSURLErrorTimedOut,
+            NSURLErrorNetworkConnectionLost,
+            NSURLErrorNotConnectedToInternet,
+            NSURLErrorCannotConnectToHost,
+            NSURLErrorSecureConnectionFailed,
+            NSURLErrorCannotFindHost,
+            NSURLErrorDNSLookupFailed,
+        ].contains(code)
     }
 
     /// Replaces an already-sent message's encrypted archive (`PUT /api/message/:id`).

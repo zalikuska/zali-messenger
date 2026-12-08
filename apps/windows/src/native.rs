@@ -16,6 +16,7 @@ mod addons;
 pub(crate) use addons::*;
 mod api;
 pub(crate) use api::*;
+mod attachment_store;
 mod autostart;
 pub(crate) use autostart::*;
 mod cache;
@@ -101,7 +102,7 @@ const BRIDGE_PROTOCOL_JSON: &str = include_str!("../../../web/bridge_protocol.js
 // `version`, which must stay strict SemVer for Cargo itself and no longer tracks
 // this value 1:1. Bump this — and the mirror in scripts/build_app.sh's
 // APP_VERSION — on every release published via POST /api/version.
-const APP_DISPLAY_VERSION: &str = "0.2b106";
+const APP_DISPLAY_VERSION: &str = "0.2b107";
 
 include!(concat!(env!("OUT_DIR"), "/bridge_protocol.rs"));
 
@@ -289,10 +290,14 @@ struct PersistedConfig {
     conversation_keys: HashMap<String, String>,
     #[serde(default)]
     pending_outbox: Vec<Value>,
+    /// Устаревшее: копия кеша сообщений жила здесь до 2026-12-08, теперь — в
+    /// `MessageCache/<ключ>.json` (native/attachment_store.rs). Только читается при
+    /// запуске для переноса и больше не пишется.
+    #[serde(default, skip_serializing)]
     message_cache: Option<String>,
     #[serde(default)]
     pending_outbox_by_user: HashMap<String, Vec<Value>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     message_cache_by_user: HashMap<String, String>,
     #[serde(default, rename = "crypto_keys_v2_by_user")]
     crypto_keys_by_user: HashMap<String, String>,
@@ -301,10 +306,9 @@ struct PersistedConfig {
 }
 
 /// Serialize-only mirror of [`PersistedConfig`] that borrows every field instead of
-/// owning it. `persist_config` runs on the UI thread on every message-cache save, and
-/// building an owned `PersistedConfig` meant cloning `message_cache_by_user` — i.e. a
-/// full copy of *every* signed-in account's entire message-cache JSON — plus the outbox
-/// and both key maps, several megabytes of memcpy per received message. Field names,
+/// owning it. `persist_config` runs on the UI thread on every outbox save, and building
+/// an owned `PersistedConfig` meant cloning the outbox and both key maps (and, until the
+/// message cache moved to its own files, every account's whole cache JSON). Field names,
 /// renames and `skip_serializing_if` must stay byte-identical to `PersistedConfig` or
 /// the file this writes stops round-tripping through the reader.
 #[derive(Serialize)]
@@ -321,9 +325,7 @@ struct PersistedConfigRef<'a> {
     #[serde(rename = "conversation_keys_v2")]
     conversation_keys: &'a HashMap<String, String>,
     pending_outbox: &'a Vec<Value>,
-    message_cache: Option<&'a str>,
     pending_outbox_by_user: &'a HashMap<String, Vec<Value>>,
-    message_cache_by_user: &'a HashMap<String, String>,
     #[serde(rename = "crypto_keys_v2_by_user")]
     crypto_keys_by_user: &'a HashMap<String, String>,
     #[serde(rename = "conversation_keys_v2_by_user")]
@@ -341,9 +343,10 @@ pub struct NativeState {
     pub current_device_id: String,
     pub saved_css: String,
     pub pending_outbox: Vec<Value>,
+    /// Текст кеша сообщений текущего аккаунта для вставки в страницу при (пере)загрузке.
+    /// Файл — `MessageCache/<ключ>.json`, пишет его поток кеша (native/attachment_store.rs).
     pub message_cache_json: String,
     pub pending_outbox_by_user: HashMap<String, Vec<Value>>,
-    pub message_cache_by_user: HashMap<String, String>,
     pub crypto_keys_by_user: HashMap<String, String>,
     pub conversation_keys_by_user: HashMap<String, HashMap<String, String>>,
     config_path: PathBuf,
@@ -388,7 +391,12 @@ struct NativeCapabilities {
     tenor: bool,
     voice: bool,
     window_drag: bool,
-    message_cache: bool,
+    /// Веб отдаёт текстовую копию кеша (SAVE_MESSAGE_CACHE) — она вставляется в страницу
+    /// при запуске. Раньше поле называлось `message_cache` (в JSON — `messageCache`), а веб
+    /// спрашивает `saveMessageCache`: копия не обновлялась вовсе.
+    save_message_cache: bool,
+    /// Байты вложений кеша — по файлу на вложение (ATTACHMENT_STORE), не в localStorage.
+    attachment_store: bool,
     app_update: bool,
     /// Windows-only: taskbar overlay icon showing the total unread count (see
     /// native/taskbar_badge.rs). False on the experimental macOS Rust shell — that
@@ -468,7 +476,8 @@ impl Default for NativeCapabilities {
             tenor: true,
             voice: true,
             window_drag: true,
-            message_cache: true,
+            save_message_cache: true,
+            attachment_store: true,
             app_update: true,
             taskbar_badge: cfg!(target_os = "windows"),
             window_controls: cfg!(target_os = "windows"),
@@ -631,6 +640,89 @@ fn user_storage_key(username: &str) -> String {
     username.trim().to_lowercase()
 }
 
+/// Перенос копий кеша из native_config.json (до 2026-12-08) в файлы `MessageCache/`:
+/// файл аккаунта, которого ещё нет, получает прежнюю копию. Возвращает текст кеша текущего
+/// аккаунта для вставки в страницу и ставит в очередь перенос байтов из его файла.
+fn legacy_message_cache_to_files(
+    by_user: HashMap<String, String>,
+    unscoped: Option<String>,
+    user_key: &str,
+) -> String {
+    let mut legacy = by_user;
+    if let Some(json) = unscoped.filter(|value| !value.trim().is_empty()) {
+        legacy.entry(user_key.to_string()).or_insert(json);
+    }
+    for (user, json) in legacy {
+        let key = attachment_store::storage_key(&user);
+        if !attachment_store::cache_file(&key).exists() {
+            let _ = attachment_store::write_message_cache(&key, json.trim());
+        }
+    }
+    let text = attachment_store::read_message_cache(&attachment_store::storage_key(user_key));
+    schedule_message_cache_migration(user_key);
+    text
+}
+
+/// Старый файл кеша с байтами вложений внутри — разобрать на потоке кеша (один раз: в
+/// файле без байтов это один поиск подстроки).
+fn schedule_message_cache_migration(user_key: &str) {
+    let key = attachment_store::storage_key(user_key);
+    attachment_store::enqueue(move || {
+        let _ = attachment_store::migrate_payloads(&key);
+    });
+}
+
+/// ATTACHMENT_STORE: байты вложений кеша (native/attachment_store.rs). `put`/`drop` без ответа,
+/// `list`/`get` — ответом NATIVE_RESPONSE. Всё — на потоке кеша, в порядке прихода.
+fn handle_attachment_store(payload: &Value, user_key: String, proxy: &EventLoopProxy<AppEvent>) {
+    let op = payload.get("op").and_then(Value::as_str).unwrap_or("").to_string();
+    let request_id = payload.get("requestId").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let key = payload.get("key").and_then(Value::as_str).unwrap_or("").to_string();
+    let storage = attachment_store::storage_key(&user_key);
+    match op.as_str() {
+        "put" => {
+            let data_url = payload.get("dataUrl").and_then(Value::as_str).unwrap_or("").to_string();
+            attachment_store::enqueue(move || {
+                if !attachment_store::put(&storage, &key, &data_url) {
+                    trace(format!("ATTACHMENT_STORE put rejected bytes={}", data_url.len()));
+                }
+            });
+        }
+        "drop" => {
+            let keys: Vec<String> = payload
+                .get("keys")
+                .and_then(Value::as_array)
+                .map(|list| list.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            attachment_store::enqueue(move || {
+                attachment_store::drop_keys(&storage, &keys);
+            });
+        }
+        "list" => {
+            let proxy = proxy.clone();
+            attachment_store::enqueue(move || {
+                let keys: Vec<String> = attachment_store::keys(&storage).into_iter().collect();
+                dispatch_ui_event(&proxy, UiBusEvent::NativeResponse, json!({ "requestId": request_id, "ok": true, "keys": keys }));
+            });
+        }
+        "get" => {
+            let proxy = proxy.clone();
+            attachment_store::enqueue(move || {
+                let response = match attachment_store::get(&storage, &key) {
+                    Some(data_url) => json!({ "requestId": request_id, "ok": true, "dataUrl": data_url }),
+                    None => json!({ "requestId": request_id, "ok": false, "error": "Нет байтов вложения" }),
+                };
+                dispatch_ui_event(&proxy, UiBusEvent::NativeResponse, response);
+            });
+        }
+        _ => {
+            if !request_id.is_empty() {
+                dispatch_ui_event(proxy, UiBusEvent::NativeResponse, json!({ "requestId": request_id, "ok": false, "error": "Неизвестная операция" }));
+            }
+        }
+    }
+}
+
 impl NativeState {
     pub fn load() -> Self {
         let root = Self::app_data_dir();
@@ -703,16 +795,12 @@ impl NativeState {
                 .get(&user_key)
                 .cloned()
                 .unwrap_or_else(|| persisted.pending_outbox.clone()),
-            message_cache_json: persisted
-                .message_cache_by_user
-                .get(&user_key)
-                .cloned()
-                .or(persisted.message_cache.clone())
-                .unwrap_or_else(|| r#"{"chats":{},"serverChats":{}}"#.to_string())
-                .trim()
-                .to_string(),
+            message_cache_json: legacy_message_cache_to_files(
+                persisted.message_cache_by_user,
+                persisted.message_cache,
+                &user_key,
+            ),
             pending_outbox_by_user: persisted.pending_outbox_by_user,
-            message_cache_by_user: persisted.message_cache_by_user,
             crypto_keys_by_user: persisted.crypto_keys_by_user,
             conversation_keys_by_user: persisted.conversation_keys_by_user,
             config_path,
@@ -751,9 +839,10 @@ impl NativeState {
         self.current_key = String::new();
         self.conversation_keys = HashMap::new();
         self.pending_outbox = Vec::new();
-        self.message_cache_json = r#"{"chats":{},"serverChats":{}}"#.to_string();
+        self.message_cache_json = attachment_store::EMPTY_CACHE.to_string();
         self.pending_outbox_by_user = HashMap::new();
-        self.message_cache_by_user = HashMap::new();
+        // Копии кеша и байты вложений всех аккаунтов — после всего, что уже стоит в очереди.
+        attachment_store::enqueue(attachment_store::clear_all);
         self.crypto_keys_by_user = HashMap::new();
         self.conversation_keys_by_user = HashMap::new();
         self.injected_device_identity = None;
@@ -825,8 +914,6 @@ impl NativeState {
         }
         self.pending_outbox_by_user
             .insert(user_key.clone(), self.pending_outbox.clone());
-        self.message_cache_by_user
-            .insert(user_key.clone(), self.message_cache_json.clone());
         if self.current_key.trim().is_empty() {
             self.crypto_keys_by_user.remove(&user_key);
         } else {
@@ -873,19 +960,8 @@ impl NativeState {
             .get(&user_key)
             .cloned()
             .unwrap_or_default();
-        self.message_cache_json = self
-            .message_cache_by_user
-            .get(&user_key)
-            .cloned()
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| {
-                if legacy_fallback {
-                    Some(self.message_cache_json.clone()).filter(|value| !value.trim().is_empty())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| r#"{"chats":{},"serverChats":{}}"#.to_string());
+        self.message_cache_json = attachment_store::read_message_cache(&attachment_store::storage_key(&user_key));
+        schedule_message_cache_migration(&user_key);
         self.update_scoped_maps_for_current_user();
     }
 
@@ -932,15 +1008,11 @@ impl NativeState {
             },
             conversation_keys: &self.conversation_keys,
             pending_outbox: &self.pending_outbox,
-            message_cache: Some(self.message_cache_json.as_str()),
             pending_outbox_by_user: &self.pending_outbox_by_user,
-            message_cache_by_user: &self.message_cache_by_user,
             crypto_keys_by_user: &self.crypto_keys_by_user,
             conversation_keys_by_user: &self.conversation_keys_by_user,
         };
-        // Compact rather than pretty: nothing reads this file by eye, and pretty
-        // printing inflates a multi-megabyte payload (the message cache is embedded
-        // twice) with indentation that then has to be written to disk as well.
+        // Compact rather than pretty: nothing reads this file by eye.
         let Ok(json) = serde_json::to_string(&payload) else {
             return;
         };
@@ -1000,19 +1072,24 @@ impl NativeState {
         self.persist_config();
     }
 
+    /// Текстовая копия кеша — в свой файл на потоке кеша, не в native_config.json: тот
+    /// переписывался целиком (ключи, очередь, копии всех аккаунтов) на каждое сохранение.
     fn persist_message_cache(&mut self, json: String) {
-        self.message_cache_json = if json.trim().is_empty() {
-            r#"{"chats":{},"serverChats":{}}"#.to_string()
-        } else {
-            json
-        };
-        self.update_scoped_maps_for_current_user();
+        if json.trim().is_empty() {
+            return;
+        }
+        let key = attachment_store::storage_key(&user_storage_key(&self.current_username));
         trace(format!(
             "persist_message_cache bytes={} user={}",
-            self.message_cache_json.len(),
+            json.len(),
             self.current_username
         ));
-        self.persist_config();
+        self.message_cache_json = json.clone();
+        attachment_store::enqueue(move || {
+            if !attachment_store::write_message_cache(&key, &json) {
+                trace(format!("persist_message_cache rejected bytes={}", json.len()));
+            }
+        });
     }
 
     fn persist_css(&self) {
@@ -2590,10 +2667,20 @@ pub fn handle_ipc_message(
                     .or_else(|| payload.get("messageCache"))
                     .cloned()
                     .unwrap_or_else(|| json!({"chats": {}, "serverChats": {}}));
-                let json = serde_json::to_string(&cache)
-                    .unwrap_or_else(|_| r#"{"chats":{},"serverChats":{}}"#.to_string());
+                // Веб шлёт строку JSON (один кусок через мост); объект — от старых бандлов.
+                let json = match cache {
+                    Value::String(text) => text,
+                    other => serde_json::to_string(&other).unwrap_or_default(),
+                };
                 guard.persist_message_cache(json);
             }
+        }
+        BridgeProtocolMessageType::AttachmentStore => {
+            let user_key = state
+                .lock()
+                .map(|guard| user_storage_key(&guard.current_username))
+                .unwrap_or_default();
+            handle_attachment_store(&payload, user_key, &proxy);
         }
         BridgeProtocolMessageType::VoiceEvent => {
             let event = payload
@@ -3201,9 +3288,7 @@ mod persisted_config_tests {
             device_id: Some("dev-1"),
             conversation_keys: &conversation_keys,
             pending_outbox: &pending_outbox,
-            message_cache: Some(r#"{"chats":{}}"#),
             pending_outbox_by_user: &pending_outbox_by_user,
-            message_cache_by_user: &message_cache_by_user,
             crypto_keys_by_user: &crypto_keys_by_user,
             conversation_keys_by_user: &conversation_keys_by_user,
         };
@@ -3212,6 +3297,16 @@ mod persisted_config_tests {
         let borrowed_value: Value =
             serde_json::from_str(&serde_json::to_string(&borrowed).unwrap()).unwrap();
         assert_eq!(owned_value, borrowed_value);
+        // Устаревшая копия кеша читается, но больше не пишется.
+        assert!(owned_value.get("message_cache").is_none());
+        assert!(owned_value.get("message_cache_by_user").is_none());
+    }
+
+    #[test]
+    fn legacy_message_cache_fields_still_load() {
+        let raw = r#"{"api_base_url":null,"ws_base_url":null,"session_username":"bob","pending_outbox":[],"message_cache":"{}","message_cache_by_user":{"bob":"{\"chats\":{}}"}}"#;
+        let parsed: PersistedConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.message_cache_by_user.get("bob").map(String::as_str), Some(r#"{"chats":{}}"#));
     }
 
     /// The optional secrets are omitted, not written as `null`, when they live in the
@@ -3220,7 +3315,6 @@ mod persisted_config_tests {
     #[test]
     fn borrowed_config_omits_absent_secrets() {
         let empty_keys: HashMap<String, String> = HashMap::new();
-        let empty_cache: HashMap<String, String> = HashMap::new();
         let empty_outbox_by_user: HashMap<String, Vec<Value>> = HashMap::new();
         let empty_conv_by_user: HashMap<String, HashMap<String, String>> = HashMap::new();
         let outbox: Vec<Value> = Vec::new();
@@ -3233,9 +3327,7 @@ mod persisted_config_tests {
             device_id: None,
             conversation_keys: &empty_keys,
             pending_outbox: &outbox,
-            message_cache: None,
             pending_outbox_by_user: &empty_outbox_by_user,
-            message_cache_by_user: &empty_cache,
             crypto_keys_by_user: &empty_keys,
             conversation_keys_by_user: &empty_conv_by_user,
         };

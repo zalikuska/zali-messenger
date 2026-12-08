@@ -95,7 +95,25 @@ ZaliMixin(ZaliInterface, class {
                 reason: 'sendInputMessage:background'
             });
         }
-        const keyVersion = 2;
+        // Личная переписка — только выведенным ключом (dm_keys.js). Не вышло — сказать
+        // почему и оставить текст в поле: старых ключей и конвертов здесь больше нет.
+        const isDmSend = !isServers && this.isDmScope(sendScope);
+        if (isDmSend && !cryptoKey) {
+            const peer = this.S.current;
+            let reason = this.dmKeyBlockFor(peer);
+            if (reason === 'peer-legacy') {
+                // Справочник кэшируется на 5 минут — собеседник мог уже обновиться.
+                const retry = await this.resolveDerivedDmKey(peer, { reason: 'sendInputMessage:fresh', fresh: true });
+                if (retry.key) return this.sendInputMessage(...arguments);
+                reason = retry.error || reason;
+            }
+            const text = this.dmKeyBlockText(reason, peer);
+            this.trace(`sendInputMessage blocked clientId=${clientId} peer=${peer} reason=${reason || 'unknown'}`);
+            this.addLogEntry({ type: 'WARN', msg: `Не отправлено: ${text}`, ts: new Date().toLocaleTimeString() });
+            this.showToast?.({ title: 'Сообщение не отправлено', text, tone: 'warning' });
+            return;
+        }
+        const keyVersion = isDmSend ? ZaliInterface.DM_DERIVED_KEY_VERSION : 2;
         this.trace(`sendInputMessage start clientId=${clientId} mode=${activeMode} sender=${this.myName()} receiver=${isServers ? channel.id : this.S.current} server=${isServers ? server.id : 'dm'} channel=${isServers ? channel.id : 'dm'} attachments=${payloadAttachments.length} textBytes=${text.length} keySet=${!!cryptoKey} tokenSet=${!!this.S.session?.token}`);
 
         const outgoingMessage = {
@@ -126,7 +144,7 @@ ZaliMixin(ZaliInterface, class {
         // snapshot. This used to live after an early `if (!cryptoKey) return`, which
         // made it dead code — sends failed with "нужен E2E-ключ" even when recovery
         // would have succeeded.
-        if (!cryptoKey) {
+        if (!cryptoKey && !isDmSend) {
             const recoveredVaultPassphrase = await this.loadVaultUnlockSecret(this.S.session?.token);
             if (recoveredVaultPassphrase) {
                 this.S.auth.vaultPassphrase = recoveredVaultPassphrase;
@@ -141,30 +159,8 @@ ZaliMixin(ZaliInterface, class {
             return;
         }
 
-        if (!isServers && String(this.S.current || '').trim() !== this.myName()) {
-            const scope = this.conversationScopeKey(this.S.current);
-            if (!this._publishedKeyScopes) this._publishedKeyScopes = new Set();
-            if (!this._publishedKeyScopes.has(scope)) {
-                this._publishedKeyScopes.add(scope);
-                void this.publishConversationKeyToPeer({
-                    peer: this.S.current,
-                    scope,
-                    key: effectiveCryptoKey,
-                    reason: 'sendInputMessage',
-                }).then(published => {
-                    if (published !== true) {
-                        // false = transport/server failure, 'no_devices' = peer has no
-                        // registered devices yet. Either way the envelope was not
-                        // delivered, so allow a retry on the next send.
-                        this._publishedKeyScopes.delete(scope);
-                        this.trace(`sendInputMessage keyPublishPending peer=${this.S.current} scope=${scope} result=${published}`);
-                        if (published === false) {
-                            this.addLogEntry({ type: 'WARN', msg: 'E2E-ключ не доставлен собеседнику, повтор при следующей отправке', ts: new Date().toLocaleTimeString() });
-                        }
-                    }
-                });
-            }
-        }
+        // Конверт собеседнику больше не нужен: свой ключ направления он вычисляет сам
+        // из шифротекста ML-KEM, опубликованного при выводе ключа (dm_keys.js).
 
         const bridgeAvailable = this.nativeSupports('sendMessage');
         if (!bridgeAvailable) {
@@ -202,6 +198,8 @@ ZaliMixin(ZaliInterface, class {
                 this.trace(`sendInputMessage browserSendMessage error clientId=${clientId} error=${error?.message || error}`);
                 return false;
             });
+            // Сервер отказал насовсем — пузырь уже помечен «не отправлено», в очередь не ставим.
+            if (sent === 'rejected') return;
             if (sent) {
                 this.trace(`sendInputMessage browserSendMessage ok clientId=${clientId}`);
                 this.addLogEntry({ type: 'SUCCESS', msg: 'Отправлено из браузера (WASM)', ts: new Date().toLocaleTimeString() });
@@ -381,13 +379,30 @@ ZaliMixin(ZaliInterface, class {
                 tone: 'error',
             });
         }
-        if (!res.ok) return false;
+        if (!res.ok) {
+            // Отказ, который повтор не вылечит (413 — велико, 403 — нет прав, 404 — нет
+            // получателя/канала): сразу «не отправлено», как у нативных оболочек
+            // (onSendError). Раньше браузер повторял его до 50 раз каждые ~2 с.
+            const status = Number(res.status || 0);
+            if (status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 429) {
+                const responseBody = await res.text().catch(() => '');
+                this.onSendError({ clientId, statusCode: status, responseBody });
+                return 'rejected';
+            }
+            return false;
+        }
+        let body = null;
+        try { body = await res.json(); } catch (e) { /* ответ без JSON (дубль без client_id) */ }
+        const messageId = String(body?.id || '').trim();
+        // Подтверждение — по ответу сервера, как у нативных оболочек (onSendSuccess). Раньше
+        // браузер ждал своё эхо по сокету: пока сокет лежал, пузырь висел «Отправляется…»,
+        // а очередь отправляла сообщение повторно.
+        if (clientId) this.onSendSuccess({ clientId, messageId });
         // Свои вложения тоже уходят в IndexedDB: после перезагрузки restoreBrowserAttachmentBytes
         // ищет их по id сервера, позиции и имени — тем же ключом, что и входящие (см. handleIncomingBrowserMessage).
         if (!this.hasNativeBridge() && window.ZaliAttachmentStore && wasmAttachments.length) {
             try {
-                const body = await res.json();
-                const serverId = String(body?.id || '').trim();
+                const serverId = messageId;
                 if (serverId) {
                     wasmAttachments.forEach((att, index) => {
                         const source = wasmSourceBlob[index];
@@ -476,6 +491,91 @@ ZaliMixin(ZaliInterface, class {
         }
     }
 
+    // Browser counterpart of the native placeholder rows («🔑 Получение ключа…» /
+    // «🔒 зашифровано другим ключом»). Without it a message this device cannot open simply
+    // vanished from the chat, while the Mac or Windows client showed it — the same history
+    // rendered differently per device. Never written over a message already in the chat:
+    // a placeholder must not replace text that was read before.
+    showBrowserUndecryptablePlaceholder(payload, { peer = null, serverId = null, channelId = null } = {}, text) {
+        const id = String(payload?.id || '').trim();
+        const timestamp = this.normalizeMessageTimestamp(payload?.timestamp);
+        if (!id || !timestamp) return;
+        const store = serverId && channelId
+            ? this.S.serverChats[`${serverId}:${channelId}`]
+            : this.S.chats[peer];
+        if (Array.isArray(store) && store.some(m => String(m?.id || '').trim() === id)) return;
+        this.bus.send('zali_interface:receive_message', {
+            id,
+            clientId: payload?.clientId || payload?.client_id || '',
+            sender: payload?.sender,
+            receiver: payload?.receiver,
+            text,
+            reply: '',
+            call: '',
+            timestamp,
+            attachments: [],
+            reactions: [],
+            myReactions: [],
+            serverId,
+            channelId,
+            // Заглушка — не сообщение: receiveMessage не уведомляет и не трогает счётчики.
+            placeholder: true,
+        });
+    }
+
+    browserMessageStore({ peer = null, serverId = null, channelId = null } = {}) {
+        return serverId && channelId
+            ? this.S.serverChats?.[`${serverId}:${channelId}`]
+            : this.S.chats?.[peer];
+    }
+
+    // Строка истории совпадает с уже расшифрованным сообщением кеша — см.
+    // handleIncomingBrowserMessage. true — строка обработана без распаковки.
+    adoptCachedBrowserMessage(payload, scope) {
+        const id = String(payload?.id || '').trim();
+        const archive = String(payload?.filename || '').trim();
+        if (!id || !archive) return false;
+        const store = this.browserMessageStore(scope);
+        if (!Array.isArray(store)) return false;
+        const msg = store.find(m => String(m?.id || '').trim() === id);
+        if (!msg || msg.placeholder || msg.archive !== archive) return false;
+        if (this.normalizeAttachments(msg.attachments).length) return false;
+        const changed = this.adoptHistoryReactions(store, {
+            msgId: id,
+            reactions: payload?.reactions,
+            myReactions: payload?.myReactions || payload?.my_reactions,
+        });
+        if (changed) {
+            const { serverId, channelId, peer } = scope;
+            this.scheduleSaveStoredMessageCache(undefined, (serverId && channelId)
+                ? [['serverChats', `${serverId}:${channelId}`]]
+                : [['chats', peer]]);
+            if (serverId && channelId) this.renderServerInterface();
+            else this.scheduleRenderMessages();
+        }
+        this.countStat?.('cache.history_row_hit');
+        return true;
+    }
+
+    // Запомнить на сообщении, из какого архива оно расшифровано (переживает
+    // перезагрузку вместе с кешем сообщений). Только без вложений — см. выше.
+    markBrowserMessageArchive(payload, scope, attachmentCount = 0) {
+        const id = String(payload?.id || '').trim();
+        const archive = String(payload?.filename || '').trim();
+        if (!id || !archive) return;
+        const store = this.browserMessageStore(scope);
+        const msg = Array.isArray(store) ? store.find(m => String(m?.id || '').trim() === id) : null;
+        if (!msg) return;
+        const next = attachmentCount || msg.placeholder ? undefined : archive;
+        if (msg.archive === next) return;
+        if (next === undefined) delete msg.archive;
+        else msg.archive = next;
+        const { serverId, channelId, peer } = scope;
+        this.scheduleSaveStoredMessageCache(undefined, (serverId && channelId)
+            ? [['serverChats', `${serverId}:${channelId}`]]
+            : [['chats', peer]]);
+    }
+
     async handleIncomingBrowserMessage(payload, retry = 0) {
         const id = String(payload?.id || '').trim();
         const sender = String(payload?.sender || '').trim();
@@ -501,19 +601,48 @@ ZaliMixin(ZaliInterface, class {
         if (!this._decodedBrowserMessageIds) this._decodedBrowserMessageIds = new Set();
         if (this._decodedBrowserMessageIds.has(id)) return;
 
-        if (!(await this.wasmAvailable())) return;
-
         const serverId = payload?.server_id || null;
         const channelId = payload?.channel_id || null;
         const peer = sender === this.myName() ? receiver : sender;
 
-        let key = this.ensureConversationCryptoKey({
-            peer: serverId ? null : peer,
-            serverId,
-            channelId,
-            reason: 'handleIncomingBrowserMessage',
-        });
-        for (let attempt = 0; !key && attempt < 5; attempt++) {
+        // После перезагрузки страницы: сообщение уже лежит в сохранённом кеше и было
+        // расшифровано из ЭТОГО ЖЕ архива (`archive` = имя файла строки; правка меняет
+        // имя) — не скачивать и не расшифровывать заново, взять из строки только
+        // реакции. Вложения сюда не попадают: их blob:-ссылки после перезагрузки
+        // мертвы, и чинит их как раз повторная распаковка (см. выше).
+        if (this.adoptCachedBrowserMessage(payload, { peer, serverId, channelId })) {
+            this._decodedBrowserMessageIds.add(id);
+            return;
+        }
+
+        if (!(await this.wasmAvailable())) return;
+
+        const msgKeyVersion = Number(payload?.keyVersion ?? payload?.key_version) || 0;
+        const dmScope = serverId ? '' : this.conversationScopeKey(peer);
+        const isDm = !!dmScope && this.isDmScope(dmScope);
+        // Личная переписка: нужен ключ направления ОТПРАВИТЕЛЯ, а не свой ключ
+        // отправки. Нет его — вывести (шифротекст мог прийти только что); ждать
+        // чужих конвертов больше нечего.
+        if (isDm && !this.derivedDmKeysFrom(dmScope, sender).length) {
+            if (String(sender).toLowerCase() === String(this.myName() || '').toLowerCase()) {
+                await this.resolveDerivedDmKey(peer, { reason: 'handleIncomingBrowserMessage' });
+            } else {
+                await this.refreshIncomingDmKeys(sender, { reason: 'handleIncomingBrowserMessage', force: true });
+            }
+        }
+        let key = isDm
+            ? (this.derivedDmKeysFrom(dmScope, sender)[0] || '')
+            : this.ensureConversationCryptoKey({
+                peer: serverId ? null : peer,
+                serverId,
+                channelId,
+                reason: 'handleIncomingBrowserMessage',
+            });
+        // Старое сообщение под прежним случайным ключом: он среди кандидатов ниже.
+        if (isDm && !key && msgKeyVersion !== ZaliInterface.DM_DERIVED_KEY_VERSION) {
+            key = this.conversationKeyCandidates(this.loadStoredConversationKeys(), dmScope)[0] || '';
+        }
+        for (let attempt = 0; !key && !isDm && attempt < 5; attempt++) {
             await new Promise(resolve => setTimeout(resolve, 400));
             key = await this.resolveConversationCryptoKey({
                 peer: serverId ? null : peer,
@@ -524,9 +653,10 @@ ZaliMixin(ZaliInterface, class {
         }
         if (!key) {
             this.trace(`handleIncomingBrowserMessage missingKey id=${id} peer=${peer}`);
-            // Dropped, not placeholdered — record it so a key arriving later still
-            // triggers the reload that fetches this message.
+            // Record it so a key arriving later still triggers the reload that fetches
+            // this message, and show the same placeholder the native shells show.
             this.markBrowserDecryptGap({ peer: serverId ? null : peer, serverId, channelId });
+            this.showBrowserUndecryptablePlaceholder(payload, { peer, serverId, channelId }, '🔑 Получение ключа…');
             return;
         }
 
@@ -535,10 +665,13 @@ ZaliMixin(ZaliInterface, class {
             serverId,
             channelId,
             activeKey: key,
+            sender,
+            keyVersion: msgKeyVersion,
         });
         if (this.browserUnpackKnownToFail(id, candidates)) {
             this.trace(`handleIncomingBrowserMessage skipped id=${id} reason=known_undecryptable_with_current_keys`);
             this.markBrowserDecryptGap({ peer: serverId ? null : peer, serverId, channelId });
+            this.showBrowserUndecryptablePlaceholder(payload, { peer, serverId, channelId }, '🔒 Сообщение зашифровано другим ключом');
             return;
         }
 
@@ -625,13 +758,18 @@ ZaliMixin(ZaliInterface, class {
                 // история браузера показывала её голым текстом-сводкой
                 // («Исходящий звонок · 3:09») вместо карточки звонка.
                 call: unpacked.call || '',
-                timestamp: unpacked.timestamp ? unpacked.timestamp * 1000 : payload?.timestamp,
+                // Время сервера — то же, что у строк истории и у нативных оболочек. Время
+                // из архива пишут часы отправителя: они врут, и одно и то же сообщение
+                // в браузере и на Mac стояло в разных местах ленты. Архив — запасной путь.
+                timestamp: this.normalizeMessageTimestamp(payload?.timestamp)
+                    || this.normalizeMessageTimestamp(unpacked.timestamp),
                 attachments,
                 reactions: payload?.reactions || [],
                 myReactions: payload?.myReactions || payload?.my_reactions || [],
                 serverId,
                 channelId,
             });
+            this.markBrowserMessageArchive(payload, { peer, serverId, channelId }, attachments.length);
             // Only after a delivery that actually succeeded: a message marked here
             // on a failed attempt would never be retried once its key arrives.
             this._decodedBrowserMessageIds.add(id);
@@ -677,7 +815,7 @@ ZaliMixin(ZaliInterface, class {
     // Ordering matters for cost, not correctness: each failed attempt is a full
     // PBKDF2-SHA256 210 000 derivation, so the key most likely to work goes first
     // and the account-wide sweep last.
-    browserDecryptCandidates({ peer = null, serverId = null, channelId = null, activeKey = '' } = {}) {
+    browserDecryptCandidates({ peer = null, serverId = null, channelId = null, activeKey = '', sender = '', keyVersion = 0 } = {}) {
         const scope = this.conversationScopeKey(peer, serverId, channelId);
         const stored = this.loadStoredConversationKeys();
         const candidates = [];
@@ -685,11 +823,24 @@ ZaliMixin(ZaliInterface, class {
             const key = String(value || '').trim();
             if (key && !candidates.includes(key)) candidates.push(key);
         };
+        // Выводимые ключи личной переписки (dm_keys.js): ключ направления отправителя
+        // известен точно, поэтому сообщение с key_version 3 пробуется только ими —
+        // без перебора старых ключей и чужих переписок.
+        if (scope && this.isDmScope(scope)) {
+            const derived = sender
+                ? this.derivedDmKeysFrom(scope, sender)
+                : [...this.derivedDmKeysFrom(scope, peer), ...this.derivedDmKeysFrom(scope, this.myName())];
+            derived.forEach(push);
+            if (Number(keyVersion) === ZaliInterface.DM_DERIVED_KEY_VERSION) return candidates;
+        }
         push(activeKey);
         if (scope) this.conversationKeyCandidates(stored, scope).forEach(push);
         // Last resort, mirroring both native shells: a message whose scope→key
         // mapping is stale or missing may still open under a key filed elsewhere.
-        Object.values(stored).forEach(push);
+        // Sorted by scope name, not insertion order: macOS (`allConversationKeys.keys.sorted()`)
+        // and Windows (cache.rs) walk the same map in sorted order, so under the cap of 12 every
+        // platform tries the same keys. Insertion order made the browser's tail differ from theirs.
+        Object.keys(stored).sort().forEach(name => push(stored[name]));
 
         // Bounded for the same reason the native shells bound theirs: every candidate
         // that does not fit costs two PBKDF2-SHA256 passes at 210 000 iterations, and
@@ -780,6 +931,10 @@ ZaliMixin(ZaliInterface, class {
     // строку после рестарта сервера, — и без права на архивы в ответе, которое
     // держала первая.
     async loadBrowserDmHistory(peer, key) {
+        // Ключ здесь только «можно ли читать»: строки открывает handleIncomingBrowserMessage
+        // своими кандидатами. У личной переписки без ключа отправки (собеседник не
+        // обновился) история под старыми ключами всё равно читается.
+        if (!key && this.isDmScope(this.conversationScopeKey(peer))) key = 'dm-derived';
         if (!peer || !key) return;
         const inflight = this._dmHistoryInflight || (this._dmHistoryInflight = new Map());
         const running = inflight.get(peer);
@@ -806,6 +961,15 @@ ZaliMixin(ZaliInterface, class {
 
     async _loadBrowserDmHistoryOnce(peer, key) {
         if (!(await this.wasmAvailable())) return;
+        // Дельта: после первой полной загрузки чата за сессию повторные (догонка после
+        // переподключения, страховочный опрос, возврат на вкладку) просят только строки
+        // не старше последней виденной (`since`). Всё более старое уже прошло через
+        // handleIncomingBrowserMessage и в этой сессии отсекалось бы по id — но страницы
+        // по 200 строк качались целиком. Пропуск расшифровки (ключ пришёл позже) требует
+        // перечитать именно старые строки — тогда снова полная загрузка.
+        if (!this._dmHistorySince) this._dmHistorySince = new Map();
+        const gapScope = this.conversationScopeKey(peer);
+        const since = this._browserDecryptGaps?.has(gapScope) ? '' : (this._dmHistorySince.get(peer) || '');
         // Cleared before the walk, not after: every row is fed through
         // handleIncomingBrowserMessage below, which re-marks the gap for anything it
         // still cannot open. A gap that survives this load is therefore a real one,
@@ -825,9 +989,10 @@ ZaliMixin(ZaliInterface, class {
             const PAGE = 200;
             let rows = [];
             let complete = false;
+            const startedMono = performance.now();
             try {
                 for (let offset = 0; ; offset += PAGE) {
-                    const res = await this.apiFetch(this.apiRoutes.messages.direct(peer, { inlineArchives, limit: PAGE, offset }));
+                    const res = await this.apiFetch(this.apiRoutes.messages.direct(peer, { inlineArchives, limit: PAGE, offset, since }));
                     if (!res.ok) break;
                     const page = await res.json();
                     if (!Array.isArray(page)) break;
@@ -838,6 +1003,21 @@ ZaliMixin(ZaliInterface, class {
                 if (!complete) this.releaseHistoryInlineArchives(inlineScope, inlineArchives);
             }
             if (!complete && !rows.length) return;
+            if (complete) {
+                // Отметка — самая поздняя строка ответа (или прежняя, если новых нет).
+                // Сравнивать как время, не как строки: chrono пишет дробную часть
+                // переменной длины, и «…:00.5Z» строкой меньше «…:00Z».
+                const at = (v) => { const t = Date.parse(v); return Number.isFinite(t) ? t : -Infinity; };
+                let newest = rows.map(r => String(r?.timestamp || '')).reduce((a, b) => (at(b) > at(a) ? b : a), since);
+                // Пустой чат: отметка — время сервера на старте загрузки минус 5 с запаса
+                // (иначе он после первой загрузки догонялся бы всегда целиком). serverNowMs
+                // кеширует опору на 10 минут — это не больше одного GET /api/time.
+                if (!newest) {
+                    const now = await this.serverNowMs().catch(() => NaN);
+                    if (Number.isFinite(now)) newest = new Date(now - (performance.now() - startedMono) - 5000).toISOString();
+                }
+                if (newest) this._dmHistorySince.set(peer, newest);
+            }
             // Bounded concurrency instead of one strictly serial pass. Each row is an
             // independent download plus a WASM unpack, and doing them one after another
             // made a history load take the sum of every round trip. Kept small on
@@ -852,9 +1032,16 @@ ZaliMixin(ZaliInterface, class {
                     await this.handleIncomingBrowserMessage(row);
                 }
             };
-            await Promise.all(
-                Array.from({ length: Math.min(HISTORY_CONCURRENCY, rows.length) }, worker)
-            );
+            // Пока строки идут потоком, ленту и список не перерисовываем на каждую (см. streamRenderDone).
+            this._historyStreamDepth = (this._historyStreamDepth || 0) + 1;
+            try {
+                await Promise.all(
+                    Array.from({ length: Math.min(HISTORY_CONCURRENCY, rows.length) }, worker)
+                );
+            } finally {
+                this._historyStreamDepth = Math.max(0, (this._historyStreamDepth || 1) - 1);
+                if (!this._historyStreamDepth) this.flushStreamRender(this._streamRenderVisible);
+            }
             // Строки, которые не открылись (ключ ещё не пришёл), будут скачиваться
             // заново — пусть следующая загрузка снова попросит их архивы в ответе.
             this.releaseHistoryInlineIfUndecoded(inlineScope, inlineArchives, rows);
@@ -937,6 +1124,20 @@ ZaliMixin(ZaliInterface, class {
 
     // --- Bus Command Handlers ---
 
+    // Новое сообщение — на своё место по времени, а не в конец. Сюда идут не только живые
+    // кадры: браузер и PWA прогоняют через receiveMessage и историю (loadBrowserDmHistory,
+    // loadServerMessages), и пропущенное за обрыв старое сообщение, догруженное после
+    // нового живого, вставало НИЖЕ него — лента и превью в списке чатов показывали старое
+    // последним. Обычный случай (новое новее всех) — по-прежнему push без сдвигов.
+    insertMessageByTime(msgs, message) {
+        const at = this.messageTimestampValue(message.timestamp);
+        let index = msgs.length;
+        while (index > 0 && this.messageTimestampValue(msgs[index - 1]?.timestamp) > at) index -= 1;
+        if (index === msgs.length) msgs.push(message);
+        else msgs.splice(index, 0, message);
+        return index;
+    }
+
     receiveMessage(payload = {}) {
         // Call records are not chat text and DM-only, so they take their own path
         // instead of being threaded through both branches of the logic below.
@@ -957,6 +1158,10 @@ ZaliMixin(ZaliInterface, class {
             reactions,
             myReactions,
         } = payload || {};
+        // Заглушка непрочитанного (showBrowserUndecryptablePlaceholder): строка, а не сообщение.
+        const placeholder = payload?.placeholder === true;
+        // Уже удалено (кадр удаления обогнал доставку) — не воскрешать (deleted_sync.js).
+        if (this.isTombstonedMessage?.(id)) return;
         // Написал — значит, печатать перестал: облачко «Печатает…» гаснет сразу.
         this.clearRemoteTyping?.(sender);
         // Opaque quote string straight from the archive. This handler rebuilds the
@@ -974,9 +1179,14 @@ ZaliMixin(ZaliInterface, class {
         const serverId = cleanId(payload?.serverId) || cleanId(payload?.server_id);
         const channelId = cleanId(payload?.channelId) || cleanId(payload?.channel_id);
         const clientId = String(payload?.clientId || payload?.client_id || '').trim();
+        // Время сервера (оболочки берут его из кадра доставки). Его может не быть —
+        // старая оболочка, — тогда новое сообщение получает текущий момент, а уже
+        // известное сохраняет своё: раньше КАЖДАЯ повторная доставка (догонялка,
+        // уведомление из фона при открытии) переписывала время на «сейчас».
+        const incomingTs = this.normalizeMessageTimestamp(timestamp);
         this.trace(`receiveMessage id=${String(id || '').trim()} clientId=${clientId || 'none'} sender=${String(sender || '').trim()} receiver=${String(receiver || '').trim()} server=${serverId || 'dm'} channel=${channelId || 'dm'} textBytes=${String(text || '').length} attachments=${Array.isArray(attachments) ? attachments.length : 0} reactions=${Array.isArray(reactions) ? reactions.length : 0}`);
         if (clientId) {
-            const reconciled = this.finalizePendingMessage(clientId, id);
+            const reconciled = this.finalizePendingMessage(clientId, id, { timestamp: incomingTs });
             if (reconciled) {
                 const statusChanged = this._finalizeChanged !== false;
                 this.dropPendingOutbox(clientId);
@@ -1023,7 +1233,6 @@ ZaliMixin(ZaliInterface, class {
             const incomingText = this.sanitizeDecryptionErrorText(text);
             const messageId = String(id || '').trim();
             const attachmentKey = incomingAttachments.map(att => `${att.name}:${att.kind}:${att.size}`).join('|');
-            const ts = timestamp || new Date().toISOString();
             const existingIndex = messageId
                 ? msgs.findIndex(m => String(m.id || '').trim() === messageId)
                 : msgs.findIndex(m =>
@@ -1040,16 +1249,16 @@ ZaliMixin(ZaliInterface, class {
                     sender: sender || prev.sender || '',
                     receiver: receiver || prev.receiver || '',
                     text: incomingText || prev.text || '',
-                    attachments: incomingAttachments.length ? incomingAttachments : this.normalizeAttachments(prev.attachments),
+                    attachments: incomingAttachments.length ? this.keepAttachmentPayloads(incomingAttachments, prev.attachments) : this.normalizeAttachments(prev.attachments),
                     reactions: incomingReactions.length ? incomingReactions : this.normalizeReactions(prev.reactions),
                     myReactions: this.normalizeMyReactions(myReactions?.length ? myReactions : prev.myReactions),
-                    timestamp: ts || prev.timestamp || new Date().toISOString(),
+                    timestamp: incomingTs || prev.timestamp || new Date().toISOString(),
                     reply: reply || prev.reply || '',
                     serverId: serverId || prev.serverId || '',
                     channelId: channelId || prev.channelId || '',
                 };
             } else {
-                msgs.push({
+                this.insertMessageByTime(msgs, {
                     id: messageId,
                     clientId,
                     sender,
@@ -1058,7 +1267,7 @@ ZaliMixin(ZaliInterface, class {
                     attachments: incomingAttachments,
                     reactions: incomingReactions,
                     myReactions: this.normalizeMyReactions(myReactions),
-                    timestamp: ts,
+                    timestamp: incomingTs || new Date().toISOString(),
                     reply,
                     serverId,
                     channelId,
@@ -1068,7 +1277,9 @@ ZaliMixin(ZaliInterface, class {
                 // even while the user is looking at DMs, which used to swallow the
                 // notification for messages arriving in that channel. The window itself
                 // must also be in front of the user — see isAppAttended().
-                if (!this.isServerChatAttended(key)) {
+                if (placeholder) {
+                    // Заглушка — без уведомления и без прочтения.
+                } else if (!this.isServerChatAttended(key)) {
                     this.notifyBackgroundMessage({ sender, text: incomingText, attachmentCount: incomingAttachments.length, serverId, channelId, messageId });
                 } else {
                     this.markConversationRead(true, key);
@@ -1079,6 +1290,10 @@ ZaliMixin(ZaliInterface, class {
             // currentServerChatKey() still returns the selected channel while the user is
             // in the DM view, so rendering on that alone painted channel messages into the
             // DM pane (and wasted work). Mirror the notification-visibility check above.
+            if (this._historyStreamDepth > 0) {
+                this.scheduleStreamRender(this.isServerChatVisible(key));
+                return;
+            }
             if (this.isServerChatVisible(key)) {
                 this.scheduleRenderMessages();
             } else {
@@ -1105,7 +1320,6 @@ ZaliMixin(ZaliInterface, class {
         const incomingText = this.sanitizeDecryptionErrorText(text);
         const messageId = String(id || '').trim();
         const attachmentKey = incomingAttachments.map(att => `${att.name}:${att.kind}:${att.size}`).join('|');
-        const ts = timestamp || new Date().toISOString();
         const existingIndex = messageId
             ? msgs.findIndex(m => String(m.id || '').trim() === messageId)
             : msgs.findIndex(m =>
@@ -1122,14 +1336,14 @@ ZaliMixin(ZaliInterface, class {
                 sender: sender || prev.sender || '',
                 receiver: receiver || prev.receiver || '',
                 text: incomingText || prev.text || '',
-                attachments: incomingAttachments.length ? incomingAttachments : this.normalizeAttachments(prev.attachments),
+                attachments: incomingAttachments.length ? this.keepAttachmentPayloads(incomingAttachments, prev.attachments) : this.normalizeAttachments(prev.attachments),
                 reactions: incomingReactions.length ? incomingReactions : this.normalizeReactions(prev.reactions),
                 myReactions: this.normalizeMyReactions(myReactions?.length ? myReactions : prev.myReactions),
-                timestamp: ts || prev.timestamp || new Date().toISOString(),
+                timestamp: incomingTs || prev.timestamp || new Date().toISOString(),
                 reply: reply || prev.reply || '',
             };
         } else {
-            msgs.push({
+            this.insertMessageByTime(msgs, {
                 id: messageId,
                 clientId,
                 sender,
@@ -1138,14 +1352,16 @@ ZaliMixin(ZaliInterface, class {
                 attachments: incomingAttachments,
                 reactions: incomingReactions,
                 myReactions: this.normalizeMyReactions(myReactions),
-                timestamp: ts,
+                timestamp: incomingTs || new Date().toISOString(),
                 reply,
             });
             // A DM is only truly visible when its chat is selected AND the DM view is
             // active — while the user is in the servers view the selected DM peer is
             // off-screen, and this notification used to be swallowed for it. The window
             // itself must also be in front of the user — see isAppAttended().
-            if (!this.isDmChatAttended(peer)) {
+            if (placeholder) {
+                // Заглушка — без уведомления и без прочтения.
+            } else if (!this.isDmChatAttended(peer)) {
                 this.notifyBackgroundMessage({ sender, text: incomingText, attachmentCount: incomingAttachments.length, peer, messageId });
             } else {
                 this.markConversationRead(false, peer);
@@ -1154,6 +1370,11 @@ ZaliMixin(ZaliInterface, class {
         this.scheduleSaveStoredMessageCache(undefined, [['chats', peer]]);
         if (!this.S.current) {
             this.switchChat(peer);
+        }
+        // Поток истории: строки приходят по одной, перерисовка — один раз на пачку (streamRenderDone).
+        if (this._historyStreamDepth > 0) {
+            this.scheduleStreamRender(this.isDmChatVisible(peer));
+            return;
         }
         if (this.isDmChatVisible(peer)) {
             this.scheduleRenderMessages();

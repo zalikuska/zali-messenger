@@ -67,12 +67,45 @@ Magic header `ZALIMSSG` (8 байт) + 1 байт версии протокол�
 и не звать `pbkdf2_hmac` мимо `kdf`. Повтор ключа безопасен только пока nonce
 случайный на каждый архив/шифрование — не делать nonce детерминированным.
 
-## E2E key exchange — только для личных переписок (`dm:`)
+## Ключи личных переписок (`dm:`) — выводимые, с 2026-12-08
 
-Ключи по scope переписки идут через ECDH + AES-GCM конверты.
-`resolveConversationCryptoKey` в `interface.js` дедуплицирует одновременные
-запросы через `_resolveKeyInFlight` Map. После расшифровки конверта ключа —
-сверить `payload.sender` с ожидаемым peer'ом из scope переписки.
+**Ключ лички вычисляется из ключей аккаунтов, конвертами не доставляется** —
+`web/src/interface/dm_keys.js`, сервер `server/src/dm_kem.rs`, схема и причины —
+`docs/DM_DERIVED_KEYS.md`. Два ключа по направлению: K(A→B) = HKDF(ML-KEM ss ‖
+ECDH(A, B)), Encaps детерминирован от сида A, шифротекст `ct` — одна строка на
+пару версий в `/api/dm-kem` (PUT идемпотентен, другие байты → 409; новая строка
+пушится `dm_kem_available`; ротация ключа аккаунта пушит `account_key_changed`
+собеседникам). Сообщение с таким ключом — `key_version = 3`
+(`DM_DERIVED_KEY_VERSION`), пробуется только выводимыми ключами отправителя.
+
+Инварианты (`crypto_doctor/check_dm_keys.mjs`, `check_source.mjs`):
+- для `dm:`-scope никогда не генерируется случайный ключ, не запечатывается конверт,
+  не зовутся реестр/`reconcileConversationKey`/`requestKeyRepublish`; свип
+  `retryPublishConversationKeys` — пустышка, не возвращать;
+- собеседник без ключа аккаунта **или без флага `dm-derived-v1`** в справочнике
+  (`capabilities`; клиенты 0.2b100–0.2b106 ключ аккаунта публикуют, а выводимых
+  ключей не знают) → отправка блокируется («нужно обновить приложение»), а не откат
+  на случайный ключ; `changed`/`withheld` закрепления — тоже блок, и при этих
+  блоках `derivedDmSendKey` не отдаёт даже вычисленный раньше ключ;
+- пуши `dm_kem_available`/`account_key_changed` — на логин в регистре из `users`
+  (`resolve_username_casing`), не строчный: иначе ник с заглавными их не получает;
+- нативные оболочки не знают о схеме: выводимые ключи подмешиваются в их карту в
+  `syncNativeConversationKeys` (`dmNativeKeyOverlay`, `alt:<scope>:!dk:…`);
+- старые случайные ключи (`zali_conversation_keys_v2`) и входящие конверты v2/v3/v4
+  со старыми ключами — **только для чтения истории** (`key_version = 2`);
+- автоматический `key_republish_request` для `dm:` игнорируется; единственное исключение —
+  явное «восстановить историю» (`answerHistoryRecovery` → `handleKeyRepublishRequest(…,
+  {explicit: true})`): тогда уходят прежние случайные ключи из хранилища, выводимых там нет;
+- синхронизация конвертов идёт от курсора (`after` = самый поздний `createdAt`, сравнение
+  как время, сервер — `datetime()` с обеих сторон, `>=`); полный проход — только при
+  `decrypt_failure`/`history_recovery`/`reconcile`.
+
+Всё ниже про конверты v2/v3/v4 описывает этот путь для старых ключей; новых
+ключей личек он больше не несёт.
+
+`resolveConversationCryptoKey` дедуплицирует одновременные запросы через
+`_resolveKeyInFlight` Map. После расшифровки конверта ключа — сверить
+`payload.sender` с ожидаемым peer'ом из scope переписки.
 
 **Конверты v3 — гибрид ECDH P-256 + ML-KEM-768 с подписью устройства** (2026-12-04,
 `key_resolution.js`, ML-KEM — `web/src/interface/pq_kem.js`, чистый JS: WebCrypto ML-KEM есть

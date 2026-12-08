@@ -1870,14 +1870,35 @@ body[data-nav-mode="servers"] .contacts {
     display: flex;
     align-items: center;
     gap: 12px;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    min-width: 0;
 }
+
+/* Имя собеседника в одну строку: длинный ник обрезается «…», а не растягивает шапку. */
+.chat-hdr-peer {
+    display: block;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.chat-hdr-name > .vbadge { flex: 0 0 auto; }
 
 .chat-hdr-title {
     display: inline-flex;
     align-items: center;
     gap: 7px;
     min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+}
+
+.chat-hdr-title > span:not(.chat-hdr-channel-icon) {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .chat-hdr-channel-icon {
@@ -3438,7 +3459,7 @@ body[data-nav-mode="servers"] .contacts {
     min-height: 0;
     max-height: none;
     margin-top: 0;
-    padding-bottom: 16px;
+    padding-bottom: calc(16px + var(--m-safe-bottom));
     align-content: start;
     overflow-y: auto;
 }
@@ -25736,7 +25757,7 @@ body[data-decor-art="off"] .tr-hero-art {
     }
 
     .tr-head {
-        padding: calc(12px + env(safe-area-inset-top, 0px)) 16px 12px;
+        padding: calc(12px + var(--m-safe-top)) 16px 12px;
     }
 
     .tr-head-ava {
@@ -32876,7 +32897,7 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
         border-radius: 0;
     }
     .ps-cover { height: calc(92px + env(safe-area-inset-top, 0px)); }
-    .ps-close { top: calc(12px + env(safe-area-inset-top, 0px)); width: 40px; height: 40px; }
+    .ps-close { top: calc(12px + var(--m-safe-top)); width: 40px; height: 40px; }
     .ps-footer { padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
     .ps-content { padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px)); }
 }
@@ -33119,7 +33140,7 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
 /* Нижняя панель: граница — тоном, без линии и тени. */
 .mn-bar {
     flex: none;
-    padding: 14px 40px calc(14px + env(safe-area-inset-bottom, 0px));
+    padding: 14px 40px calc(14px + var(--m-safe-bottom));
     background: var(--mn-surface);
 }
 
@@ -33194,7 +33215,7 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
     .mn-term { padding: 20px 20px 22px; }
     .mn-facts > div { grid-template-columns: 78px minmax(0, 1fr); }
     .mn-term-value { font-size: 36px; }
-    .mn-bar { padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px)); }
+    .mn-bar { padding: 12px 16px calc(12px + var(--m-safe-bottom)); }
     .mn-bar-note { display: none; }
     .mn-bar-inner { display: block; }
     .mn-actions { flex-direction: column; }

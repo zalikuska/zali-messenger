@@ -99,13 +99,24 @@ export class BrowserTab {
 
         const api = Object.create(ZaliInterface.prototype);
         this.api = api;
-        api.S = {
-            current: this.peer,
-            session: { token: 'token', username: this.me },
-            auth: {},
-            deviceTrust: { current: null, devices: [] },
-            contacts: [], servers: [], chats: {}, serverChats: {},
-        };
+        // Экземпляр строится через Object.create, конструктор `S` не собирает. Поля срезов
+        // (draftAttachments, loading, wsOn, …) берём из тех же createState(), что и приложение,
+        // литерал ниже перекрывает только то, что тесту нужно задать явно.
+        const slices = sandbox.window.ZaliStateSlices;
+        api.S = Object.assign(
+            {},
+            slices.auth.createState(),
+            slices.contacts.createState(),
+            slices.messaging.createState(),
+            slices.servers.createState(),
+            {
+                current: this.peer,
+                session: { token: 'token', username: this.me },
+                auth: {},
+                deviceTrust: { current: null, devices: [] },
+                contacts: [], servers: [], chats: {}, serverChats: {},
+            },
+        );
         api.apiRoutes = apiRoutes;
         if (!api.apiRoutes) throw new Error('could not read DefaultApiRoutes from interface.js');
 
@@ -117,6 +128,11 @@ export class BrowserTab {
         api.reportDecryptFailure = async () => {};
         api.ensureConversationCryptoKey = () => 'conversation-key';
         api.resolveConversationCryptoKey = async () => 'conversation-key';
+        // Личные переписки открываются ключом направления отправителя (dm_keys.js) —
+        // тот же фиксированный ключ, без вывода из ключей аккаунтов.
+        api.derivedDmKeysFrom = () => ['conversation-key'];
+        api.refreshIncomingDmKeys = async () => 0;
+        api.resolveDerivedDmKey = async () => ({ key: 'conversation-key', error: '' });
         // Messages land here instead of the DOM; the harness only cares that the
         // decoded payload arrived, not how it renders.
         this.received = [];

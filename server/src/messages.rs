@@ -429,6 +429,16 @@ pub(crate) async fn get_messages(
     if user != effective_user {
         pairs.push((&user, &effective_user));
     }
+    // `since` — только строки не старше этой отметки (timestamp из ответа, RFC 3339):
+    // догонка браузера после переподключения больше не перекачивает всю переписку
+    // страницами по 200. julianday() понимает и `T…Z` из ответа, и формат в базе, и
+    // доли секунды; граничную строку клиент отсекает по id.
+    let since = page
+        .since
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 40)
+        .map(str::to_string);
     for (index, (sender, receiver)) in pairs.into_iter().enumerate() {
         if index > 0 {
             builder.push(" UNION ALL ");
@@ -441,6 +451,11 @@ pub(crate) async fn get_messages(
         builder.push_bind(sender);
         builder.push(" AND receiver = ");
         builder.push_bind(receiver);
+        if let Some(since) = &since {
+            builder.push(" AND julianday(timestamp) >= julianday(");
+            builder.push_bind(since.clone());
+            builder.push(")");
+        }
         push_history_access_predicate(&mut builder, &history_access);
     }
     builder.push(")");
@@ -1509,6 +1524,7 @@ pub(crate) async fn deliver_to_user(state: &Arc<AppState>, username: &str, msg: 
         // Маленький архив — прямо в FCM-пуш: телефону не нужно его скачивать.
         let archive = small_archive_base64(&state, msg, PUSH_INLINE_ARCHIVE_MAX_BYTES).await;
         let notification = crate::PushNotification::direct_message(&msg.sender, &msg.id)
+            .with_sent_at(msg.timestamp)
             .with_inline_archive(archive);
         match focus_mode {
             // Получатель в игре и просил не тревожить до её конца: пуш уйдёт одним
@@ -1696,6 +1712,7 @@ pub(crate) async fn deliver_server_message(state: &Arc<AppState>, msg: &Message)
     let channel_id = channel_id.to_string();
     let sender = msg.sender.clone();
     let message_id = msg.id.clone();
+    let sent_at = msg.timestamp;
     tokio::spawn(async move {
         let targets =
             match resolve_channel_push_targets(&state, &server, &channel_id, &sender).await {
@@ -1718,7 +1735,8 @@ pub(crate) async fn deliver_server_message(state: &Arc<AppState>, msg: &Message)
             targets.len()
         );
         let notification =
-            crate::PushNotification::channel_message(&sender, &server.id, &channel_id, &message_id);
+            crate::PushNotification::channel_message(&sender, &server.id, &channel_id, &message_id)
+                .with_sent_at(sent_at);
         // До 8 адресатов одновременно: по одному каждый пуш ждал полный HTTP-круг до
         // пуш-сервиса, и в большом канале последний участник узнавал о сообщении
         // через секунды после первого.

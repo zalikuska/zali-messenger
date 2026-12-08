@@ -50,6 +50,8 @@ ZaliMixin(ZaliInterface, class {
                 ? {
                     ...prev,
                     ...normalized,
+                    // Заглушка расшифровки не затирает читаемый текст (mergeHistoryText).
+                    text: this.mergeHistoryText(normalized.text, prev.text),
                     attachments: this.normalizeAttachments(normalized.attachments ?? prev.attachments),
                     reactions: this.normalizeReactions(normalized.reactions ?? prev.reactions),
                     myReactions: this.normalizeMyReactions(normalized.myReactions ?? prev.myReactions),
@@ -138,7 +140,20 @@ ZaliMixin(ZaliInterface, class {
         }
     }
 
-    async loadServers({ silent = false } = {}) {
+    // См. loadContacts: та же отметка для догонялки (loadServersUnlessFresh).
+    loadServers(options = {}) {
+        const promise = this._loadServersNow(options);
+        this._serversLoad = { promise, startedAt: Date.now() };
+        return promise;
+    }
+
+    loadServersUnlessFresh(maxAgeMs) {
+        const last = this._serversLoad;
+        if (last && Date.now() - last.startedAt < maxAgeMs) return last.promise;
+        return this.loadServers({ silent: true });
+    }
+
+    async _loadServersNow({ silent = false } = {}) {
         try {
             if (!this.S.session?.token) {
                 this.S.servers = [];
@@ -209,7 +224,7 @@ ZaliMixin(ZaliInterface, class {
         return !!this._serverHistoryPending?.has(key);
     }
 
-    async loadServerMessages(serverId, channelId, { silent = false } = {}) {
+    async loadServerMessages(serverId, channelId, { silent = false, catchUp = false } = {}) {
         const sid = String(serverId || '').trim();
         const cid = String(channelId || '').trim();
         if (!sid || !cid) return;
@@ -241,6 +256,7 @@ ZaliMixin(ZaliInterface, class {
                 serverId: sid,
                 channelId: cid,
                 key: conversationKey,
+                catchUp,
             });
             return;
         }
@@ -287,8 +303,15 @@ ZaliMixin(ZaliInterface, class {
                 const messages = await res.json();
                 const batch = Array.isArray(messages) ? messages : [];
                 this.trace(`loadServerMessages success server=${sid} channel=${cid} offset=${offset} count=${batch.length}`);
-                for (const msg of batch) {
-                    await this.handleIncomingBrowserMessage(msg);
+                // Строки канала — тот же поток, что история лички: перерисовка один раз на пачку (streamRenderDone).
+                this._historyStreamDepth = (this._historyStreamDepth || 0) + 1;
+                try {
+                    for (const msg of batch) {
+                        await this.handleIncomingBrowserMessage(msg);
+                    }
+                } finally {
+                    this._historyStreamDepth = Math.max(0, (this._historyStreamDepth || 1) - 1);
+                    if (!this._historyStreamDepth) this.flushStreamRender(this._streamRenderVisible);
                 }
                 if (inlineArchives) this.releaseHistoryInlineIfUndecoded(inlineScope, inlineArchives, batch);
                 mergedCount += batch.length;
@@ -316,12 +339,21 @@ ZaliMixin(ZaliInterface, class {
         this.trace(`loadServerHistory start server=${serverId} channel=${channelId} count=${queue.length}`);
         const key = `${serverId}:${channelId}`;
         const reconciled = [];
+        // Поиск дыры после долгого офлайна — см. noteHistoryGap (message_list.js).
+        const gapStore = Array.isArray(this.S.serverChats[key]) ? this.S.serverChats[key] : [];
+        const knownIds = new Set(gapStore.map(m => String(m?.id || '').trim()).filter(Boolean));
+        const gap = { delivered: 0, overlapped: false, hadBefore: gapStore.some(m => m && m.status !== 'sending') };
         const processBatch = (startIndex = 0) => {
             const startedAt = performance.now();
+            // Как в loadHistory: бюджет кадра — только пока на разбор смотрят. Скрытому окну
+            // (свёрнуто, трей, фоновая вкладка) requestAnimationFrame не дают вовсе, и
+            // продолжение через голый rAF стояло до возврата к окну: догрузка канала после
+            // обрыва не давала ни сообщений, ни уведомления, пока человек не открывал окно.
+            const budgeted = !(typeof document !== 'undefined' && document.hidden);
             let index = startIndex;
             for (; index < queue.length; index += 1) {
-                if ((index - startIndex) >= 120) break;
-                if ((performance.now() - startedAt) >= 8) break;
+                if (budgeted && (index - startIndex) >= 120) break;
+                if (budgeted && (performance.now() - startedAt) >= 8) break;
                 const raw = queue[index];
                 const msg = {
                     ...raw,
@@ -331,9 +363,18 @@ ZaliMixin(ZaliInterface, class {
                 const normalizedAttachments = this.normalizeAttachments(msg.attachments);
                 const normalizedReactions = this.normalizeReactions(msg.reactions);
                 const msgId = String(msg.id || '').trim();
+                gap.delivered += 1;
+                if (msgId && knownIds.has(msgId)) gap.overlapped = true;
+                // Удалено, пока страница истории была в пути (deleted_sync.js).
+                if (msgId && this.isTombstonedMessage?.(msgId)) continue;
                 const clientId = String(msg.clientId || msg.client_id || '').trim();
-                if (clientId && this.finalizePendingMessage(clientId, msg.id, { render: false })) {
+                if (clientId && this.finalizePendingMessage(clientId, msg.id, { render: false, timestamp: msg.timestamp })) {
                     this.dropPendingOutbox(clientId);
+                    // Правка и реакции с другого устройства — см. то же место в loadHistory.
+                    // Своё сообщение лежит в хранилище канала, а не в `reconciled`.
+                    const liveStore = this.S.serverChats[key];
+                    this.adoptEditedContent(liveStore, { msgId, text: msg.text, reply: msg.reply });
+                    this.adoptHistoryReactions(liveStore, { msgId, reactions: msg.reactions, myReactions: msg.myReactions });
                     continue;
                 }
                 const incomingKey = this.messageRenderKey(msg);
@@ -346,10 +387,10 @@ ZaliMixin(ZaliInterface, class {
                         ...prev,
                         ...msg,
                         id: msgId || msg.id || prev.id || '',
-                        attachments: normalizedAttachments.length ? normalizedAttachments : this.normalizeAttachments(prev.attachments),
-                        reactions: normalizedReactions.length ? normalizedReactions : this.normalizeReactions(prev.reactions),
-                        myReactions: this.normalizeMyReactions(msg.myReactions?.length ? msg.myReactions : prev.myReactions),
-                        text: this.sanitizeDecryptionErrorText(msg.text) || prev.text || '',
+                        attachments: normalizedAttachments.length ? this.keepAttachmentPayloads(normalizedAttachments, prev.attachments) : this.normalizeAttachments(prev.attachments),
+                        reactions: Array.isArray(msg.reactions) ? normalizedReactions : this.normalizeReactions(prev.reactions),
+                        myReactions: this.normalizeMyReactions(Array.isArray(msg.myReactions) ? msg.myReactions : prev.myReactions),
+                        text: this.mergeHistoryText(msg.text, prev.text),
                         status: 'sent',
                         serverId: msg.serverId || msg.server_id || serverId,
                         channelId: msg.channelId || msg.channel_id || channelId,
@@ -367,40 +408,48 @@ ZaliMixin(ZaliInterface, class {
                 }
             }
             if (index < queue.length) {
-                requestAnimationFrame(() => processBatch(index));
+                this.scheduleHistorySlice(() => processBatch(index));
                 return;
             }
             this.mergeServerChatMessages(key, reconciled);
             this.clearServerHistoryPending(key);
+            // macOS: строки из кеша оболочки — без байтов вложений (AttachmentStore).
+            this.scheduleNativeAttachmentRestore?.();
             if (this.currentServerChatKey() === key) {
                 this.scheduleRenderMessages();
             }
             this.scheduleFlushPendingOutbox(300);
             const historyMs = this.perfMeasure?.('history_server', historyStartedAt, { slowMs: 1500, details: `count=${queue.length}` }) ?? 0;
             this.settleHistoryRequest(`channel:${serverId}:${channelId}`);
+            this.noteHistoryGap?.({ id: `channel:${serverId}:${channelId}`, fields: { serverId, channelId } }, gap);
             this.trace(`loadServerHistory done server=${serverId} channel=${channelId} merged=${reconciled.length} ms=${historyMs}`);
         };
         processBatch(0);
     }
 
-    async refreshAfterKey() {
+    // `skipEnvelopes` — повод не в конвертах (выведен ключ личной переписки,
+    // dm_keys.js): тянуть и вскрывать весь набор конвертов заново незачем.
+    async refreshAfterKey({ skipEnvelopes = false } = {}) {
         if (this._refreshAfterKeyInFlight) {
             this._refreshAfterKeyQueued = true;
+            if (!skipEnvelopes) this._refreshAfterKeyQueuedEnvelopes = true;
             return;
         }
         this._refreshAfterKeyInFlight = true;
         try {
-            await this._refreshAfterKeyImpl();
+            await this._refreshAfterKeyImpl({ skipEnvelopes });
         } finally {
             this._refreshAfterKeyInFlight = false;
             if (this._refreshAfterKeyQueued) {
+                const queuedEnvelopes = !!this._refreshAfterKeyQueuedEnvelopes;
                 this._refreshAfterKeyQueued = false;
-                void this.refreshAfterKey();
+                this._refreshAfterKeyQueuedEnvelopes = false;
+                void this.refreshAfterKey({ skipEnvelopes: !queuedEnvelopes });
             }
         }
     }
 
-    async _refreshAfterKeyImpl() {
+    async _refreshAfterKeyImpl({ skipEnvelopes = false } = {}) {
         if (!this.S.session?.token) {
             this.scheduleFlushPendingOutbox(300);
             return;
@@ -409,7 +458,14 @@ ZaliMixin(ZaliInterface, class {
         // WS notification) so a stale self-generated key can be replaced before we
         // resolve and re-decrypt the active conversation. triggerRefresh=false
         // avoids re-entering this method.
-        await this.syncIncomingKeyEnvelopes({ reason: 'refreshAfterKey', triggerRefresh: false, force: true });
+        if (!skipEnvelopes) {
+            await this.syncIncomingKeyEnvelopes({ reason: 'refreshAfterKey', triggerRefresh: false, force: true });
+        }
+        // Открытую переписку ниже перечитывает её собственный путь; остальные — с пропуском.
+        const activeScope = this.S.navMode === 'servers' && this.S.activeServer && this.S.activeChannel
+            ? this.conversationScopeKey(null, this.S.activeServer, this.S.activeChannel)
+            : this.conversationScopeKey(this.S.current);
+        this.refreshBrowserDecryptGapsAfterKey(activeScope);
         if (this.S.navMode === 'servers') {
             this.ensureServerSelection();
         } else if (!this.S.current) {
@@ -464,8 +520,36 @@ ZaliMixin(ZaliInterface, class {
     markBrowserDecryptGap({ peer = null, serverId = null, channelId = null } = {}) {
         const scope = this.conversationScopeKey(peer, serverId, channelId);
         if (!scope) return;
-        if (!this._browserDecryptGaps) this._browserDecryptGaps = new Set();
-        this._browserDecryptGaps.add(scope);
+        if (!this._browserDecryptGaps) this._browserDecryptGaps = new Map();
+        const target = { peer: serverId ? null : peer, serverId, channelId };
+        // Фингерпринт набора ключей на момент пометки. Перечитывать переписку стоит только
+        // тогда, когда он изменился (приход ключа), а не на каждый refreshAfterKey.
+        const fingerprint = this.browserDecryptCandidates(target).join('|');
+        this._browserDecryptGaps.set(scope, { target, fingerprint });
+    }
+
+    // Пропуски браузера есть не только у открытой переписки. Раньше ключ, пришедший для
+    // другого чата, его не перечитывал: сообщение оставалось невидимым до клика по чату.
+    // Перечитываем те переписки, у которых набор ключей с момента пометки изменился.
+    refreshBrowserDecryptGapsAfterKey(activeScope = '') {
+        const gaps = this._browserDecryptGaps;
+        if (!gaps || !gaps.size) return;
+        for (const [scope, gap] of Array.from(gaps.entries())) {
+            if (scope === activeScope) continue;
+            const { target } = gap;
+            const now = this.browserDecryptCandidates(target).join('|');
+            if (now === gap.fingerprint) continue;
+            // Отпечаток обновляем до загрузки: если сообщение и теперь не откроется, пометка
+            // встанет заново с тем же набором, и повторной перезагрузки не будет.
+            gap.fingerprint = now;
+            if (target.serverId && target.channelId) {
+                void this.loadServerMessages(target.serverId, target.channelId, { silent: true });
+            } else if (target.peer) {
+                void this.resolveConversationCryptoKey({ peer: target.peer, reason: 'gapAfterKey' })
+                    .then(key => this.loadBrowserDmHistory(target.peer, key))
+                    .catch(() => {});
+            }
+        }
     }
 
     /// Called at the START of a browser history load: the load itself re-marks
@@ -476,7 +560,14 @@ ZaliMixin(ZaliInterface, class {
     }
 
 
-    async syncActiveConversation({ force = false } = {}) {
+    // `force` снимает обычный троттлинг (30 с канал / 60 с личка). `recentMs` — окно,
+    // внутри которого и форсированный вызов пропускается: эту переписку только что
+    // перечитали (или перечитывают сейчас — отметка ставится в начале). Без него при
+    // старте одна и та же история качалась 6–7 раз подряд: switchChat, setContacts,
+    // два visibilitychange, догонялка, setContacts из догонялки контактов. Окно дают
+    // только вызовы-«на всякий случай»; синхронизации после правки сообщения и после
+    // переподключения сокета (catchUp) его не дают — они знают, что данные изменились.
+    async syncActiveConversation({ force = false, catchUp = false, recentMs = 0 } = {}) {
         if (!this.S.session?.token) return;
         if (!force && document.hidden) return;
         if (this.S.navMode === 'servers') {
@@ -487,6 +578,7 @@ ZaliMixin(ZaliInterface, class {
                 const now = Date.now();
                 const lastSyncAt = this.conversationSyncAt.get(syncKey) || 0;
                 if (!force && (now - lastSyncAt) < 30000) return;
+                if (recentMs > 0 && (now - lastSyncAt) < recentMs) return;
                 this.conversationSyncAt.set(syncKey, now);
                 this.trace(`syncActiveConversation server=${serverId} channel=${channelId}`);
                 await this.resolveConversationCryptoKey({
@@ -494,7 +586,7 @@ ZaliMixin(ZaliInterface, class {
                     channelId,
                     reason: 'syncActiveConversation',
                 });
-                this.loadServerMessages(serverId, channelId, { silent: true });
+                this.loadServerMessages(serverId, channelId, { silent: true, catchUp });
             }
             return;
         }
@@ -505,11 +597,12 @@ ZaliMixin(ZaliInterface, class {
         const now = Date.now();
         const lastSyncAt = this.conversationSyncAt.get(syncKey) || 0;
         if (!force && (now - lastSyncAt) < 60000) return;
+        if (recentMs > 0 && (now - lastSyncAt) < recentMs) return;
         this.conversationSyncAt.set(syncKey, now);
         this.trace(`syncActiveConversation peer=${peer} force=${force}`);
         const key = await this.resolveConversationCryptoKey({ peer, reason: 'syncActiveConversation' });
         if (this.nativeSupports('sendMessage')) {
-            this.postNativeMessage({ type: NativeMessageTypes.REFRESH_HISTORY, key, peer });
+            this.postNativeMessage({ type: NativeMessageTypes.REFRESH_HISTORY, key, peer, catchUp });
         } else {
             void this.loadBrowserDmHistory(peer, key);
         }

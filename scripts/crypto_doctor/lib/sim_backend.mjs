@@ -9,6 +9,7 @@
 //   server/src/account_keys.rs       GET  /api/users/:user/account-keys
 //                                    GET/PUT /api/account/key-bundle (revision CAS)
 //                                    v4: recipientDeviceId='account', sender 'account:<user>'
+//   server/src/dm_kem.rs             PUT/GET /api/dm-kem (ML-KEM ciphertext per version pair)
 //
 // The server never sees key material: envelopes are opaque ciphertext and the
 // registry stores only a SHA-256 fingerprint. The harness asserts that too.
@@ -22,6 +23,8 @@ export class SimBackend {
         this.vault = [];                 // opaque encrypted vault events
         this.accountKeys = new Map();    // owner -> [{ version, publicKey }]
         this.accountBundles = new Map(); // owner -> { revision, keyVersion, bundle, wrapVault, wrapRecovery }
+        this.dmKem = new Map();          // `${sender}|${recipient}|${sv}|${rv}` -> ciphertext (server/src/dm_kem.rs)
+        this.capabilities = new Map();   // owner -> [capability] (account_capabilities, dm_kem.rs)
         this.republishRequests = [];
         this.serverMembers = new Map();  // serverId -> Set<username>
         this.calls = [];
@@ -152,7 +155,54 @@ export class SimBackend {
         if (rawPath.endsWith('/account-keys') && rawPath.startsWith('/api/users/') && method === 'GET') {
             const who = decodeURIComponent(rawPath.slice('/api/users/'.length, -'/account-keys'.length)).toLowerCase();
             const keys = this.accountKeys.get(who) || [];
-            return this._res(200, { owner: who, keys: keys.map(k => ({ version: k.version, publicKey: k.publicKey })) });
+            return this._res(200, {
+                owner: who,
+                keys: keys.map(k => ({ version: k.version, publicKey: k.publicKey })),
+                capabilities: this.capabilities.get(who) || [],
+            });
+        }
+
+        if (rawPath === '/api/account/capabilities' && method === 'PUT') {
+            // Как put_capabilities: набор заменяется целиком.
+            const body = JSON.parse(options.body || '{}');
+            const caps = Array.from(new Set((body.capabilities || []).map(String))).sort();
+            this.capabilities.set(String(caller).toLowerCase(), caps);
+            return this._res(200, { capabilities: caps });
+        }
+
+        if (rawPath === '/api/dm-kem' && method === 'PUT') {
+            // Как put_dm_kem: обе версии существуют, 1088 байт, те же байты — 200, другие — 409.
+            const sender = String(caller).toLowerCase();
+            const recipient = String(body?.recipient || '').toLowerCase();
+            const sv = Number(body?.senderVersion), rv = Number(body?.recipientVersion);
+            const ct = String(body?.ciphertext || '');
+            if (Buffer.from(ct, 'base64').length !== 1088) return this._res(400, 'bad ciphertext');
+            const has = (who, v) => (this.accountKeys.get(who) || []).some(k => k.version === v);
+            if (!has(sender, sv) || !has(recipient, rv)) return this._res(409, 'no such key version');
+            const id = `${sender}|${recipient}|${sv}|${rv}`;
+            const prev = this.dmKem.get(id);
+            if (prev && prev !== ct) return this._res(409, 'different ciphertext');
+            if (!prev) {
+                this.dmKem.set(id, ct);
+                if (recipient !== sender) {
+                    this.pendingPushes.push({ username: recipient, payload: {
+                        type: 'dm_kem_available', sender, senderVersion: sv, recipientVersion: rv, ciphertext: ct,
+                    } });
+                }
+            }
+            return this._res(200, { stored: !prev });
+        }
+
+        if (rawPath === '/api/dm-kem' && method === 'GET') {
+            const me = String(caller).toLowerCase();
+            const from = String(query.get('sender') || '').toLowerCase();
+            const items = [];
+            for (const [id, ciphertext] of this.dmKem) {
+                const [sender, recipient, sv, rv] = id.split('|');
+                if (recipient !== me || (from && sender !== from)) continue;
+                items.push({ sender, senderVersion: Number(sv), recipientVersion: Number(rv), ciphertext });
+            }
+            return this._res(200, { items });
         }
 
         if (rawPath === '/api/account/key-bundle' && method === 'GET') {

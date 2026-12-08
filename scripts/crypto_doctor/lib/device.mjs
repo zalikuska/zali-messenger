@@ -99,6 +99,10 @@ export class Device {
         if (payload?.type === 'key_republish_request') {
             return this.api.handleKeyRepublishRequest(payload);
         }
+        // Те же обработчики, что вызывает dispatchRealtimeEvent, но с ожиданием —
+        // проверке нужен результат, а не запущенный в фоне промис.
+        if (payload?.type === 'dm_kem_available') return this.api.handleDmKemAvailable(payload);
+        if (payload?.type === 'account_key_changed') return this.api.handleAccountKeyChanged(payload);
         return false;
     }
 

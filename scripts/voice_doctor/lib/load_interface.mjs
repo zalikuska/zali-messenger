@@ -34,6 +34,20 @@ export function readInterfaceSource() {
 
 export const INTERFACE_PATH = path.join(WEB_SRC, 'interface.js');
 
+/**
+ * Срезы состояния (`window.ZaliStateSlices`: auth, contacts, messaging, servers, voice) лежат
+ * в группе `modules`, а не в `interface`. Без них конструктор собирает `S` из пустых объектов:
+ * `S.draftAttachments` и остальные поля не существуют, и любой путь, который рисует интерфейс
+ * не из обработчика события (отложенный таймер, догрузка), падает на `undefined`.
+ * Харнесс грузит ровно эти файлы группы `modules`, в порядке манифеста, до `interface.js`.
+ */
+export function stateSliceSourceFiles() {
+    const manifest = JSON.parse(fs.readFileSync(path.join(WEB_SRC, 'manifest.json'), 'utf8'));
+    return manifest.modules
+        .map((rel) => path.join(WEB_SRC, ...rel.split('/')))
+        .filter((file) => fs.readFileSync(file, 'utf8').includes('ZaliStateSlices'));
+}
+
 // `blocked()` models autoplay policy: play() rejects with NotAllowedError and the
 // element stays paused, which is exactly how a connected call ends up silent with
 // nothing wrong in the WebRTC layer. Modelling paused/play faithfully is the only
@@ -148,6 +162,9 @@ export function loadZaliInterface(extraGlobals = {}, clock = null, env = {}) {
         ...extraGlobals,
     });
     vm.createContext(sandbox);
+    for (const file of stateSliceSourceFiles()) {
+        vm.runInContext(fs.readFileSync(file, 'utf8'), sandbox, { filename: path.relative(REPO_ROOT, file) });
+    }
     vm.runInContext(src, sandbox, { filename: 'web/src/interface.js' });
     if (typeof win.ZaliInterface !== 'function') {
         throw new Error('interface.js did not export window.ZaliInterface');

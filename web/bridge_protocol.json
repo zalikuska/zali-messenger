@@ -78,6 +78,21 @@
         "cache"
       ]
     },
+    "ATTACHMENT_STORE": {
+      "fields": [
+        "op",
+        "key",
+        "dataUrl",
+        "keys",
+        "requestId"
+      ],
+      "optional": [
+        "key",
+        "dataUrl",
+        "keys",
+        "requestId"
+      ]
+    },
     "SAVE_PENDING_OUTBOX": {
       "fields": [
         "items"

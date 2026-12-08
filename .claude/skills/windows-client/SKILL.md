@@ -15,9 +15,20 @@ description: Windows-клиент, apps/windows/src/native.rs — централ
   на Windows обрывался через 12 с `api_http_client()`, хотя веб для бинарных
   тел просит 120 с (`TRANSFER_REQUEST_TIMEOUT_MS`) — на медленном канале
   аватар и баннер сервера после выбора файла просто не ставились.
+- **Отправка сообщения — две попытки** (`upload_message_with_progress`, 2026-12-07): первая по
+  своему пулу `upload_http_client()` с потолком `upload_attempt_timeout` (10 с + тело при
+  256 КБ/с), транспортный сбой → вторая по `fresh_upload_client()` без пула (60 с + тело при
+  32 КБ/с). Раньше таймаута у отправки не было вовсе: запрос в соединение, умершее без FIN,
+  висел до TCP-таймаута ядра. Дубль склеивает сервер по `client_id`. Зеркало — macOS
+  `NetworkService.uploadMessage`, Android `startUploadAttempt`.
 - Скачивание аватара и файлов сообщений — стриминговые байтовые счётчики
   (потолки 100 МБ и 512 МБ соответственно).
 - `decode_data_url` — жёсткий потолок 100 МБ до любого разбора.
+- **Кеш сообщений — не в `native_config.json`** (2026-12-08, `native/attachment_store.rs`): текстовая копия —
+  `MessageCache/<ключ>.json`, байты вложений — `ATTACHMENT_STORE` по файлу, всё на потоке `zali-cache-io`
+  (`enqueue`). Возможность — `save_message_cache` (в JSON `saveMessageCache`), не `message_cache`: под
+  прежним именем веб копию не слал. Поля `message_cache*` в `PersistedConfig` — `skip_serializing`, только
+  перенос. Тесты не пишут в данные приложения (`tests::BASE`): на macOS их делит Swift-клиент.
 - Для форматов бинарного ответа (`is_textual_content_type`) и общего протокола
   `.zali`/E2E-ключей — скилл `messaging-protocol`. Для origin pin навигации в
   WRY — скилл `security-invariants`. Для сборки/дистрибуции (installer, трей,

@@ -508,6 +508,47 @@ async fn newest_first_paging_returns_the_recent_end_of_a_conversation() {
     assert_eq!(walked, expected, "a full newest-first walk must cover the same set");
 }
 
+// `since` — догонка после переподключения берёт только хвост переписки, а не
+// перекачивает её целиком страницами по 200. Граница включительная: строку на
+// самой отметке клиент отсекает по id.
+#[tokio::test]
+async fn history_since_returns_only_the_tail() {
+    let app = spawn_app().await;
+    let alice = register_user(&app, "alice", "hunter22").await;
+    let bob = register_user(&app, "bob", "hunter22").await;
+
+    for i in 0..2 {
+        let resp = upload_dm(&app, &alice, "bob", Some(&format!("old-{i}"))).await;
+        assert!(resp.status().is_success());
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    for i in 0..2 {
+        let resp = upload_dm(&app, &bob, "alice", Some(&format!("new-{i}"))).await;
+        assert!(resp.status().is_success());
+    }
+
+    let all = dm_history(&app, &alice, "bob", "limit=500&offset=0").await;
+    assert_eq!(all.len(), 4);
+    let cutoff = all[2]["timestamp"].as_str().expect("timestamp").to_string();
+    let encoded: String = cutoff
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+
+    let tail = dm_history(&app, &alice, "bob", &format!("limit=500&offset=0&since={encoded}")).await;
+    let ids: Vec<&str> = tail.iter().map(|m| m["clientId"].as_str().unwrap_or("")).collect();
+    assert_eq!(ids, vec!["new-0", "new-1"], "since must cut the older rows, both directions of the DM");
+
+    let none = dm_history(&app, &alice, "bob", "limit=500&offset=0&since=2999-01-01T00%3A00%3A00Z").await;
+    assert!(none.is_empty());
+
+    let empty = dm_history(&app, &alice, "bob", "limit=500&offset=0&since=").await;
+    assert_eq!(empty.len(), 4, "an empty since is the full history");
+}
+
 // `inlineArchives=true` кладёт небольшие архивы прямо в ответ истории — без
 // этого каждая строка стоит отдельного GET /api/download/:id. По умолчанию
 // поля нет: клиент, который его не читает, не должен платить за раздутый ответ.

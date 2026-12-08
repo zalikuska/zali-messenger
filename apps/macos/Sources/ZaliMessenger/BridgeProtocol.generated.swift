@@ -4,6 +4,7 @@ enum BridgeProtocolMessageType: String, CaseIterable {
     case addonRequest = "ADDON_REQUEST"
     case addContactRequest = "ADD_CONTACT_REQUEST"
     case apiRequest = "API_REQUEST"
+    case attachmentStore = "ATTACHMENT_STORE"
     case authRequest = "AUTH_REQUEST"
     case autostartRequest = "AUTOSTART_REQUEST"
     case callState = "CALL_STATE"

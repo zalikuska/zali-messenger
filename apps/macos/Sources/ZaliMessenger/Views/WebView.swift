@@ -691,6 +691,48 @@ struct WebView {
             return hasher.finalize()
         }
 
+        /// Байты вложений кеша сообщений (ATTACHMENT_STORE, Services/AttachmentStore.swift).
+        /// put/drop — без ответа; list/get — ответ по requestId. Диск — в очереди кеша
+        /// NetworkService, на главный поток выходит только готовый скрипт ответа.
+        private func handleAttachmentStore(_ dict: [String: Any]) {
+            let op = (dict["op"] as? String) ?? ""
+            let requestId = ((dict["requestId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = (dict["key"] as? String) ?? ""
+            switch op {
+            case "put":
+                let dataUrl = (dict["dataUrl"] as? String) ?? ""
+                NetworkService.shared.withAttachmentStore { store, account in
+                    store.put(storageKey: account, key: key, dataUrl: dataUrl)
+                }
+            case "drop":
+                let keys = (dict["keys"] as? [String]) ?? []
+                NetworkService.shared.withAttachmentStore { store, account in
+                    store.drop(storageKey: account, keys: keys)
+                }
+            case "list":
+                NetworkService.shared.withAttachmentStore { [weak self] store, account in
+                    let keys = Array(store.keys(storageKey: account))
+                    DispatchQueue.main.async { self?.respondSave(requestId, ["ok": true, "keys": keys]) }
+                }
+            case "get":
+                NetworkService.shared.withAttachmentStore { [weak self] store, account in
+                    guard let dataUrl = store.get(storageKey: account, key: key) else {
+                        DispatchQueue.main.async { self?.respondSave(requestId, ["ok": false, "error": "Нет байтов вложения"]) }
+                        return
+                    }
+                    // data URL проверен (isSafeDataURL: печатный ASCII без кавычки и обратной
+                    // косой) и встаёт в кавычки как есть: JSON-кодирование десятков МБ на
+                    // главном потоке здесь не нужно. Скрипт собирается на этой очереди.
+                    let head = WebView.javascriptLiteral(["requestId": requestId, "ok": true, "key": key])
+                    let event = WebView.javascriptLiteral(BusEvent.nativeResponse.rawValue)
+                    let script = "window.loader?.bus?.send(\(event), Object.assign(\(head), {dataUrl: \"\(dataUrl)\"}));"
+                    DispatchQueue.main.async { self?.runJavaScript(script) }
+                }
+            default:
+                respondSave(requestId, ["ok": false, "error": "Неизвестная операция"])
+            }
+        }
+
         private func sendNativeResponse(_ payload: [String: Any]) {
             sendBusEvent(.nativeResponse, payload: WebView.javascriptLiteral(payload))
         }
@@ -1523,7 +1565,20 @@ struct WebView {
             logPrefix: String,
             messageId: String
         ) async -> [String: Any]? {
-            let verdict = decryptVerdict(for: messageId)
+            var verdict = decryptVerdict(for: messageId)
+            // Правка заменяет архив за тем же id. Если устройство пропустило живой
+            // `message_edited` (сокет лежал, приложение спало), forgetDecryptedMessage не
+            // вызывался, и догрузка истории с НОВЫМ filename получала бы отсюда текст до
+            // правки — до перезапуска, пока остальные устройства показывают новый. Запись
+            // кэша помнит свой архив (`archive`): другой — промах. Зеркало Windows
+            // `cached_decrypted_message_for` и Android `cachedDecryptedMessage`.
+            if let cached = verdict.cached,
+               let cachedArchive = cached["archive"] as? String,
+               !cachedArchive.isEmpty, !record.filename.isEmpty,
+               cachedArchive != record.filename {
+                forgetDecryptedMessage(messageId)
+                verdict = decryptVerdict(for: messageId)
+            }
             if let cached = verdict.cached { return cached }
 
             // Уже расшифрованное и лежащее в кэше сообщений веб-слоя — без
@@ -2026,6 +2081,10 @@ struct WebView {
                     } else {
                         NetworkService.shared.saveMessageCacheObject(cache)
                     }
+                }
+
+                case .attachmentStore: do {
+                    self.handleAttachmentStore(dict)
                 }
 
                 case .authRequest: do {
@@ -2886,15 +2945,24 @@ struct WebView {
     }
 
     private static func loadBridgeProtocolBootstrap() -> String {
-        let candidates = [
-            Bundle.module.url(forResource: "bridge_protocol", withExtension: "json", subdirectory: "Web"),
-            Bundle.module.url(forResource: "bridge_protocol", withExtension: "json"),
-        ]
-        for url in candidates.compactMap({ $0 }) {
-            if let raw = try? String(contentsOf: url, encoding: .utf8) {
-                let json = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !json.isEmpty {
-                    return "window.__ZALI_BRIDGE_PROTOCOL__ = \(json);"
+        // НЕ через Bundle.module: его аксессор SwiftPM делает fatalError, если
+        // ресурс-бандл не найден (0.2b106 падал на старте именно так — бандл не лёг в
+        // Contents/Resources). Протокол уже вшит в HTML (Assets.swift), поэтому здесь
+        // это best-effort: ищем бандл сами, а при неудаче отдаём пустой фолбэк.
+        let bundleName = "ZaliMessenger_ZaliMessenger.bundle"
+        let roots: [URL] = [Bundle.main.resourceURL, Bundle.main.bundleURL].compactMap { $0 }
+        for root in roots {
+            guard let bundle = Bundle(url: root.appendingPathComponent(bundleName)) else { continue }
+            let urls = [
+                bundle.url(forResource: "bridge_protocol", withExtension: "json", subdirectory: "Web"),
+                bundle.url(forResource: "bridge_protocol", withExtension: "json"),
+            ]
+            for url in urls.compactMap({ $0 }) {
+                if let raw = try? String(contentsOf: url, encoding: .utf8) {
+                    let json = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !json.isEmpty {
+                        return "window.__ZALI_BRIDGE_PROTOCOL__ = \(json);"
+                    }
                 }
             }
         }
@@ -2972,6 +3040,8 @@ struct WebView {
             // Светлота окна за темой (SET_APPEARANCE, Services/WindowAppearance.swift).
             "appearance": true,
             "saveMessageCache": true,
+            // Байты вложений кеша — отдельными файлами (ATTACHMENT_STORE, Services/AttachmentStore.swift).
+            "attachmentStore": true,
             "downloadAttachment": true,
             // Крупные вложения по нажатию (DOWNLOAD_MESSAGE_ATTACHMENT, downloadMessageAttachment).
             "downloadMessageAttachment": true,
@@ -3107,7 +3177,7 @@ struct WebView {
         
         webView.loadHTMLString(WebAssets.html, baseURL: URL(string: "http://localhost"))
         
-        NetworkService.shared.onMessageReceived = { id, clientId, sender, receiver, text, call, attachments, serverId, channelId in
+        NetworkService.shared.onMessageReceived = { id, clientId, sender, receiver, text, call, attachments, serverId, channelId, timestamp in
             let safeServerId = WebView.javascriptLiteral(serverId as Any)
             let safeChannelId = WebView.javascriptLiteral(channelId as Any)
             let safeId = WebView.javascriptLiteral(id)
@@ -3117,9 +3187,10 @@ struct WebView {
             let safeText = WebView.javascriptLiteral(text)
             let safeCall = WebView.javascriptLiteral(call ?? "")
             let safeAttachments = WebView.javascriptLiteral(attachments)
+            let safeTimestamp = WebView.javascriptLiteral(timestamp ?? "")
             
             DispatchQueue.main.async {
-                let payload = "{ id: \(safeId), clientId: \(safeClientId), sender: \(safeSender), receiver: \(safeReceiver), text: \(safeText), call: \(safeCall), attachments: \(safeAttachments), serverId: \(safeServerId), channelId: \(safeChannelId) }"
+                let payload = "{ id: \(safeId), clientId: \(safeClientId), sender: \(safeSender), receiver: \(safeReceiver), text: \(safeText), call: \(safeCall), attachments: \(safeAttachments), serverId: \(safeServerId), channelId: \(safeChannelId), timestamp: \(safeTimestamp) }"
                 coordinator.receiveMessage(payload)
             }
         }

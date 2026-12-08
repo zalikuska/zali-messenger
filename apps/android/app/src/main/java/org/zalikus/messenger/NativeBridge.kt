@@ -115,6 +115,33 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         .callTimeout(300, TimeUnit.SECONDS)
         .build()
 
+    // Отправка сообщений — свой клиент со своим диспетчером и пулом (как `uploadSession` macOS):
+    // в общем transferClient она стояла в очереди за скачиванием истории и вложений, а в
+    // соединении, умершем без FIN (сон, смена сети), ждала полные 60 с таймаута чтения.
+    // Таймауты OkHttp на запись/чтение — простой между операциями, а не на всё тело, поэтому
+    // 15/20 с не мешают большим вложениям. Не ушло — повтор по свежему пулу (`uploadRetryClient`).
+    private val uploadClient = OkHttpClient.Builder()
+        .dispatcher(okhttp3.Dispatcher().apply { maxRequestsPerHost = 3 })
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .callTimeout(300, TimeUnit.SECONDS)
+        .build()
+
+    private fun uploadRetryClient(): OkHttpClient = uploadClient.newBuilder()
+        .connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.SECONDS))
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .callTimeout(900, TimeUnit.SECONDS)
+        .build()
+
+    // Упаковка отправляемого — свой поток. На общих двух потоках cryptoExecutor отправка ждала,
+    // пока догрузка истории после переподключения расшифрует пачку сообщений.
+    private val sendExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "zali-send").apply { isDaemon = true }
+    }
+
     // Pack/unpack are CPU-bound (PBKDF2-SHA256 at 210 000 iterations + AES-GCM over
     // the whole payload) and MUST NOT run on either the JS bridge thread or the
     // Android main thread — see handleSendMessage / decryptAndDeliver for why.
@@ -152,6 +179,9 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
     private var wsDeviceId = ""
 
     private val prefs = context.getSharedPreferences("zali_native_bridge", Context.MODE_PRIVATE)
+
+    /** Текстовая копия кеша сообщений и байты вложений по файлу (MessageCacheStore.kt). */
+    private val messageCacheStore = MessageCacheStore(context.filesDir)
 
     // Set via SET_KEY — JS pushes the active E2E key and the full per-conversation
     // key map here whenever either changes. Used by candidateMessageKeys when
@@ -352,6 +382,13 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         // adopted its device identity (private ECDH key included). The shared UI
         // refuses injected material whose stamp does not match the signed-in account
         // — see injectedMaterialMatchesAccount() in web/src/interface/key_resolution.js.
+        // Текстовая копия кеша сообщений (SAVE_MESSAGE_CACHE) — запасная, если localStorage
+        // вебвью пуст. Строкой, а не литералом объекта; веб берёт её, только если штамп
+        // аккаунта ниже совпадает (loadInjectedMessageCache).
+        val messageCacheLine = if (!lastUser.isNullOrEmpty()) {
+            val text = messageCacheStore.readMessageCache(MessageCacheStore.storageKey(lastUser))
+            if (text != MessageCacheStore.EMPTY_CACHE) "window.__ZALI_MESSAGE_CACHE = ${JSONObject.quote(text)};" else ""
+        } else ""
         val injectedForUserLine = if (!lastUser.isNullOrEmpty()) {
             "window.__ZALI_INJECTED_FOR_USER = ${JSONObject.quote(lastUser)};"
         } else ""
@@ -365,6 +402,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
           $injectedForUserLine
           $identityLine
           $conversationKeysLine
+          $messageCacheLine
           // Платформа и версия сборки: по ним веб спрашивает /api/version?platform=android
           // (updates.js) и подписывает диагностику. Раньше Android их не задавал вовсе.
           window.__ZALI_NATIVE_PLATFORM = "android";
@@ -378,7 +416,10 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
             saveStyle: false,
             // Светлота окна за темой (SET_APPEARANCE → MainActivity.applyAppearance).
             appearance: true,
-            saveMessageCache: false,
+            // Текстовая копия кеша — в filesDir/MessageCache, байты вложений — по файлу на
+            // вложение (ATTACHMENT_STORE), а не в localStorage с его квотой (MessageCacheStore.kt).
+            saveMessageCache: true,
+            attachmentStore: true,
             downloadAttachment: true,
             // Ответ о сохранении (NATIVE_RESPONSE) и режим «сразу» — в «Загрузки/ZaliMessenger».
             // Выбора папки на телефоне нет: capability downloadFolder не заявляется.
@@ -534,6 +575,16 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
             "API_REQUEST" -> handleApiRequest(dict)
             "ADDON_REQUEST" -> handleAddonRequest(dict)
             "PERSIST_DEVICE_IDENTITY" -> handlePersistDeviceIdentity(dict)
+            "SAVE_MESSAGE_CACHE" -> {
+                // Веб шлёт строку JSON (один кусок через мост); объект — от старых бандлов.
+                val json = dict.optJSONObject("cache")?.toString() ?: dict.optString("cache", "")
+                if (json.isNotBlank()) {
+                    val key = MessageCacheStore.storageKey(currentUsername())
+                    messageCacheStore.io.execute { messageCacheStore.writeMessageCache(key, json) }
+                }
+            }
+            "ATTACHMENT_STORE" -> handleAttachmentStore(dict)
+            "CLEAR_LOCAL_DATA" -> messageCacheStore.io.execute { messageCacheStore.clearAll() }
             "SET_KEY" -> {
                 if (dict.has("key")) currentE2eKey = dict.optString("key", currentE2eKey)
                 dict.optJSONObject("conversationKeys")?.let { convKeys ->
@@ -925,6 +976,49 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         }
     }
 
+    /**
+     * ATTACHMENT_STORE: байты вложений кеша (MessageCacheStore.kt). `put`/`drop` без ответа,
+     * `list`/`get` — ответом NATIVE_RESPONSE с полями на верхнем уровне (`keys`, `dataUrl`), как у
+     * macOS и Windows. Всё — на потоке кеша, в порядке прихода.
+     */
+    private fun handleAttachmentStore(dict: JSONObject) {
+        val op = dict.optString("op", "")
+        val requestId = dict.optString("requestId", "").trim()
+        val key = dict.optString("key", "")
+        val storage = MessageCacheStore.storageKey(currentUsername())
+        val store = messageCacheStore
+        when (op) {
+            "put" -> {
+                val dataUrl = dict.optString("dataUrl", "")
+                store.io.execute { store.put(storage, key, dataUrl) }
+            }
+            "drop" -> {
+                val list = dict.optJSONArray("keys")
+                val keys = (0 until (list?.length() ?: 0)).map { list!!.optString(it, "") }
+                store.io.execute { store.drop(storage, keys) }
+            }
+            "list" -> store.io.execute {
+                val payload = JSONObject().put("requestId", requestId).put("ok", true).put("keys", store.keysJson(storage))
+                val js = "window.loader && window.loader.bus.send('zali_interface:native_response', $payload);"
+                mainHandler.post { webView.evaluateJavascript(js, null) }
+            }
+            "get" -> store.io.execute {
+                val dataUrl = store.get(storage, key)
+                val js = if (dataUrl != null) {
+                    // data URL проверен isSafeDataUrl: встаёт между кавычками как есть, без
+                    // второго прохода экранирования по мегабайтам.
+                    val head = JSONObject().put("requestId", requestId).put("ok", true)
+                    "window.loader && window.loader.bus.send('zali_interface:native_response', Object.assign($head, {dataUrl: \"$dataUrl\"}));"
+                } else {
+                    val payload = JSONObject().put("requestId", requestId).put("ok", false).put("error", "Нет байтов вложения")
+                    "window.loader && window.loader.bus.send('zali_interface:native_response', $payload);"
+                }
+                mainHandler.post { webView.evaluateJavascript(js, null) }
+            }
+            else -> if (requestId.isNotEmpty()) sendNativeResponse(requestId, false, error = "Неизвестная операция")
+        }
+    }
+
     /** Delivers a native bridge response into the JS bus (`onNativeResponse` in interface.js). */
     private fun sendNativeResponse(requestId: String, ok: Boolean, data: JSONObject? = null, error: String? = null) {
         val payload = JSONObject().apply {
@@ -956,7 +1050,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         // for text, seconds with an attachment) on every single send. macOS/iOS
         // (WKScriptMessageHandler) and Windows (async IPC) never block their JS side
         // this way, which is why only Android showed it.
-        cryptoExecutor.execute { performSendMessage(dict, clientId) }
+        sendExecutor.execute { performSendMessage(dict, clientId) }
     }
 
     private fun performSendMessage(dict: JSONObject, clientId: String) {
@@ -1122,7 +1216,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
 
     private fun handleEditMessage(dict: JSONObject) {
         val requestId = dict.optString("requestId", dict.optString("request_id", UUID.randomUUID().toString()))
-        cryptoExecutor.execute { performEditMessage(dict, requestId) }
+        sendExecutor.execute { performEditMessage(dict, requestId) }
     }
 
     private fun performEditMessage(dict: JSONObject, requestId: String) {
@@ -1300,9 +1394,26 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         val requestBuilder = Request.Builder().url("$apiBaseUrl/api/upload").post(uploadBody)
         if (wsAuthToken.isNotEmpty()) requestBuilder.header("Authorization", "Bearer $wsAuthToken")
         if (wsDeviceId.isNotEmpty()) requestBuilder.header("X-Zali-Device-ID", wsDeviceId)
+        val request = requestBuilder.build()
 
-        transferClient.newCall(requestBuilder.build()).enqueue(object : Callback {
+        // Две попытки, как в macOS/Windows: транспортный сбой первой — повтор по новому
+        // соединению. Тело из файла читается заново; дубль сервер склеивает по client_id.
+        startUploadAttempt(uploadClient, request, retryOnFailure = true, completion = completion)
+    }
+
+    private fun startUploadAttempt(
+        client: OkHttpClient,
+        request: Request,
+        retryOnFailure: Boolean,
+        completion: (success: Boolean, messageId: String?, statusCode: Int?, responseBody: String?) -> Unit,
+    ) {
+        client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
+                if (retryOnFailure && !call.isCanceled()) {
+                    android.util.Log.w("ZaliNative", "upload transport error, retrying on a fresh connection: ${e.message}")
+                    startUploadAttempt(uploadRetryClient(), request, retryOnFailure = false, completion = completion)
+                    return
+                }
                 mainHandler.post { completion(false, null, null, e.message) }
             }
             override fun onResponse(call: Call, response: Response) {
@@ -2241,9 +2352,39 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
     private fun hasNotificationPermission(): Boolean = MessageNotifier.hasPermission(context)
 
     private fun requestNotificationPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || hasNotificationPermission()) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || hasNotificationPermission()) {
+            requestBatteryOptimizationExemptionOnce()
+            return
+        }
         val activity = context as? Activity ?: return
         ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_CODE_NOTIFICATIONS)
+    }
+
+    /**
+     * Один раз за установку — системный вопрос «не ограничивать работу в фоне». Под экономией
+     * батареи (Doze, App Standby) FCM с высоким приоритетом понижается до обычного, когда
+     * приложение долго не открывали: пуш приходит пачкой при следующем пробуждении, а сокет
+     * приложения в фоне рвётся раньше. Спрашиваем уже после разрешения на уведомления (при
+     * следующем входе), чтобы два системных окна не налезали друг на друга. Приложение не из
+     * Play — ограничение Play на это разрешение к нему не относится.
+     */
+    private fun requestBatteryOptimizationExemptionOnce() {
+        val activity = context as? Activity ?: return
+        val power = context.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager ?: return
+        if (power.isIgnoringBatteryOptimizations(context.packageName)) return
+        val prefs = context.getSharedPreferences(BATTERY_PROMPT_PREFS, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(BATTERY_PROMPT_ASKED, false)) return
+        prefs.edit().putBoolean(BATTERY_PROMPT_ASKED, true).apply()
+        try {
+            activity.startActivity(
+                android.content.Intent(
+                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    android.net.Uri.parse("package:${context.packageName}"),
+                )
+            )
+        } catch (e: Exception) {
+            android.util.Log.w("ZaliNative", "battery optimization prompt failed: ${e.message}")
+        }
     }
 
     // Показ — в MessageNotifier: тем же кодом пользуется фоновый приём FCM, и id
@@ -2433,6 +2574,11 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
                     // эхо, пришедшее раньше ответа на загрузку (архив теперь едет в самом кадре и
                     // расшифровывается за миллисекунды), ложилось вторым пузырём.
                     val clientId = (raw.optStringOrNull("client_id") ?: raw.optStringOrNull("clientId"))
+                    // Время сервера (RFC 3339): без него веб ставил сообщению момент, когда оно
+                    // дошло до страницы, — «время отправки = время получения».
+                    val sentAt = raw.optStringOrNull("timestamp")
+                    // Имя архива — к записи кэша расшифровки (см. decryptedMessageArchives).
+                    val archiveName = raw.optString("filename", "")
                     // Маленький архив сервер кладёт прямо в кадр (server/src/messages.rs,
                     // `inlineArchive`) — тогда отдельного GET /api/download/:id не нужно.
                     // Это круг до сервера на каждое входящее сообщение, а на мобильной
@@ -2444,9 +2590,9 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
                     if (inlineBytes != null && inlineBytes.isNotEmpty()) {
                         // Тот же исполнитель, что и у скачанного архива: unpackMessage —
                         // это PBKDF2 210k + AES-GCM, на UI-потоке он вешает приложение.
-                        cryptoExecutor.execute { decryptAndDeliver(inlineBytes, id, sender, receiver, serverId, channelId, clientId) }
+                        cryptoExecutor.execute { decryptAndDeliver(inlineBytes, id, sender, receiver, serverId, channelId, clientId, sentAt, archiveName) }
                     } else {
-                        downloadAndDecryptMessage(id, sender, receiver, serverId, channelId, clientId)
+                        downloadAndDecryptMessage(id, sender, receiver, serverId, channelId, clientId, sentAt, archiveName)
                     }
                 }
             }
@@ -2871,14 +3017,34 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
             size > DECRYPTED_CACHE_MAX_ENTRIES
     }
 
-    private fun cachedDecryptedMessage(messageId: String): JSONObject? =
-        synchronized(decryptedMessageCache) { decryptedMessageCache[messageId] }
+    /**
+     * Имя архива, из которого расшифрована запись кэша. Правка заменяет архив за тем же
+     * id; если устройство пропустило живой `message_edited` (сокет лежал, приложение в
+     * фоне), `forgetDecryptedMessage` не вызывался, и догрузка истории с НОВЫМ filename
+     * получала бы отсюда текст до правки — до перезапуска, пока остальные устройства
+     * показывают новый. Другой архив — промах. Зеркало Windows
+     * `cached_decrypted_message_for` и macOS `renderHistoryRecordOnce`.
+     */
+    private val decryptedMessageArchives = HashMap<String, String>()
+
+    private fun cachedDecryptedMessage(messageId: String, archive: String = ""): JSONObject? {
+        val id = messageId.trim()
+        val stale = synchronized(decryptedMessageCache) {
+            val stored = decryptedMessageArchives[id].orEmpty()
+            archive.isNotBlank() && stored.isNotEmpty() && stored != archive.trim()
+        }
+        if (stale) {
+            forgetDecryptedMessage(id)
+            return null
+        }
+        return synchronized(decryptedMessageCache) { decryptedMessageCache[id] }
+    }
 
     /** Размер записей кэша в символах — для общего бюджета (под `decryptedMessageCache`). */
     private val decryptedMessageCacheSizes = HashMap<String, Int>()
     private var decryptedMessageCacheChars = 0L
 
-    private fun cacheDecryptedMessage(messageId: String, decrypted: JSONObject) {
+    private fun cacheDecryptedMessage(messageId: String, decrypted: JSONObject, archive: String = "") {
         val id = messageId.trim()
         if (id.isEmpty()) return
         // Вложения лежат внутри как inline data:-URL, поэтому кэш обязан оставаться
@@ -2900,8 +3066,10 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
                 val oldest = iterator.next()
                 iterator.remove()
                 decryptedMessageCacheChars -= decryptedMessageCacheSizes.remove(oldest) ?: 0
+                decryptedMessageArchives.remove(oldest)
             }
             decryptedMessageCache[id] = decrypted
+            if (archive.isNotBlank()) decryptedMessageArchives[id] = archive.trim() else decryptedMessageArchives.remove(id)
             decryptedMessageCacheSizes[id] = size
             decryptedMessageCacheChars += size
         }
@@ -2927,6 +3095,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         synchronized(decryptedMessageCache) {
             decryptedMessageCache.remove(id)
             decryptedMessageCacheChars -= decryptedMessageCacheSizes.remove(id) ?: 0
+            decryptedMessageArchives.remove(id)
         }
         synchronized(failedDecryptFingerprints) { failedDecryptFingerprints.remove(id) }
     }
@@ -3087,7 +3256,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         }
 
         // Уже расшифровано в этой сессии — ни скачивания, ни PBKDF2.
-        cachedDecryptedMessage(messageId)?.let { cached ->
+        cachedDecryptedMessage(messageId, record.optString("filename", ""))?.let { cached ->
             completion(buildHistoryOutput(messageId, record, cached, receiver, serverId, channelId))
             return
         }
@@ -3142,7 +3311,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
                 }
 
                 val decrypted = decryptedContent(payload, tempDir)
-                cacheDecryptedMessage(messageId, decrypted)
+                cacheDecryptedMessage(messageId, decrypted, record.optString("filename", ""))
                 completion(buildHistoryOutput(messageId, record, decrypted, receiver, serverId, channelId))
             } finally {
                 archiveFile.delete()
@@ -3196,7 +3365,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
     /** Downloads the `.zali` archive for a WS-pushed message envelope. Server-side
      * authorization (the download endpoint only serves archives the caller is
      * entitled to) is the relevance filter — no client-side pre-check. */
-    private fun downloadAndDecryptMessage(id: String, sender: String, receiver: String, serverId: String?, channelId: String?, clientId: String? = null) {
+    private fun downloadAndDecryptMessage(id: String, sender: String, receiver: String, serverId: String?, channelId: String?, clientId: String? = null, sentAt: String? = null, archiveName: String = "") {
         if (!ZaliCoreBridge.isAvailable) return
         val encodedId = java.net.URLEncoder.encode(id, "UTF-8")
         val request = Request.Builder().url("$apiBaseUrl/api/download/$encodedId").apply {
@@ -3211,7 +3380,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
                     // NOT mainHandler: unpackMessage is PBKDF2 210k + AES-GCM, and
                     // running it on the UI thread janked (and on slow devices ANR'd)
                     // the app on every single incoming message.
-                    cryptoExecutor.execute { decryptAndDeliver(bytes, id, sender, receiver, serverId, channelId, clientId) }
+                    cryptoExecutor.execute { decryptAndDeliver(bytes, id, sender, receiver, serverId, channelId, clientId, sentAt, archiveName) }
                 }
             }
         })
@@ -3220,7 +3389,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
     /** Unpacks + decrypts a downloaded `.zali` archive via [ZaliCoreBridge] and calls
      * `window.receiveMessage(...)` with the plaintext. A message encrypted under a
      * key this device hasn't synced yet is silently dropped, matching macOS. */
-    private fun decryptAndDeliver(archiveBytes: ByteArray, id: String, sender: String, receiver: String, serverId: String?, channelId: String?, clientId: String? = null) {
+    private fun decryptAndDeliver(archiveBytes: ByteArray, id: String, sender: String, receiver: String, serverId: String?, channelId: String?, clientId: String? = null, sentAt: String? = null, archiveName: String = "") {
         val workDirName = UUID.randomUUID().toString()
         val archiveFile = File(context.cacheDir, "$workDirName.zali")
         val tempDir = File(context.cacheDir, "$workDirName-unpack")
@@ -3246,7 +3415,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
             }
 
             val decrypted = decryptedContent(payload, tempDir)
-            cacheDecryptedMessage(id, decrypted)
+            cacheDecryptedMessage(id, decrypted, archiveName)
 
             val messagePayload = JSONObject().apply {
                 put("id", id)
@@ -3261,10 +3430,14 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
                 // следующей перезагрузкой истории.
                 payload.call?.let { put("call", it) }
                 payload.reply?.let { put("reply", it) }
-                // Времени здесь намеренно нет: в архиве оно лежит unix-секундами, а вся
-                // остальная история оперирует ISO-строками, и смешивать их в одном поле
-                // нельзя. Для только что доставленного сообщения веб сам подставляет
-                // текущий момент — как и на macOS/Windows, которые тоже его не шлют.
+                // Время сервера из кадра доставки — то же, что у строк истории. Раньше его не
+                // было, и веб подставлял момент, когда сообщение дошло до страницы: после сна
+                // телефона или обрыва сокета вся пачка вставала с одним временем «сейчас», а
+                // по нему двигалась отметка «прочитано» и глушила уведомления. Нет времени
+                // сервера — время из архива (unix-секунды, часы отправителя): веб приводит
+                // число к ISO сам (normalizeMessageTimestamp).
+                if (!sentAt.isNullOrBlank()) put("timestamp", sentAt)
+                else if (payload.timestamp > 0) put("timestamp", payload.timestamp)
                 if (serverId != null) put("serverId", serverId)
                 if (channelId != null) put("channelId", channelId)
                 if (!clientId.isNullOrEmpty()) put("clientId", clientId)
@@ -3491,6 +3664,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
 
     fun teardown() {
         cryptoExecutor.shutdown()
+        sendExecutor.shutdown()
         try {
             connectivityManager?.unregisterNetworkCallback(networkCallback)
         } catch (e: IllegalArgumentException) {
@@ -3533,6 +3707,8 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         private const val INLINE_ATTACHMENT_MAX_BYTES = 16L * 1024 * 1024
 
         private const val REQUEST_CODE_NOTIFICATIONS = 4201
+        private const val BATTERY_PROMPT_PREFS = "zali_battery_prompt"
+        private const val BATTERY_PROMPT_ASKED = "asked"
         /** См. scheduleHistoryReload: одна загрузка истории за раз. */
         private const val MAX_CONCURRENT_HISTORY_RELOADS = 1
         /** Feature-checked at the call site before using [androidx.webkit.WebViewCompat.addDocumentStartJavaScript]. */

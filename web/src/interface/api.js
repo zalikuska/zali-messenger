@@ -2,6 +2,8 @@
 // Часть класса ZaliInterface (см. web/src/interface.js). Тела методов
 // перенесены сюда дословно; ZaliMixin копирует дескрипторы на прототип,
 // поэтому поведение и неперечисляемость методов те же, что у class-тела.
+// Как часто проверять срок сессии, пока приложение открыто (см. ensureSessionTokenFresh).
+const ZALI_SESSION_TOKEN_CHECK_MS = 15 * 60 * 1000;
 ZaliMixin(ZaliInterface, class {
 
     /**
@@ -194,6 +196,7 @@ ZaliMixin(ZaliInterface, class {
         if (this._sessionRefreshInFlight && this._sessionRefreshInFlight.from === base) {
             return this._sessionRefreshInFlight.promise;
         }
+        this._sessionRefreshRefusedStatus = 0;
         const run = (async () => {
             try {
                 const res = await this._apiFetchImpl(this.apiRoutes.auth.refresh, {
@@ -203,6 +206,9 @@ ZaliMixin(ZaliInterface, class {
                     headers: { Authorization: `Bearer ${base}` },
                 });
                 if (!res.ok) {
+                    // Сервер ответил отказом (401 — токен вне grace или сменён): сессия мертва.
+                    // Сетевой сбой и 5xx сюда не попадают как отказ — их сессия не трогает.
+                    this._sessionRefreshRefusedStatus = Number(res.status || 0);
                     this.trace(`sessionRefresh refused status=${res.status}`);
                     return null;
                 }
@@ -252,6 +258,43 @@ ZaliMixin(ZaliInterface, class {
             return exp > 0 && exp * 1000 - Date.now() < 2 * 24 * 60 * 60 * 1000;
         } catch (e) {
             return false;
+        }
+    }
+
+    /**
+     * Продление по расписанию. Токен живёт 7 дней, а продлевали его только на старте приложения
+     * (restoreSession) и на 401 у обычных REST-запросов. Клиент, который работает без перезапуска
+     * (Windows в трее, WebView), через неделю держал мёртвый токен: `/ws` и голосовой сокет
+     * получали 401 и переподключались вечно, экрана входа не было (журнал сервера, 2026-12-05).
+     * Здесь: проверка раз в ZALI_SESSION_TOKEN_CHECK_MS и принудительная — когда сокет оборван.
+     * Сеть — только если срок близок (или `force`). Отказ сервера 401 — сессия недействительна,
+     * человек уходит на экран входа; сетевой сбой и 5xx сессию не трогают.
+     */
+    startSessionTokenWatch() {
+        if (this._sessionTokenWatchTimer) return;
+        this._sessionTokenWatchTimer = setInterval(() => {
+            void this.ensureSessionTokenFresh('timer');
+        }, ZALI_SESSION_TOKEN_CHECK_MS);
+    }
+
+    async ensureSessionTokenFresh(reason = 'timer', { force = false } = {}) {
+        const token = String(this.S.session?.token || '').replace(/^Bearer\s+/i, '').trim();
+        if (!token || this.S.session?.guest || this.sessionBootstrapInProgress) return;
+        if (!force && !this.sessionTokenNeedsRefresh(token)) return;
+        // Принудительная проверка — не чаще раза в минуту: обрыв сокета длится минутами, а не секунду.
+        const now = Date.now();
+        if (force) {
+            if (this._sessionForcedCheckAt && now - this._sessionForcedCheckAt < 60000) return;
+            this._sessionForcedCheckAt = now;
+        }
+        const refreshed = await this.refreshSessionToken(token);
+        if (refreshed) {
+            this.trace(`sessionTokenFresh renewed reason=${reason}`);
+            return;
+        }
+        if (this._sessionRefreshRefusedStatus === 401 && String(this.S.session?.token || '') === token) {
+            this.trace(`sessionTokenFresh refused status=401 reason=${reason}: сессия недействительна`);
+            this.handleUnauthorizedApiResponse({ status: 401 }, { Authorization: `Bearer ${token}` }, { allowSessionInvalidation: true });
         }
     }
 

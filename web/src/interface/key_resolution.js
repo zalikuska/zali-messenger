@@ -29,6 +29,22 @@ ZaliMixin(ZaliInterface, class {
             return await this.adoptDerivedChannelKey({ scope, serverId, channelId, reason });
         }
 
+        // Личная переписка — тоже без реестра, конвертов и ожидания: ключ выводится
+        // из ключей аккаунтов обеих сторон (dm_keys.js). Нет ключа — значит, его
+        // нельзя вычислить (старый клиент у собеседника, ключ сменился, ключи
+        // аккаунта не открыты); случайный ключ взамен не придумывается.
+        if (this.isDmScope(scope)) {
+            const target = peer || this.peerFromConversationScope(scope);
+            const before = this.derivedDmSendKey(scope);
+            const { key } = await this.resolveDerivedDmKey(target, { reason });
+            if (key) {
+                this.setKey(key);
+                this.updateCryptoKeyDisplay({ key, peer: target });
+                if (key !== before) this.updateAccountKeyNotice?.();
+            }
+            return key;
+        }
+
         const existing = this.getStoredConversationKey(scope);
         if (existing) {
             this.syncNativeConversationKeys();
@@ -217,7 +233,9 @@ ZaliMixin(ZaliInterface, class {
             // за сессию переключаемся на выводимый (старый остаётся кандидатом на
             // расшифровку). Один раз, а не на каждый рендер шапки: этот метод зовут
             // и оттуда тоже.
-            if (this.isServerChannelScope(scope)) {
+            // Выводимый ключ личной переписки сверяется с текущими версиями ключей
+            // аккаунтов раз за сессию (собеседник мог сменить ключ, пока нас не было).
+            if (this.isServerChannelScope(scope) || this.isDmScope(scope)) {
                 if (!this._derivedChannelScopesChecked) this._derivedChannelScopesChecked = new Set();
                 if (!this._derivedChannelScopesChecked.has(scope)) {
                     this._derivedChannelScopesChecked.add(scope);
@@ -1305,11 +1323,24 @@ ZaliMixin(ZaliInterface, class {
      * зашифрованы старым паролем, и без принудительной публикации vault остался бы
      * нечитаемым для любого нового входа.
      */
-    async syncCloudVaultPackage({ passphrase = null, reason = 'auto', force = false } = {}) {
+    // `daily` — проход при входе: не чаще раза в сутки на устройство. Хранилище держит
+    // только старые случайные ключи (личные ключи теперь выводятся, ключи каналов — из
+    // scope), новые в нём появляются лишь от старых клиентов, а каждый вход скачивал весь
+    // пакет событий и расшифровывал его. Явные поводы (смена пароля, включение
+    // синхронизации, ротация ключа аккаунта) идут без этого ограничения.
+    async syncCloudVaultPackage({ passphrase = null, reason = 'auto', force = false, daily = false } = {}) {
         if (!this.S.session?.token) return false;
         if (!this.isVaultCloudSyncEnabled()) {
             this.trace(`syncCloudVaultPackage skipped reason=${reason} disabled=true`);
             return false;
+        }
+        const dailyKey = `zali_vault_daily_v1${this._userSuffix()}`;
+        if (daily && !force) {
+            const last = Number(localStorage.getItem(dailyKey) || 0);
+            if (last && Date.now() - last < 24 * 60 * 60 * 1000) {
+                this.trace(`syncCloudVaultPackage skipped reason=${reason} daily=true`);
+                return false;
+            }
         }
         const code = String(passphrase || this.S.auth?.vaultPassphrase || '').trim();
         if (!code) return false;
@@ -1327,6 +1358,8 @@ ZaliMixin(ZaliInterface, class {
             try {
                 const res = await this.apiFetch(this.apiRoutes.vault.events);
                 if (res.ok) {
+                    // Любой успешный проход считается суточным (см. `daily`).
+                    try { localStorage.setItem(dailyKey, String(Date.now())); } catch (e) {}
                     const events = await res.json();
                     if (Array.isArray(events) && events.length > 0) {
                         // Scan backward for the newest event THIS passphrase can decrypt,

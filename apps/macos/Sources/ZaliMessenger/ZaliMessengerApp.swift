@@ -30,9 +30,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNoti
     private var window: NSWindow?
     private let webViewFactory = WebView()
     private var coordinator: WebView.Coordinator?
+    /// Отказ от App Nap на всё время работы — см. applicationDidFinishLaunching.
+    private var appNapOptOut: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        // App Nap: окно спрятано (закрытие окна его только прячет), звука нет — и система
+        // «усыпляет» приложение: таймеры сдвигаются на десятки секунд, сеть тоже. Под это
+        // попадали heartbeat сокета (сервер и клиент считали соединение живым, кадры шли в
+        // никуда), повторы отправки и решение веба об уведомлении — сообщения в фоне
+        // опаздывали. Мессенджеру нужно быть на связи; сон самой машины это не запрещает.
+        appNapOptOut = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep],
+            reason: "Доставка сообщений и звонков в фоне"
+        )
         // Кеш видео из прошлого запуска: токены в памяти не сохраняются.
         MediaPlayback.shared.clearCache()
         installMainMenu()

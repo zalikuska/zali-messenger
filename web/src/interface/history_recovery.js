@@ -103,7 +103,7 @@ ZaliMixin(ZaliInterface, class {
                 this.trace(`historyRecovery no local keys id=${id} scope=${scope}`);
                 return;
             }
-            const sent = await this.handleKeyRepublishRequest({ scope, requester });
+            const sent = await this.handleKeyRepublishRequest({ scope, requester }, { explicit: true });
             if (!sent) {
                 this.trace(`historyRecovery publish failed id=${id} — повторим при следующем подключении`);
                 return;

@@ -13,6 +13,23 @@ ZaliMixin(ZaliInterface, class {
         return text;
     }
 
+    // Текст записи истории поверх того, что уже лежит на устройстве.
+    //
+    // Заглушка «не расшифровалось» (🔒/🔑/⚠️, формулировка Windows) не затирает читаемый
+    // текст. Иначе сообщение «пропадало»: оболочка после перезапуска без своего кэша
+    // расшифровки, ключа на устройстве на этот момент нет (ещё не пришёл, или потерян) —
+    // и прочитанное раньше превращалось в серую плашку, а при сохранении кэша терялось
+    // навсегда. Раньше отбрасывалась только старая форма «[Ошибка расшифрования: …]».
+    mergeHistoryText(incoming, prev) {
+        const next = this.sanitizeDecryptionErrorText(incoming);
+        const prevText = String(prev || '');
+        if (!String(next || '').trim()) return prevText;
+        if (prevText.trim()
+            && this.detectSystemNotice(next) === 'decrypt-error'
+            && this.detectSystemNotice(prevText) !== 'decrypt-error') return prevText;
+        return next;
+    }
+
     // Recognizes the fixed-format strings the app itself generates for a message
     // body — a ZaliCoin transfer notice (submitCoinTransfer) or a native-layer
     // decryption/download placeholder (WebView.swift / native.rs) — so they can be
@@ -125,7 +142,11 @@ ZaliMixin(ZaliInterface, class {
             .filter(Boolean)));
         // One lookup for the whole batch; each report below then reads it from
         // the cache instead of asking again.
-        try { await this.fetchCanonicalKeyIds(scopes); } catch (e) {}
+        // Реестра у личных переписок больше нет — спрашивать о них незачем.
+        const registryScopes = scopes.filter(scope => !this.isDmScope(scope));
+        if (registryScopes.length) {
+            try { await this.fetchCanonicalKeyIds(registryScopes); } catch (e) {}
+        }
         for (const details of batch) {
             await this.reportDecryptFailure({ ...details, useCachedCanonicalKeyIds: true });
         }
@@ -155,6 +176,12 @@ ZaliMixin(ZaliInterface, class {
                 details.channelId,
             );
             if (!askScope) return;
+            // Личная переписка: ключи не у собеседника, их надо довывести (dm_keys.js).
+            if (this.isDmScope(askScope)) {
+                this.repairDmKeysForDecryptFailure(askScope)
+                    .catch(err => this.trace(`repairDmKeysForDecryptFailure failed error=${err?.message || err}`));
+                return;
+            }
             this.requestKeyRepublishForDecryptFailure(askScope)
                 .catch(err => this.trace(`requestKeyRepublishForDecryptFailure failed error=${err?.message || err}`));
         };
@@ -178,7 +205,7 @@ ZaliMixin(ZaliInterface, class {
             const localKey = scope ? this.getStoredConversationKey(scope) : '';
             const localKeyId = localKey ? await this.conversationKeyId(localKey) : '';
             let canonicalKeyId = '';
-            if (scope) {
+            if (scope && !this.isDmScope(scope)) {
                 try {
                     const canonical = await this.fetchCanonicalKeyIds([scope], {
                         allowCached: !!details.useCachedCanonicalKeyIds,
@@ -1125,10 +1152,32 @@ ZaliMixin(ZaliInterface, class {
         return true;
     }
 
-    finalizePendingMessage(clientId, messageId, { render = true } = {}) {
+    finalizePendingMessage(clientId, messageId, { render = true, timestamp = '' } = {}) {
         const pendingId = String(clientId || '').trim();
         if (!pendingId) return false;
         const serverId = String(messageId || '').trim();
+        // Время сервера для своего сообщения. Локальное эхо стоит по часам устройства и на
+        // момент нажатия: часы врут, а сообщение из очереди офлайн уходит позже. У собеседника
+        // и в истории оно стоит по времени сервера — без этого своё сообщение навсегда
+        // оставалось в другом месте ленты, чем у получателя (ответ выше вопроса), а его
+        // время сдвигало отметку «прочитано». Меньше секунды разницы — не повод трогать.
+        const serverTs = this.normalizeMessageTimestamp?.(timestamp) || '';
+        const serverTsValue = serverTs ? this.messageTimestampValue(serverTs) : 0;
+        // Объект заменяется, а не правится: мемо сайдбара (conversationLastMessageAt)
+        // сверяет хвост переписки по ссылкам. Порядок ленты чинится, только если нарушен.
+        const adoptServerTime = (msgs, index) => {
+            if (!serverTsValue) return false;
+            const msg = msgs[index];
+            if (Math.abs(this.messageTimestampValue(msg.timestamp) - serverTsValue) < 1000) return false;
+            msgs[index] = { ...msg, timestamp: serverTs };
+            const before = msgs[index - 1];
+            const after = msgs[index + 1];
+            if ((before && this.messageTimestampValue(before.timestamp) > serverTsValue)
+                || (after && this.messageTimestampValue(after.timestamp) < serverTsValue)) {
+                msgs.sort((a, b) => this.compareMessagesByTime(a, b));
+            }
+            return true;
+        };
         let updated = false;
         // Найдено ≠ изменилось. После загрузки истории clientId есть у любого своего
         // сообщения, и каждое повторно доставленное (переподключение, запуск) снова
@@ -1163,6 +1212,7 @@ ZaliMixin(ZaliInterface, class {
             for (let i = msgs.length - 1; i >= 0; i--) {
                 if (String(msgs[i].clientId || '').trim() === pendingId) {
                     changed = mark(msgs[i]);
+                    if (adoptServerTime(msgs, i)) changed = true;
                     updated = true;
                     break;
                 }
@@ -1175,6 +1225,7 @@ ZaliMixin(ZaliInterface, class {
                 for (let i = msgs.length - 1; i >= 0; i--) {
                     if (String(msgs[i].clientId || '').trim() === pendingId) {
                         changed = mark(msgs[i]);
+                        if (adoptServerTime(msgs, i)) changed = true;
                         updated = true;
                         break;
                     }

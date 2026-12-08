@@ -19,7 +19,8 @@ pub(crate) fn new_request_id() -> String {
 /// уходит в мёртвый сокет и ждёт свой полный таймаут (12 с у API), — повторной
 /// попытки на свежем соединении, как у macOS (`attemptApiRequest`), здесь нет.
 /// Keepalive-пробы ядра находят такое соединение сами, и hyper выкидывает его из
-/// пула раньше, чем на него попадёт запрос.
+/// пула раньше, чем на него попадёт запрос. Отправка сообщения сверх этого повторяет
+/// попытку на свежем клиенте (`fresh_upload_client`).
 const POOLED_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 
 pub(crate) fn http_client() -> &'static reqwest::Client {
@@ -37,6 +38,51 @@ pub(crate) fn http_client() -> &'static reqwest::Client {
                 reqwest::Client::new()
             })
     })
+}
+
+/// Свой пул для отправки сообщений: отправка не встаёт в очередь за скачиванием истории и
+/// вложений по общему `http_client()`. Потолок времени — на каждый запрос
+/// (`upload_attempt_timeout`), он зависит от размера архива.
+pub(crate) fn upload_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .tcp_keepalive(POOLED_TCP_KEEPALIVE)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|error| {
+                trace(format!("upload_http_client builder failed err={}", error));
+                reqwest::Client::new()
+            })
+    })
+}
+
+/// Повторная попытка отправки — по новому соединению: клиент без пула, живёт один запрос.
+pub(crate) fn fresh_upload_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Потолок одной попытки отправки. Первая — короткая (10 с + время на тело при 256 КБ/с):
+/// обычное текстовое сообщение весит сотни байт, и если оно не ушло за 10 с, соединение,
+/// скорее всего, мертво. Вторая, по свежему соединению, рассчитана на медленную сеть.
+pub(crate) fn upload_attempt_timeout(total_bytes: u64, attempt: u32) -> Duration {
+    let (base, bytes_per_sec, cap) = if attempt <= 1 {
+        (10u64, 256 * 1024u64, 300u64)
+    } else {
+        (60u64, 32 * 1024u64, 900u64)
+    };
+    Duration::from_secs((base + total_bytes / bytes_per_sec).min(cap))
+}
+
+/// Транспортный сбой, после которого отправку стоит повторить по новому соединению.
+/// Ответ сервера с кодом сюда не попадает: `send()` возвращает его как `Ok`.
+pub(crate) fn is_retryable_upload_error(error: &reqwest::Error) -> bool {
+    error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +219,15 @@ where
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn upload_first_attempt_is_short_and_scales_with_size() {
+        assert_eq!(upload_attempt_timeout(300, 1), Duration::from_secs(10));
+        assert_eq!(upload_attempt_timeout(2_621_440, 1), Duration::from_secs(20));
+        assert_eq!(upload_attempt_timeout(u64::MAX, 1), Duration::from_secs(300));
+        assert_eq!(upload_attempt_timeout(300, 2), Duration::from_secs(60));
+        assert_eq!(upload_attempt_timeout(u64::MAX, 2), Duration::from_secs(900));
+    }
 
     #[tokio::test]
     async fn retry_with_backoff_returns_first_success_without_retrying() {

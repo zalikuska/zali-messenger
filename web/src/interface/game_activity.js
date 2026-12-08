@@ -324,6 +324,8 @@ ZaliMixin(ZaliInterface, class {
         this.settingsSyncOnConnected?.();
         // Что прочитано на других устройствах (read_marks_sync.js).
         this.readMarksOnConnected?.();
+        // Удаления, пропущенные, пока устройство было офлайн (deleted_sync.js).
+        this.deletedMessagesOnConnected?.();
         // Галочки пользователей и серверов (badges.js).
         this.badgesOnConnected?.();
         // Состояние аккаунта (support_hub.js): ограничения видны до первой попытки отправить.

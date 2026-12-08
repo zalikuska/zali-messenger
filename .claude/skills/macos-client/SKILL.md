@@ -53,6 +53,11 @@ description: Основной macOS Swift-клиент (apps/macos/) и эксп
   архива на сервере — правка его меняет) или это своё отправленное (тот же
   `clientId`). Поле `archive` ставит `renderHistoryRecord`; не убирать его из
   ответа истории, иначе каждый запуск снова будет ~230 мс CPU на сообщение.
+- **Байты вложений кеша — не в файле кеша** (`Services/AttachmentStore.swift`, 2026-12-08): по файлу на
+  вложение в `MessageCache/<аккаунт>.att/`, мост `ATTACHMENT_STORE`. Файл кеша больше 16 МБ на старте не
+  читается (`loadMessageCache`), байты из него переносит `scheduleMessageCachePayloadMigration` на
+  `messageCacheIOQueue` — раньше любой записи кеша страницей. Не возвращать байты в `SAVE_MESSAGE_CACHE`
+  и в `__ZALI_MESSAGE_CACHE`: 221 МБ стоили ~3 с до старта страницы на каждом запуске.
 - Ключ шифрования хранится в **обычном файле**
   (`Coordinator.saveLegacyCryptoKey`/`loadLegacyCryptoKey`,
   `~/Library/Application Support/ZaliMessenger/legacy_crypto_key.txt`), не в
@@ -61,6 +66,13 @@ description: Основной macOS Swift-клиент (apps/macos/) и эксп
   каждой пересборке — Keychain ACL считает каждую пересборку «другим
   приложением» и переспрашивает согласие на каждый запуск. **Не возвращать
   Keychain сюда** (память `feedback_no_keychain`).
+- **Отправка сообщения — своя сессия и две попытки** (`NetworkService.uploadMessage`,
+  2026-12-07): `uploadSession` (4 соединения на хост, не делит пул со скачиванием истории),
+  первая попытка — `timeoutInterval` 10 с (простой, не всё тело), транспортный сбой
+  (`isRetryableTransportError`) → вторая по свежей эфемерной сессии. Дубль склеивает сервер по
+  `client_id`.
+- **App Nap выключен** (`appNapOptOut`, `beginActivity(.userInitiatedAllowingIdleSystemSleep)`):
+  свёрнутое окно иначе душило таймеры WebKit — heartbeat сокета и очередь отправки.
 - Разрешение камеры/микрофона (`requestMediaCapturePermissionFor`) выдаётся
   только для `localhost`/`127.0.0.1` origin из главного фрейма.
 - Резолв Tenor-URL проверяет HTTPS + хост `tenor.com` до запроса.

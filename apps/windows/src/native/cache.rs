@@ -276,6 +276,26 @@ pub(crate) fn cached_decrypted_message(message_id: &str) -> Option<Value> {
         .and_then(|cache| cache.get(message_id.trim()).cloned())
 }
 
+/// Cached entry for `message_id`, but only if it was decrypted from `archive`.
+///
+/// An edit replaces the archive behind an id. When this device misses the live
+/// `message_edited` frame (socket down, app suspended), `forget_decrypted_message`
+/// never runs, and the history refresh that does bring the new `filename` would
+/// otherwise get the pre-edit text back from this cache — the device shows the old
+/// version until restart while the others show the new one. Entries remember the
+/// archive name they came from (`"archive"`), so a different one is a miss.
+/// Mirrors macOS `renderHistoryRecordOnce` and Android `cachedDecryptedMessage`.
+pub(crate) fn cached_decrypted_message_for(message_id: &str, archive: &str) -> Option<Value> {
+    let cached = cached_decrypted_message(message_id)?;
+    let stored = cached.get("archive").and_then(Value::as_str).unwrap_or("");
+    let archive = archive.trim();
+    if !archive.is_empty() && !stored.is_empty() && stored != archive {
+        forget_decrypted_message(message_id);
+        return None;
+    }
+    Some(cached)
+}
+
 pub(crate) fn clear_in_flight_send_client_id(client_id: &str) {
     let id = client_id.trim();
     if id.is_empty() {
@@ -680,6 +700,16 @@ mod tests {
     fn cache_decrypted_message_ignores_empty_id() {
         cache_decrypted_message("   ", &Value::String("x".to_string()));
         assert!(cached_decrypted_message("   ").is_none());
+    }
+
+    #[test]
+    fn edited_archive_is_a_cache_miss() {
+        let entry = serde_json::json!({ "text": "до правки", "archive": "old.zali" });
+        cache_decrypted_message("edited-offline-id", &entry);
+        assert!(cached_decrypted_message_for("edited-offline-id", "old.zali").is_some());
+        // The device missed `message_edited`; history now names a new archive.
+        assert!(cached_decrypted_message_for("edited-offline-id", "new.zali").is_none());
+        assert!(cached_decrypted_message("edited-offline-id").is_none());
     }
 
     #[test]

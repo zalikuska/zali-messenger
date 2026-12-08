@@ -29,11 +29,30 @@ ZaliMixin(ZaliInterface, class {
             idleMinutes = this.meIdleMinutes?.() ?? 0;
         } else {
             const entry = this.presenceMap()[name];
-            if (!entry) return null;
+            // Не в сети — запись несёт только `lastSeen` (см. lastSeenFor).
+            if (!entry || entry.lastSeen !== undefined) return null;
             idleMinutes = Math.max(0, Number(entry.idleMinutes) || 0);
         }
         const phase = ZaliInterface.ME_MOON_PHASES.filter(minutes => idleMinutes >= minutes).length;
         return { state: phase > 0 ? 'idle' : 'on', phase, idleMinutes };
+    }
+
+    /** Unix-секунды последнего визита не-онлайн собеседника или null. */
+    lastSeenFor(username) {
+        const name = String(username || '').trim();
+        const entry = name ? this.presenceMap()[name] : null;
+        const at = Number(entry?.lastSeen);
+        return entry && entry.lastSeen !== undefined && at > 0 ? at : null;
+    }
+
+    /** «был(а) меньше часа назад» / «был(а) 3 ч назад» / «был(а) 2 дн. назад». */
+    lastSeenLabel(lastSeen) {
+        if (!lastSeen) return '';
+        const minutes = Math.max(0, Math.floor((Date.now() / 1000 - lastSeen) / 60));
+        if (minutes < 60) return 'был(а) меньше часа назад';
+        const hours = Math.floor(minutes / 60);
+        if (hours < 24) return `был(а) ${hours} ч назад`;
+        return `был(а) ${Math.floor(hours / 24)} дн. назад`;
     }
 
     presenceLabel(presence) {
@@ -92,9 +111,15 @@ ZaliMixin(ZaliInterface, class {
     // Данные
     // ------------------------------------------------------------
 
-    async refreshPresence() {
+    // `force` — после подключения сокета: снимок до него мог пропустить смену, о
+    // которой сокет уже не расскажет. Остальные поводы (старт, возврат на вкладку,
+    // таймер) снимок моложе 3 с не повторяют — на старте их было три за 250 мс.
+    async refreshPresence({ force = false } = {}) {
         this.installPresencePolling();
-        if (this._presenceInFlight || this._presenceUnsupported) return;
+        if (this._presenceUnsupported) return;
+        // Запрос уже идёт, но начат до подключения сокета — после него нужен ещё один.
+        if (this._presenceInFlight) { if (force) this._presenceAgain = true; return; }
+        if (!force && this._presenceAt && Date.now() - this._presenceAt < 3000) return;
         // Статус сокета ещё неизвестен (оболочка не успела сказать) — не повод жить без точек:
         // сервер отдаёт снимок по HTTP. Не спрашиваем, только когда сокет точно лежит.
         if (!this.S.session?.token || this.S.wsOn === false) return;
@@ -107,6 +132,7 @@ ZaliMixin(ZaliInterface, class {
                 return;
             }
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            this._presenceAt = Date.now();
             const data = await res.json();
             const users = data?.users && typeof data.users === 'object' ? data.users : {};
             const me = this.myName?.() || '';
@@ -115,11 +141,20 @@ ZaliMixin(ZaliInterface, class {
                 if (!name || name === me) continue;
                 next[name] = { idleMinutes: Math.max(0, Number(raw?.idleMinutes) || 0) };
             }
+            const lastSeen = data?.lastSeen && typeof data.lastSeen === 'object' ? data.lastSeen : {};
+            for (const [name, at] of Object.entries(lastSeen)) {
+                if (!name || name === me || name in next) continue;
+                if (Number(at) > 0) next[name] = { lastSeen: Number(at) };
+            }
             this.setPresenceMap(next);
         } catch (e) {
             this.trace?.(`refreshPresence failed: ${e?.message || e}`);
         } finally {
             this._presenceInFlight = false;
+            if (this._presenceAgain) {
+                this._presenceAgain = false;
+                void this.refreshPresence({ force: true });
+            }
         }
     }
 
@@ -128,15 +163,16 @@ ZaliMixin(ZaliInterface, class {
         if (!name || name === (this.myName?.() || '')) return;
         const next = { ...this.presenceMap() };
         if (payload.online === true) next[name] = { idleMinutes: Math.max(0, Number(payload.idleMinutes) || 0) };
+        else if (Number(payload.lastSeen) > 0) next[name] = { lastSeen: Number(payload.lastSeen) };
         else delete next[name];
         this.setPresenceMap(next);
     }
 
     /** Заменить снимок и перерисовать, только если видимое что-то поменялось. */
     setPresenceMap(next) {
-        // Минуты простоя видны в подписи шапки («неактивен 20 мин»), поэтому входят в ключ.
+        // Минуты простоя и время визита видны в подписи шапки, поэтому входят в ключ.
         const key = (map) => Object.keys(map).sort()
-            .map(name => `${name}:${Number(map[name]?.idleMinutes) || 0}`)
+            .map(name => `${name}:${Number(map[name]?.idleMinutes) || 0}:${Number(map[name]?.lastSeen) || 0}`)
             .join('|');
         const before = key(this.presenceMap());
         this.S.presence = next;
@@ -148,7 +184,7 @@ ZaliMixin(ZaliInterface, class {
         clearTimeout(this._presenceStaleTimer);
         if (connected) {
             this._presenceUnsupported = false;
-            void this.refreshPresence();
+            void this.refreshPresence({ force: true });
             return;
         }
         this._presenceStaleTimer = setTimeout(() => {
@@ -162,6 +198,10 @@ ZaliMixin(ZaliInterface, class {
         this._presencePollingInstalled = true;
         setInterval(() => {
             if (!document.hidden) void this.refreshPresence();
+            // «был N ч назад» стареет без новых кадров — пересчитываем подпись шапки.
+            if (this.S.navMode !== 'servers' && this.S.current && this.lastSeenFor(this.S.current)) {
+                this.updateChatHeaderCryptoKey({ peer: this.S.current });
+            }
         }, ZaliInterface.PRESENCE_POLL_MS);
         document.addEventListener('visibilitychange', () => {
             if (!document.hidden) void this.refreshPresence();
@@ -213,7 +253,10 @@ ZaliMixin(ZaliInterface, class {
     /** Подпись под именем в шапке лички, когда строка свободна: «в сети» / «неактивен 20 мин». */
     chatHeaderPresenceHTML(peer) {
         const presence = this.presenceFor(peer);
-        if (!presence) return '';
+        if (!presence) {
+            const label = this.lastSeenLabel(this.lastSeenFor(peer));
+            return label ? `<span class="chat-hdr-presence">${this.esc(label)}</span>` : '';
+        }
         const cls = presence.state === 'on' ? 'chat-hdr-presence is-online' : 'chat-hdr-presence';
         return `<span class="${this.esc(cls)}">${this.esc(this.presenceLabel(presence))}</span>`;
     }

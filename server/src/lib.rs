@@ -52,6 +52,7 @@ pub(crate) use assets::*;
 mod auth;
 pub(crate) use auth::*;
 mod account_keys;
+mod dm_kem;
 mod contacts;
 pub(crate) use contacts::*;
 mod servers;
@@ -771,6 +772,11 @@ async fn init_db(data_dir: &std::path::Path) -> SqlitePool {
         .execute(&pool)
         .await
         .ok();
+    // Когда в последний раз закрылся последний сокет (presence.rs): «был N назад».
+    sqlx::query("ALTER TABLE users ADD COLUMN last_seen INTEGER")
+        .execute(&pool)
+        .await
+        .ok();
     // Вход без пароля на сервере (account_keys.rs): схема, соль и параметры Argon2id.
     // Для `derived-v1` в password_hash лежит bcrypt от ключа входа, а не от пароля.
     for ddl in [
@@ -807,6 +813,8 @@ async fn init_db(data_dir: &std::path::Path) -> SqlitePool {
     .execute(&pool)
     .await
     .expect("Ошибка создания таблицы account_key_bundles");
+    // Выводимые ключи личных переписок: шифротексты ML-KEM на пару версий (dm_kem.rs).
+    dm_kem::ensure_schema(&pool).await;
     // Почта аккаунта (account_email.rs). В `email` — только подтверждённый кодом
     // адрес, строчными; ждущий подтверждения живёт в email_challenges. Один адрес —
     // один аккаунт.
@@ -1334,6 +1342,14 @@ async fn init_db(data_dir: &std::path::Path) -> SqlitePool {
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_message_hash_chain_message
          ON message_hash_chain (conversation_scope, message_id, version)",
+    )
+    .execute(&pool)
+    .await
+    .ok();
+    // Лента удалений (`list_deleted_messages`) идёт по событию и `seq`.
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_message_hash_chain_event_seq
+         ON message_hash_chain (event, seq)",
     )
     .execute(&pool)
     .await
@@ -2612,6 +2628,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(account_keys::get_account_key_bundle).put(account_keys::put_account_key_bundle),
         )
         .route("/api/users/:username/account-keys", get(account_keys::get_user_account_keys))
+        .route("/api/dm-kem", get(dm_kem::list_dm_kem).put(dm_kem::put_dm_kem))
+        .route("/api/account/capabilities", put(dm_kem::put_capabilities))
         .route("/api/auth/me", get(me).patch(update_me))
         .route("/api/auth/email/config", get(account_email::email_config))
         .route("/api/gifs/config", get(gifs::gifs_config))
@@ -2760,6 +2778,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/conversations/hash-chain.zali",
             get(download_conversation_hash_chain),
+        )
+        // Надгробия удалённых сообщений для устройств, пропустивших `message_deleted`.
+        .route(
+            "/api/conversations/deleted-messages",
+            get(list_deleted_messages),
         )
         .route("/ws", get(ws_handler))
         .route("/api/voice/turn-credentials", get(get_turn_credentials))

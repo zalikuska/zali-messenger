@@ -233,6 +233,7 @@ ZaliMixin(ZaliInterface, class {
                 topSpacer: 0,
                 bottomSpacer: 0,
                 avgHeight: baseAvg,
+                capped: false,
             };
         }
 
@@ -276,7 +277,33 @@ ZaliMixin(ZaliInterface, class {
             end = Math.min(total, windowSize);
         }
 
-        if (end - start < windowSize) {
+        // Открытие переписки внизу строит короткое окно, а остальное догоняет по кадрам
+        // (scheduleWindowGrow в message_list.js): полное окно на 'high' — ~150 строк, и на
+        // CPU ×6 его отрисовка занимала ~40 мс, то есть два кадра подряд. Пока окно урезано,
+        // границы ниже не пересчитываются — иначе блок ниже вернул бы полный размер.
+        let capped = false;
+        if (anchorIndex < 0 && (conversationChanged || stickToBottom)) {
+            // Первый кадр — видимая часть плюс небольшой запас: строка ~1 мс на CPU ×6, кадр — 16,7 мс.
+            if (conversationChanged) this._windowCap = Math.max(8, Math.ceil(Math.max(1, box.clientHeight) / avg) + 2);
+            // Пока строки истории идут потоком, окно у низа держится коротким: перерисовка с полным
+            // окном (~150 строк) на CPU ×6 не укладывается в кадр. Расширение — по кадрам после потока.
+            if (this._historyStreamDepth > 0) {
+                const streamCap = Math.max(12, Math.ceil(Math.max(1, box.clientHeight) / avg) + 2);
+                this._windowCap = Number(this._windowCap) ? Math.min(Number(this._windowCap), streamCap) : streamCap;
+            }
+            // Догнали полное окно — урезание снимаем, дальше окно считается как раньше.
+            if ((Number(this._windowCap) || 0) >= windowSize) this._windowCap = 0;
+            const cap = Number(this._windowCap) || 0;
+            if (cap && windowSize > cap) {
+                capped = true;
+                start = Math.max(0, total - cap);
+                end = total;
+            }
+        } else {
+            this._windowCap = 0;
+        }
+
+        if (!capped && end - start < windowSize) {
             if (start === 0) {
                 end = Math.min(total, windowSize);
             } else if (end === total) {
@@ -297,6 +324,7 @@ ZaliMixin(ZaliInterface, class {
             viewportCount,
             firstVisible,
             lastVisible,
+            capped,
         };
     }
 

@@ -591,6 +591,17 @@ mod tests {
         assert_eq!(channel["serverId"], "s1");
         assert_eq!(channel["channelId"], "c1");
         assert!(!data.contains_key("inlineArchive"));
+        // Без времени поле пустое, а не отсутствует: клиент читает его как строку.
+        assert_eq!(data["sentAt"], "");
+    }
+
+    #[test]
+    fn the_data_message_carries_the_server_time_of_the_message() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-07T10:15:30.250Z")
+            .expect("time")
+            .with_timezone(&chrono::Utc);
+        let data = PushNotification::direct_message("alice", "m1").with_sent_at(at).native_data("bob");
+        assert_eq!(data["sentAt"], "2026-12-07T10:15:30.250Z");
     }
 
     #[test]

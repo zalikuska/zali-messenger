@@ -30,6 +30,10 @@ name = "account_keys"
 path = "../tests/account_keys.rs"
 
 [[test]]
+name = "dm_kem"
+path = "../tests/dm_kem.rs"
+
+[[test]]
 name = "messages_and_realtime"
 path = "../tests/messages_and_realtime.rs"
 

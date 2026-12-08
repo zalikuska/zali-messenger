@@ -70,6 +70,22 @@ record('the republish answer offers every candidate, not just the active key',
         'retryPublishConversationKeys must not fan out over every candidate');
 }
 
+// Личная переписка: ключ только выводится (dm_keys.js). Случайный ключ для неё не
+// придумывается — ветка вывода стоит в разрешении ключа раньше randomBase64 — и
+// прежний случайный ключ из хранилища наружу как ключ отправки не отдаётся.
+{
+    const start = src.indexOf('async _resolveConversationCryptoKeyImpl(');
+    const body = start > -1 ? src.slice(start, src.indexOf('\n    }\n', start)) : '';
+    const dm = body.indexOf('this.isDmScope(scope)');
+    const random = body.indexOf('randomBase64(');
+    record('a DM key is derived before any random key could be generated',
+        dm > -1 && random > -1 && dm < random, `isDmScope@${dm} randomBase64@${random}`);
+    record('getStoredConversationKey returns only the derived key for a DM scope',
+        /getStoredConversationKey\(scope\)\s*\{[\s\S]{0,200}?isDmScope\(key\)\) return this\.derivedDmSendKey\(key\)/.test(src));
+    record('the DM ML-KEM encapsulation is deterministic (seeded from the account key)',
+        /ZaliMlKem768\.encapsulate\(target\.ek,\s*m\)/.test(src));
+}
+
 // A failed lookup must never be read as "no canonical key exists".
 record('a failed canonical lookup returns the cache, never an empty answer',
     /fetchCanonicalKeyIds[\s\S]{0,1400}?catch[\s\S]{0,200}?return this\.canonicalKeyIdCache\(\)/.test(src));

@@ -21,7 +21,8 @@
         },
         keyEnvelopes: {
             // account — отдать и конверты, адресованные аккаунту (v4, account_keys.js).
-            list: (deviceId = '', { account = false } = {}) => apiRoute(`/key-envelopes${deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : ''}${account ? `${deviceId ? '&' : '?'}account=1` : ''}`),
+            // after — только конверты не старше этой отметки (createdAt из ответа): курсор клиента.
+            list: (deviceId = '', { account = false, after = '' } = {}) => apiRoute(`/key-envelopes${deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : ''}${account ? `${deviceId ? '&' : '?'}account=1` : ''}${after ? `${deviceId || account ? '&' : '?'}after=${encodeURIComponent(after)}` : ''}`),
             base: apiRoute('/key-envelopes'),
         },
         conversationKeys: {
@@ -63,6 +64,11 @@
         account: {
             keyBundle: apiRoute('/account/key-bundle'),
             keysOf: (username) => apiRoute(`/users/${encodeURIComponent(username)}/account-keys`),
+            // Шифротексты ML-KEM выводимых ключей личных переписок (dm_keys.js, server/src/dm_kem.rs).
+            dmKem: apiRoute('/dm-kem'),
+            dmKemFrom: (sender) => apiRoute(`/dm-kem?sender=${encodeURIComponent(sender)}`),
+            // Флаги клиента: `dm-derived-v1` — умеет выводимые ключи личек.
+            capabilities: apiRoute('/account/capabilities'),
         },
         // «Восстановить переписку» через собеседника (server/src/history_recovery.rs).
         historyRecovery: {
@@ -86,7 +92,7 @@
         },
         messages: {
             // `inlineArchives`: небольшие архивы прямо в ответе (server/src/messages.rs).
-            direct: (user, { inlineArchives = false, limit = 0, offset = 0 } = {}) => apiRoute(`/messages/${encodeURIComponent(user)}?${[limit ? `limit=${limit}&offset=${offset}` : '', inlineArchives ? 'inlineArchives=true' : ''].filter(Boolean).join('&')}`.replace(/\?$/, '')),
+            direct: (user, { inlineArchives = false, limit = 0, offset = 0, since = '' } = {}) => apiRoute(`/messages/${encodeURIComponent(user)}?${[limit ? `limit=${limit}&offset=${offset}` : '', inlineArchives ? 'inlineArchives=true' : '', since ? `since=${encodeURIComponent(since)}` : ''].filter(Boolean).join('&')}`.replace(/\?$/, '')),
             reaction: (id) => apiRoute(`/message/${encodeURIComponent(id)}/reaction`),
             remove: (id) => apiRoute(`/message/${encodeURIComponent(id)}`),
             edit: (id) => apiRoute(`/message/${encodeURIComponent(id)}`),

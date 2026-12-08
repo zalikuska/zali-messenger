@@ -181,10 +181,13 @@ console.log('\n== смешанные версии клиентов ==');
     const openedNew = await modern.api.decryptConversationKeyEnvelope(fromOld, { attestedSender: 'bob' });
     record('новый клиент принимает v2 от устройства, которое никогда не подписывало', JSON.parse(fromOld).version === 2 && openedNew.key === secret);
 
+    // Ключи личных переписок теперь выводятся из ключей аккаунтов (dm_keys.js):
+    // собеседнику без ключа аккаунта новый клиент не шлёт ничего — «обновите приложение».
+    modern.api.showToast = () => {}; modern.api.updateAccountKeyNotice = () => {};
+    const sentBefore = b2.envelopes.length;
     const key = await modern.resolve({ peer: 'bob' });
-    await new Promise(r => setTimeout(r, 200));
-    await old.syncEnvelopes();
-    record('старый и новый клиент сходятся на одном ключе переписки', key && old.activeKeyFor(scope) === key, `${key?.slice(0,8)} vs ${old.activeKeyFor(scope).slice(0,8)} ${JSON.stringify(old.logs.slice(-2).map(l=>l.msg))} ${modern.traces.filter(t=>/publish/.test(t)).join(';')}`);
+    record('новый клиент старому ключ переписки не придумывает и не шлёт',
+        key === '' && b2.envelopes.length === sentBefore);
 }
 
 console.log('\n== память разобранных конвертов и сброс ==');
@@ -193,9 +196,8 @@ console.log('\n== память разобранных конвертов и сб
     const a = new Device('alice', b3, { label: 'a' });
     const b = new Device('bob', b3, { label: 'b' });
     await a.register(); await b.register();
-    const scopes = ['bob'];
-    for (const peer of scopes) await a.resolve({ peer });
-    await new Promise(r => setTimeout(r, 200));
+    // Старые случайные ключи лежат в конвертах и читаются как прежде (история).
+    await a.api.publishConversationKeyEnvelopes({ recipient: 'bob', scope, key: 'LegacyRandomKeyLegacyRandomKeyLeg', reason: 'test' });
     await b.syncEnvelopes();
     const key = b.activeKeyFor(scope);
 
@@ -291,10 +293,10 @@ console.log('\n== окно v2 закрыто (LEGACY_ENVELOPE_V2_UNTIL_MS про
     record('обновлённым устройствам v3 идёт как прежде', JSON.parse(v3).version === 3
         && (await fresh.api.decryptConversationKeyEnvelope(v3, { attestedSender: 'alice' })).key === secret);
 
-    const key = await modern.resolve({ peer: 'bob' });
-    await new Promise(r => setTimeout(r, 200));
+    const key = 'LegacyAfterCutoffLegacyAfterCutof';
+    await modern.api.publishConversationKeyEnvelopes({ recipient: 'bob', scope, key, reason: 'test' }).catch(() => {});
     await fresh.syncEnvelopes(); await old.syncEnvelopes();
-    record('первое сообщение: ключ доходит до нового устройства bob, до старого — нет, отправка не ломается',
+    record('после даты конверт доходит до нового устройства bob, до старого — нет, рассылка не ломается',
         !!key && fresh.activeKeyFor(scope) === key && old.activeKeyFor(scope) !== key);
     record('в конвертах на сервере после даты нет ни одного v2',
         b4.envelopes.filter(e => e.sender === 'alice').every(e => JSON.parse(e.encryptedKey).version !== 2),

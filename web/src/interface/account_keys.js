@@ -710,7 +710,6 @@ ZaliMixin(ZaliInterface, class {
         const identity = await this.ensureDeviceAccountSignature(this.loadDeviceIdentity?.());
         if (identity) void this.bootstrapDeviceTrust?.();
         void this.syncIncomingKeyEnvelopes?.({ reason, force: true });
-        void this.retryPublishConversationKeys?.({ reason });
         this.renderAccountKeySettings?.();
     }
 
@@ -1040,6 +1039,7 @@ ZaliMixin(ZaliInterface, class {
             current,
             status: current ? 'ok' : 'none',
             pin: current ? { version: current.version, sig: current.publicKey.sig, verified: true } : null,
+            capabilities: ['dm-derived-v1'], // свой клиент — этот, он умеет
         };
     }
 
@@ -1062,7 +1062,10 @@ ZaliMixin(ZaliInterface, class {
                 && await this.verifyDeviceSignature(prev.publicKey.sig, pub.prevSig, bytes));
             versions.push({ version: Number(pub.version), publicKey: pub, linkedToPrev: linked, ek });
         }
-        const info = { owner, versions, current: versions[versions.length - 1] || null };
+        // Флаги клиента собеседника (dm_kem.rs): без `dm-derived-v1` его клиент не
+        // откроет сообщение, зашифрованное выводимым ключом лички.
+        const capabilities = Array.isArray(body?.capabilities) ? body.capabilities.map(String) : [];
+        const info = { owner, versions, current: versions[versions.length - 1] || null, capabilities };
         if (owner === String(this.myName() || '').trim().toLowerCase()) {
             // Свой ключ без своей связки на устройстве: проверить нечем, закреплять
             // сказанное сервером нельзя — и конверты на него не идут (нет ключа у нас).
@@ -1138,7 +1141,11 @@ ZaliMixin(ZaliInterface, class {
         this._accountKeyWarned?.delete(owner);
         if (this.S.accountKeyChanged) delete this.S.accountKeyChanged[owner];
         this.updateAccountKeyNotice?.();
-        void this.retryPublishConversationKeys?.({ reason: 'account-key-confirmed' });
+        // Подтверждённый ключ — сразу вывести ключ переписки на него.
+        if (this.S.navMode !== 'servers' && String(this.S.current || '').trim().toLowerCase() === owner) {
+            void this.resolveDerivedDmKey?.(owner, { reason: 'account-key-confirmed' });
+        }
+        void this.refreshIncomingDmKeys?.(owner, { reason: 'account-key-confirmed', force: true });
         return info;
     }
 
@@ -1637,7 +1644,6 @@ ZaliMixin(ZaliInterface, class {
         await this.migrateCloudVaultToAccountSecret(this.S.auth?.vaultPassphrase || '', secret, { reason: `rotate:${reason}` });
         const identity = await this.ensureDeviceAccountSignature(this.loadDeviceIdentity());
         if (identity) void this.bootstrapDeviceTrust?.();
-        void this.retryPublishConversationKeys?.({ reason: `account-rotate:${reason}` });
         return next;
     }
 

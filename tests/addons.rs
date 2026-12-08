@@ -680,6 +680,47 @@ async fn a_critical_release_is_served_as_critical_and_mandatory() {
     assert_eq!(fetch("/api/version?platform=macos").await["mandatory"], true);
 }
 
+/// Минимальная поддерживаемая версия отдаётся с последним релизом; публикация без
+/// поля её не сбрасывает, а кривой формат отклоняется до записи релиза.
+#[tokio::test]
+async fn min_supported_is_served_kept_until_changed_and_validated() {
+    let app = spawn_app_with_admin_token(OPERATOR_TOKEN).await;
+    let sha = "ab".repeat(32);
+    let url = "https://msgs.zalikus.org/releases/ZaliMessenger-0.2b200.exe";
+    let release = |version: &str, min: Option<&str>| {
+        let mut body = json!({ "platform": "windows", "version": version, "notes": "", "downloadUrl": url, "sha256": sha });
+        if let Some(min) = min {
+            body["minSupported"] = json!(min);
+        }
+        body
+    };
+    let served = |app: &TestApp| {
+        let http = app.http.clone();
+        let url = app.url("/api/version?platform=windows");
+        async move { http.get(url).send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+
+    // Минимум задан вместе с необязательным релизом.
+    assert_eq!(operator(&app, Method::POST, "/api/version", Some(release("0.2b200", Some("0.2b150")))).await.0, 204);
+    let v = served(&app).await;
+    assert_eq!(v["minSupported"], "0.2b150");
+    assert_eq!(v["mandatory"], false);
+
+    // Следующий релиз без поля — минимум остаётся прежним.
+    assert_eq!(operator(&app, Method::POST, "/api/version", Some(release("0.2b201", None))).await.0, 204);
+    assert_eq!(served(&app).await["minSupported"], "0.2b150");
+
+    // Мусор в минимуме — 400, и релиз не записан.
+    assert_eq!(operator(&app, Method::POST, "/api/version", Some(release("0.2b202", Some("not-a-version")))).await.0, 400);
+    assert_eq!(served(&app).await["version"], "0.2b201");
+
+    // Ничего не задано — поля в ответе нет.
+    let other = json!({ "platform": "android", "version": "0.2b201", "notes": "", "downloadUrl": url, "sha256": sha });
+    assert_eq!(operator(&app, Method::POST, "/api/version", Some(other)).await.0, 204);
+    let v: Value = app.http.get(app.url("/api/version?platform=android")).send().await.unwrap().json().await.unwrap();
+    assert!(v.get("minSupported").is_none(), "{v}");
+}
+
 #[tokio::test]
 async fn a_patch_note_is_validated_stored_and_its_media_served() {
     use_test_official_key();

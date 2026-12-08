@@ -19,10 +19,11 @@ use crate::native::history_delta::HistoryDelta;
 use crate::native::history_delta;
 use crate::native::playback;
 use crate::native::{
-    cache_decrypted_message, cached_decrypted_message, candidate_keys_fingerprint, MessageDecryptTurn,
+    cache_decrypted_message, cached_decrypted_message_for, candidate_keys_fingerprint, MessageDecryptTurn,
     candidate_message_keys, decrypt_known_to_fail, dispatch_ui_event, forget_decrypted_message,
     any_decrypt_failed, release_history_inline_archives, remember_decrypt_failure, http_client, json_string_literal,
     make_data_url, new_request_id, retry_with_backoff, sanitize_file_name,
+    upload_http_client, fresh_upload_client, upload_attempt_timeout, is_retryable_upload_error,
     take_history_inline_archives, trace, ApiSession, AppEvent, UiBusEvent, UploadError,
 };
 use crate::native::util::{save_attachment_file, SavedAttachment};
@@ -271,59 +272,85 @@ pub(crate) async fn upload_message_with_progress(
     } = message;
     let client_id_for_trace = client_id.clone();
     let url = format!("{}/api/upload", api_base_url.trim_end_matches('/'));
-    let file = tokio::fs::File::open(&file_url)
-        .await
-        .map_err(|e| UploadError::new(e.to_string()))?;
-    let total = file.metadata().await.map(|m| m.len()).unwrap_or(0);
-    let file_body = counted_upload_body(file, progress, total);
-    let client = http_client();
-
-    let mut form = multipart::Form::new()
-        .text("sender", sender)
-        .text("receiver", receiver)
-        .text("client_id", client_id)
-        .text("key_version", key_version.max(1).to_string())
-        .part(
-            "file",
-            multipart::Part::stream(file_body)
-                .file_name("msg.zali")
-                .mime_str("application/octet-stream")
-                .map_err(|e| UploadError::new(e.to_string()))?,
-        );
-
-    if let (Some(server_id), Some(channel_id)) = (server_id, channel_id) {
-        if !server_id.trim().is_empty() && !channel_id.trim().is_empty() {
-            form = form
-                .text("server_id", server_id)
-                .text("channel_id", channel_id);
+    let auth_token = auth_token.filter(|value| !value.trim().is_empty());
+    let channel = match (server_id, channel_id) {
+        (Some(server_id), Some(channel_id))
+            if !server_id.trim().is_empty() && !channel_id.trim().is_empty() =>
+        {
+            Some((server_id, channel_id))
         }
-    }
+        _ => None,
+    };
 
-    let http_request_id = new_request_id();
-    let mut request = client
-        .post(url)
-        .header("X-Request-ID", &http_request_id)
-        .multipart(form);
-    if let Some(token) = auth_token.clone().filter(|value| !value.trim().is_empty()) {
-        request = request.bearer_auth(token);
-    }
-    if !device_id.trim().is_empty() {
-        request = request.header("X-Zali-Device-ID", device_id);
-    }
+    // Две попытки, как в macOS (`NetworkService.uploadMessage`): первая — по своему пулу
+    // отправки с коротким потолком по размеру, вторая — по свежему клиенту без пула. Без
+    // потолка запрос, попавший в соединение, умершее без FIN (сон, смена сети), висел до
+    // TCP-таймаута ядра — минутами; веб-очередь видела это лишь через 45 с. Повтор безопасен:
+    // сервер склеивает дубль по `client_id`.
+    let mut attempt: u32 = 1;
+    let (response, http_request_id) = loop {
+        let file = tokio::fs::File::open(&file_url)
+            .await
+            .map_err(|e| UploadError::new(e.to_string()))?;
+        let total = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+        let file_body = counted_upload_body(file, progress.clone(), total);
 
-    trace(format!(
-        "upload_message start http_request_id={} client_id={}",
-        http_request_id, client_id_for_trace
-    ));
+        let mut form = multipart::Form::new()
+            .text("sender", sender.clone())
+            .text("receiver", receiver.clone())
+            .text("client_id", client_id.clone())
+            .text("key_version", key_version.max(1).to_string())
+            .part(
+                "file",
+                multipart::Part::stream_with_length(file_body, total)
+                    .file_name("msg.zali")
+                    .mime_str("application/octet-stream")
+                    .map_err(|e| UploadError::new(e.to_string()))?,
+            );
+        if let Some((server_id, channel_id)) = &channel {
+            form = form
+                .text("server_id", server_id.clone())
+                .text("channel_id", channel_id.clone());
+        }
 
-    let response = match request.send().await {
-        Ok(response) => response,
-        Err(error) => {
-            trace(format!(
-                "upload_message transport_error http_request_id={} client_id={} err={}",
-                http_request_id, client_id_for_trace, error
-            ));
-            return Err(UploadError::from_reqwest(error));
+        let fresh_client;
+        let client: &reqwest::Client = if attempt == 1 {
+            upload_http_client()
+        } else {
+            fresh_client = fresh_upload_client();
+            &fresh_client
+        };
+        let http_request_id = new_request_id();
+        let mut request = client
+            .post(&url)
+            .timeout(upload_attempt_timeout(total, attempt))
+            .header("X-Request-ID", &http_request_id)
+            .multipart(form);
+        if let Some(token) = auth_token.clone() {
+            request = request.bearer_auth(token);
+        }
+        if !device_id.trim().is_empty() {
+            request = request.header("X-Zali-Device-ID", device_id.clone());
+        }
+
+        trace(format!(
+            "upload_message start http_request_id={} client_id={} attempt={} bytes={}",
+            http_request_id, client_id_for_trace, attempt, total
+        ));
+
+        match request.send().await {
+            Ok(response) => break (response, http_request_id),
+            Err(error) => {
+                trace(format!(
+                    "upload_message transport_error http_request_id={} client_id={} attempt={} err={}",
+                    http_request_id, client_id_for_trace, attempt, error
+                ));
+                if attempt == 1 && is_retryable_upload_error(&error) {
+                    attempt += 1;
+                    continue;
+                }
+                return Err(UploadError::from_reqwest(error));
+            }
         }
     };
     let status = response.status();
@@ -1126,7 +1153,12 @@ async fn process_history_record_once(
 ) -> Option<Value> {
 
     // Already decrypted once — skip the download and the PBKDF2 work entirely.
-    if let Some(cached) = cached_decrypted_message(&message_id) {
+    let archive_name = record
+        .get("filename")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if let Some(cached) = cached_decrypted_message_for(&message_id, &archive_name) {
         return Some(build_history_output(
             &message_id,
             &record,
@@ -1297,6 +1329,8 @@ async fn process_history_record_once(
         "call": unpacked.get("call").cloned().unwrap_or(Value::Null),
         "reply": unpacked.get("reply").cloned().unwrap_or(Value::Null),
         "attachments": Value::Array(attachments_with_data),
+        // Which archive this was opened from — see `cached_decrypted_message_for`.
+        "archive": archive_name,
     });
     cache_decrypted_message(&message_id, &decrypted);
 

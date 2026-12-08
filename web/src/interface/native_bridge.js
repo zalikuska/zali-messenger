@@ -8,6 +8,12 @@ const HISTORY_WINDOW_MIN = 10;
 const HISTORY_WINDOW_MAX = 120;
 const HISTORY_FAST_MS = 200;
 const HISTORY_SLOW_MS = 600;
+// Окно догрузки после обрыва сокета (и на старте) — потолок, который принимают все три
+// оболочки (10…200). Догрузка отдаёт N САМЫХ НОВЫХ строк: если за сон/обрыв в переписку
+// пришло больше адаптивного окна (оно сжимается до 10), середина выпадала до перезагрузки
+// страницы — ни в ленте, ни уведомлением. Дорого это не стоит: шелл отдаёт только новое
+// (дельта historyPage), остальные строки — метаданные из ответа сервера.
+const HISTORY_CATCHUP_LIMIT = 200;
 
 ZaliMixin(ZaliInterface, class {
 
@@ -161,6 +167,7 @@ ZaliMixin(ZaliInterface, class {
             this.energyMaintenanceBound = true;
             const onVisibilityChange = () => {
                 if (document.hidden) {
+                    this._hiddenSince = Date.now();
                     this.stopVoiceMeterLoop();
                     // Счётчики обращений копятся в памяти и уходят на диск по
                     // таймеру (см. interface/cache.js). Уход в фон — последний
@@ -174,7 +181,20 @@ ZaliMixin(ZaliInterface, class {
                 // пока окно было в фоне (см. isAppAttended).
                 this.clearAttendedConversationUnread();
                 this.refreshVisibleAvatars();
-                this.syncActiveConversation({ force: !this.nativeSupports('sendMessage') });
+                // Сокет жив, и чат перечитывали только что — возврат на вкладку ничего
+                // нового не принесёт (два visibilitychange подряд при старте — обычное дело).
+                this.syncActiveConversation({ force: !this.nativeSupports('sendMessage'), recentMs: this.S.wsOn ? 10000 : 0 });
+                // Фоновые переписки догоняются только по сокету, а сокет в скрытой вкладке
+                // душится, и сообщения, пришедшие за время фона, в них не попадают до клика.
+                // Вернулись после минуты и больше — один проход по контактам и каналам
+                // (runReconnectCatchUpSweep сам троттлит его на 20 с). Короткие отлучки — без него.
+                // Только браузер: в оболочке WS живёт в нативном слое, пропущенное за обрыв
+                // подтягивает реконнект (state_sync), а проход по всем переписям при каждом
+                // возврате в окно — это полная догрузка сотни чатов без нужды.
+                if (this._hiddenSince && Date.now() - this._hiddenSince >= 60000 && !this.nativeSupports('sendMessage')) {
+                    this.runReconnectCatchUpSweep?.();
+                }
+                this._hiddenSince = 0;
                 if (this.voice.roomId || this.voice.localStream || this.voice.peerConnections.size > 0) {
                     this.ensureVoiceMeterLoop();
                 }
@@ -252,8 +272,18 @@ ZaliMixin(ZaliInterface, class {
             || payload.type === NativeMessageTypes.LOAD_OLDER_HISTORY)) {
             // Размер окна — по тому, успевает ли прогрузка (historyWindowLimit): шелл отдаёт
             // `limit` самых новых строк. Отсчёт времени — от этого запроса до отрисовки.
+            // `catchUp` — догрузка после обрыва: своё окно и без замера (её время — не время
+            // открытия чата, и окно открытого чата по нему не меняется).
+            const { catchUp, ...rest } = payload;
+            const limit = catchUp ? HISTORY_CATCHUP_LIMIT : this.historyWindowLimit();
+            // По нему ответ узнаётся как «полная страница» — признак дыры (noteHistoryGap).
+            if (!this._historyLimitSent) this._historyLimitSent = new Map();
+            this._historyLimitSent.set(this.historyRequestKey(payload), limit);
+            if (catchUp) {
+                return !!bridge.postMessage({ ...rest, limit, historyPage: this.historyPageSession() });
+            }
             this.noteHistoryRequest(this.historyRequestKey(payload));
-            return !!bridge.postMessage({ ...payload, limit: this.historyWindowLimit(), historyPage: this.historyPageSession() });
+            return !!bridge.postMessage({ ...rest, limit, historyPage: this.historyPageSession() });
         }
         return !!bridge.postMessage(payload);
     }

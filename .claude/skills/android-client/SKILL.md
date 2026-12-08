@@ -105,6 +105,11 @@ description: Android-шелл (apps/android/) — NativeBridge.kt/ZaliCoreBridge
   `ACTION_GET_CONTENT`. Документы и стикеры `.tgs` пикер не показывает — для них плитка
   «Файл» и поле `#anyFileInput` без `accept`. В KDoc не писать `image/*` буквально: Kotlin открывает
   вложенный комментарий, и файл перестаёт компилироваться.
+- **Отправка — свой клиент и свой поток** (2026-12-07): `uploadClient` (свой диспетчер и пул,
+  простой записи/чтения 15/20 с) вместо общего `transferClient`, сбой → `uploadRetryClient()`
+  по пустому пулу; упаковка и правка — `sendExecutor` (один поток), а не два общих потока
+  `cryptoExecutor`, занятые расшифровкой догрузки. Батарея: `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`
+  + `requestBatteryOptimizationExemptionOnce` — без исключения Doze понижает приоритет FCM.
 - **Фоновая доставка — FCM** (`PushMessagingService.kt`,
   `server/src/fcm.rs`). Пуш — data-сообщение без текста; сервис сам скачивает
   архив и расшифровывает ключами из `filesDir` (не больше 3 кандидатов и 8 МБ
@@ -196,6 +201,13 @@ description: Android-шелл (apps/android/) — NativeBridge.kt/ZaliCoreBridge
     так же отличать «нет вложений» от «вложение не загружено».
   - Не проверено на телефоне: ни скачивание, ни нарезка не запускались на устройстве, только
     компиляция и юнит-проверки веб-логики.
+
+- **Копия кеша и байты вложений — в `filesDir/MessageCache`** (2026-12-08, `MessageCacheStore.kt`,
+  `SAVE_MESSAGE_CACHE`, `ATTACHMENT_STORE`, `CLEAR_LOCAL_DATA` стирает папку). Раньше байты жили в
+  localStorage вебвью с квотой — сверх неё фото после перезапуска были серыми карточками; веб переносит
+  старые ключи сам. Копия кеша вставляется в `documentStartScript` строкой — скрипт собирается **раз на
+  процесс**, поэтому веб берёт её только при совпадении `__ZALI_INJECTED_FOR_USER`. Ответ `get` — поля на
+  верхнем уровне (`dataUrl`), не в `data`, как у `sendNativeResponse`. На телефоне не проверено.
 
 Origin pin для навигации в `MainActivity.kt` — таблица в скилле
 `security-invariants`. Для правил дублирования `core/` под Android — `CLAUDE.md`.

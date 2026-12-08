@@ -565,6 +565,9 @@ ZaliMixin(ZaliInterface, class {
     async requestKeyRepublish(scope, { reason = 'auto' } = {}) {
         const scoped = String(scope || '').trim();
         if (!scoped || !this.S.session?.token) return false;
+        // Личной переписке переотправка не поможет: недостающий ключ довыводится
+        // (repairDmKeysForDecryptFailure), а не запрашивается у собеседника.
+        if (this.isDmScope(scoped)) return false;
         try {
             const res = await this.apiFetch(this.apiRoutes.conversationKeys.republish, {
                 method: 'POST',
@@ -611,6 +614,8 @@ ZaliMixin(ZaliInterface, class {
         const scoped = String(scope || '').trim();
         const local = String(localKey || '').trim();
         if (!scoped || !local) return local;
+        // Выводимый ключ личной переписки не выбирается и не регистрируется (dm_keys.js).
+        if (this.isDmScope(scoped)) return local;
         // У каналов канонический ключ не выбирается и не регистрируется: он выводится
         // из scope (см. deriveServerChannelKey), одинаков у всех и спорить о нём не с
         // кем. Заявка в реестр здесь только создавала бы гонку с самой собой.
@@ -896,13 +901,18 @@ ZaliMixin(ZaliInterface, class {
     getStoredConversationKey(scope) {
         const key = String(scope || '').trim();
         if (!key) return '';
+        // Личная переписка шифруется только выведенным ключом (dm_keys.js); прежний
+        // случайный остаётся кандидатом на расшифровку истории, но отправлять им нельзя.
+        if (this.isDmScope(key)) return this.derivedDmSendKey(key);
         const stored = this.loadStoredConversationKeys();
         return String(stored[key] || '').trim();
     }
 
     syncNativeConversationKeys(keys = null) {
         if (!this.nativeSupports('setKey')) return;
-        const conversationKeys = keys && typeof keys === 'object' ? keys : this.loadStoredConversationKeys();
+        // Выводимые ключи личных переписок — поверх прежней карты: ключ scope
+        // становится ключом отправки, остальные идут первыми `alt:`-кандидатами.
+        const conversationKeys = this.dmNativeKeyOverlay(keys && typeof keys === 'object' ? keys : this.loadStoredConversationKeys());
         const scope = String(window.__ZALI_ACTIVE_CONVERSATION_SCOPE || this.activeConversationScope || '').trim();
         const key = scope
             ? String(conversationKeys[scope] || '').trim()

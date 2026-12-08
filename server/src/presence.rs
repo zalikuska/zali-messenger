@@ -41,6 +41,8 @@ pub(crate) const IDLE_NOTICE_MINUTES: i64 = 15;
 const AUDIENCE_TTL: Duration = Duration::from_secs(60);
 /// Потолок получателей одной рассылки — как у игрового статуса (activity.rs).
 const MAX_VIEWERS: usize = 2000;
+/// Сколько «был(а) N назад» отдаём одним снимком.
+const MAX_LAST_SEEN: usize = 500;
 
 pub(crate) type AudienceCache = dashmap::DashMap<String, (Instant, Arc<HashSet<String>>)>;
 
@@ -93,15 +95,29 @@ pub(crate) async fn presence_audience(state: &AppState, username: &str) -> Arc<H
     audience
 }
 
+/// Время последнего визита (unix, сек) — `None`, если человек ещё не заходил с
+/// момента появления этой колонки.
+async fn last_seen_of(state: &AppState, username: &str) -> Option<i64> {
+    sqlx::query_scalar::<_, Option<i64>>("SELECT last_seen FROM users WHERE username = ?1")
+        .bind(username)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+}
+
 /// Разослать текущий статус `username` его аудитории, у кого есть сокет.
 pub(crate) async fn publish_presence(state: &Arc<AppState>, username: &str) {
     let online = is_online(state, username);
     let idle = online.then(|| crate::device_activity::user_idle_minutes(state, username));
+    let last_seen = if online { None } else { last_seen_of(state, username).await };
     let payload = json!({
         "type": "user_presence",
         "username": username,
         "online": online,
         "idleMinutes": idle,
+        "lastSeen": last_seen,
     });
     let audience = presence_audience(state, username).await;
     let mut viewers: Vec<&String> = audience
@@ -138,33 +154,69 @@ pub(crate) fn connection_closed(state: &Arc<AppState>, username: &str) {
     }
     let state = Arc::clone(state);
     let username = username.to_string();
+    // Момент, когда закрылся сокет: от него считается «был N назад».
+    let left_at = chrono::Utc::now().timestamp();
     tokio::spawn(async move {
         tokio::time::sleep(OFFLINE_GRACE).await;
         if !is_online(&state, &username) {
+            if let Err(e) = sqlx::query("UPDATE users SET last_seen = ?1 WHERE username = ?2")
+                .bind(left_at)
+                .bind(&username)
+                .execute(&state.db)
+                .await
+            {
+                warn!("presence: last_seen write failed user={} err={}", username, e);
+            }
             publish_presence(&state, &username).await;
         }
     });
 }
 
-/// `GET /api/presence` — кто из тех, кого зритель вправе видеть, сейчас в сети.
-/// Не в сети — нет в ответе.
+/// Время последнего визита для нескольких логинов одним запросом.
+async fn last_seen_map(state: &AppState, names: &[String]) -> serde_json::Map<String, serde_json::Value> {
+    let mut out = serde_json::Map::new();
+    if names.is_empty() {
+        return out;
+    }
+    let list = serde_json::to_string(names).unwrap_or_else(|_| "[]".to_string());
+    match sqlx::query_as::<_, (String, i64)>(
+        "SELECT username, last_seen FROM users
+         WHERE last_seen IS NOT NULL AND username IN (SELECT value FROM json_each(?1))",
+    )
+    .bind(list)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => {
+            for (name, at) in rows {
+                out.insert(name, json!(at));
+            }
+        }
+        Err(e) => warn!("presence: last_seen lookup failed err={}", e),
+    }
+    out
+}
+
+/// `GET /api/presence` — кто из тех, кого зритель вправе видеть, сейчас в сети
+/// (`users`, с минутами простоя), и когда были в последний раз остальные
+/// (`lastSeen`: логин → unix-секунды). Видимость та же — только связанные люди.
 pub(crate) async fn get_presence(
     AuthenticatedUser(viewer): AuthenticatedUser,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let mut online = online_users(&state);
     online.remove(&viewer);
+    let audience = presence_audience(&state, &viewer).await;
     let mut users = serde_json::Map::new();
-    if !online.is_empty() {
-        let audience = presence_audience(&state, &viewer).await;
-        for name in online {
-            if audience.contains(&name) {
-                let idle = crate::device_activity::user_idle_minutes(&state, &name);
-                users.insert(name, json!({ "idleMinutes": idle }));
-            }
-        }
+    for name in online.iter().filter(|name| audience.contains(*name)) {
+        let idle = crate::device_activity::user_idle_minutes(&state, name);
+        users.insert(name.clone(), json!({ "idleMinutes": idle }));
     }
-    Json(json!({ "users": users }))
+    let mut offline: Vec<String> = audience.iter().filter(|name| !online.contains(*name)).cloned().collect();
+    offline.sort();
+    offline.truncate(MAX_LAST_SEEN);
+    let last_seen = last_seen_map(&state, &offline).await;
+    Json(json!({ "users": users, "lastSeen": last_seen }))
 }
 
 #[cfg(test)]

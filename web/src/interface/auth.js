@@ -261,6 +261,7 @@ ZaliMixin(ZaliInterface, class {
         const token = session?.token || null;
         const guest = !!session?.guest || !token;
         this.trace(`applySession username=${username} tokenSet=${!!token} guest=${guest} persist=${persist} syncNative=${syncNative}`);
+        if (!guest) this.startSessionTokenWatch();
 
         if (previousUsername !== username || previousToken !== token) {
             // A deferred cache save scheduled under the OLD account must land now,
@@ -281,6 +282,8 @@ ZaliMixin(ZaliInterface, class {
             // are per-account and the incoming account must judge them for itself.
             this._failedBrowserUnpacks = null;
             this._decodedBrowserMessageIds = null;
+            // Отметки дельты истории (message_send.js) — тоже на аккаунт.
+            this._dmHistorySince = null;
             // Storage keys are per-account, so what the previous account had on disk
             // says nothing about the incoming one — the read path must write its own
             // merge through at least once.
@@ -323,6 +326,8 @@ ZaliMixin(ZaliInterface, class {
                 : {};
             // PWA: байты фото из IndexedDB дозаполняются асинхронно, после первой отрисовки.
             void this.restoreBrowserAttachmentBytes();
+            // macOS: байты — из хранилища оболочки, по одному вложению (AttachmentStore.swift).
+            void this.restoreNativeAttachmentBytes();
             // Кеш, сохранённый до исправления, уже держит дубли записей о звонках
             // (текстом рядом с карточкой) — сводим их один раз при входе.
             for (const arr of Object.values(this.S.chats)) this.collapseCallRecordRows(arr);
@@ -338,14 +343,6 @@ ZaliMixin(ZaliInterface, class {
             this.S.contacts.forEach(contact => this.initChat(contact));
             this.lastNativeConversationKeySignature = '';
             this.syncNativeConversationKeys(this.loadStoredConversationKeys());
-            // Per-account, not per-instance: the sweep's coalescing window belongs to
-            // the account that opened it, so switching users must not make the new
-            // account wait out the previous one's cooldown before publishing its keys.
-            this._lastKeyPublishSweepAt = 0;
-            if (this._keyPublishSweepTrailing) {
-                clearTimeout(this._keyPublishSweepTrailing);
-                this._keyPublishSweepTrailing = null;
-            }
         }
         if (token) {
             this.S.auth.dismissed = true;
@@ -606,7 +603,23 @@ ZaliMixin(ZaliInterface, class {
         });
     }
 
-    async loadContacts() {
+    // Отметка последней загрузки — для догонялки после подключения сокета: она
+    // перечитывала список через ~0,5 с после того, как его загрузил старт
+    // (loadContactsUnlessFresh). Обычные вызовы всегда идут на сервер: после
+    // добавления контакта нужен ответ, начатый ПОСЛЕ него.
+    loadContacts() {
+        const promise = this._loadContactsNow();
+        this._contactsLoad = { promise, startedAt: Date.now() };
+        return promise;
+    }
+
+    loadContactsUnlessFresh(maxAgeMs) {
+        const last = this._contactsLoad;
+        if (last && Date.now() - last.startedAt < maxAgeMs) return last.promise;
+        return this.loadContacts();
+    }
+
+    async _loadContactsNow() {
         try {
             this.trace(`loadContacts start user=${this.myName()} tokenSet=${!!this.S.session?.token}`);
             if (!this.S.session?.token) {
@@ -714,6 +727,9 @@ ZaliMixin(ZaliInterface, class {
                 // без повторного ввода. Дальше vault живёт под секретом из DEK.
                 const account = await this.timeStage('ensureAccountKeys', () => this.ensureAccountKeysForSession(code));
                 const migrateVaultFrom = account.migrateFrom || '';
+                // Флаг «умею выводимые ключи личек» — до того, как собеседники начнут
+                // решать, можно ли нам писать (dm_keys.js).
+                void this.publishDmCapability?.();
                 if (account.code && account.code !== code) {
                     code = account.code;
                     this.S.auth.vaultPassphrase = code;
@@ -761,7 +777,7 @@ ZaliMixin(ZaliInterface, class {
                 // they must not block or starve the loads above.
                 if (!superseded()) {
                     if (code) {
-                        void this.timeStage('syncCloudVaultPackage(bg)', () => this.syncCloudVaultPackage({ passphrase: code, reason }));
+                        void this.timeStage('syncCloudVaultPackage(bg)', () => this.syncCloudVaultPackage({ passphrase: code, reason, daily: true }));
                     } else if (this.isVaultCloudSyncEnabled()) {
                         // No passphrase means the cloud vault is off for this whole
                         // session: syncCloudVaultPackage bails without one and so does
@@ -779,7 +795,6 @@ ZaliMixin(ZaliInterface, class {
                         });
                         this.trace(`postAuthSetup cloud vault disabled reason=${reason} no_passphrase=true`);
                     }
-                    void this.timeStage('retryPublishConversationKeys(bg)', () => this.retryPublishConversationKeys({ reason }));
                 }
             } catch (e) {
                 this.trace(`postAuthSetup failed reason=${reason} run=${runId} error=${e?.message || e}`);
@@ -1409,6 +1424,8 @@ ZaliMixin(ZaliInterface, class {
         // Выход: отложенные повторы чужих сообщений отменяем, blob-ссылки вложений освобождаем.
         this.cancelBrowserMessageRetries();
         this.revokeBrowserAttachmentUrls();
+        // Незаконченное досыпание байтов из хранилища оболочки бросается (restoreNativeAttachmentBytes).
+        this._nativeAtt = null;
         this.S.contacts = [];
         this.S.users = [];
         this.S.current = null;

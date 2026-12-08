@@ -188,8 +188,10 @@ console.log('\n== конверт v4 ==');
 {
     await setupAccount(alice); await setupAccount(bob);
     await registerSigned(alice); await registerSigned(bob);
-    const key = await alice.resolve({ peer: 'bob' });
-    await new Promise(r => setTimeout(r, 200));
+    // Новые ключи личных переписок выводятся (dm_keys.js, check_dm_keys.mjs); v4 остаётся
+    // форматом уже записанных конвертов — проверяем его прямой рассылкой.
+    const key = 'AccountEnvelopeKeyAccountEnvelope';
+    await alice.api.publishConversationKeyEnvelopes({ recipient: 'bob', scope, key, reason: 'test' });
     const rows = accountRows(backend, 'bob');
     record('ключ переписки уходит одним конвертом аккаунту', rows.length >= 1 && JSON.parse(rows[0].encryptedKey).version === 4,
         `rows=${rows.length}`);
@@ -275,8 +277,11 @@ console.log('\n== смешанные клиенты ==');
     const legacy = new Device('dave', b, { label: 'legacy' });
     await modern.register(); await legacy.register();
     await setupAccount(modern); await registerSigned(modern);
-    const key = await modern.resolve({ peer: 'dave' });
-    await new Promise(r => setTimeout(r, 200));
+    modern.api.showToast = () => {}; modern.api.updateAccountKeyNotice = () => {};
+    record('личная переписка с собеседником без ключа аккаунта не начинается — «обновите приложение»',
+        (await modern.resolve({ peer: 'dave' })) === '' && modern.api.dmKeyBlockFor('dave') === 'peer-legacy');
+    const key = 'LegacyDeviceKeyLegacyDeviceKeyLeg';
+    await modern.api.publishConversationKeyEnvelopes({ recipient: 'dave', scope: 'dm:alice:dave', key, reason: 'test' });
     record('собеседнику без ключа аккаунта — конверт на устройство, как раньше',
         b.envelopes.some(e => e.recipient === 'dave' && e.recipientDeviceId === legacy.deviceId) && !accountRows(b, 'dave').length);
     await legacy.syncEnvelopes();

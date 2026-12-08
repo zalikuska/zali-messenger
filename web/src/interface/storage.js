@@ -105,6 +105,9 @@ ZaliMixin(ZaliInterface, class {
         // фото старого аккаунта пережили бы сброс.
         try { window.ZaliAttachmentStore?.destroy?.(); } catch (e) {}
         this.revokeBrowserAttachmentUrls();
+        // Папки с байтами вложений стирает сама оболочка (CLEAR_LOCAL_DATA ниже).
+        this._nativeAtt = null;
+        this._attMigratedPrefix = null;
 
         // Injected at document-start from native storage — already in memory by now.
         try { window.__ZALI_SAVED_KEY = ''; } catch (e) {}
@@ -246,6 +249,9 @@ ZaliMixin(ZaliInterface, class {
 
     loadInjectedMessageCache() {
         try {
+            // Android вставляет копию кеша последнего вошедшего аккаунта один раз на процесс —
+            // после смены аккаунта она чужая (штамп __ZALI_INJECTED_FOR_USER).
+            if (this.injectedMaterialMatchesAccount && !this.injectedMaterialMatchesAccount()) return { chats: {}, serverChats: {} };
             const raw = window.__ZALI_MESSAGE_CACHE;
             if (!raw) return { chats: {}, serverChats: {} };
             const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
@@ -272,10 +278,14 @@ ZaliMixin(ZaliInterface, class {
     scheduleSaveStoredMessageCache(delayMs = 400, touched) {
         this.markMessageCacheTouched(touched);
         if (this._messageCacheSaveTimer) return;
+        // Во время потока истории каждое сохранение пересобирает весь переписанный чат
+        // (сотни сообщений в JSON) — раз в 400 мс это были кадры по 20–30 мс на CPU ×6.
+        // Пока строки идут, сохраняем реже; по окончании потока — обычный отложенный проход.
+        const delay = this._historyStreamDepth > 0 ? Math.max(1500, Number(delayMs) || 0) : Math.max(0, Number(delayMs) || 0);
         this._messageCacheSaveTimer = setTimeout(() => {
             this._messageCacheSaveTimer = null;
             this.flushMessageCacheTouched();
-        }, Math.max(0, Number(delayMs) || 0));
+        }, delay);
     }
 
     markMessageCacheTouched(touched) {
@@ -301,12 +311,17 @@ ZaliMixin(ZaliInterface, class {
     // the last ≤400ms of messages are never lost to a teardown racing the timer. This is
     // always a FULL pass: teardown is rare, and it must not depend on the bookkeeping.
     flushPendingMessageCacheSave() {
-        if (!this._messageCacheSaveTimer) return;
+        if (!this._messageCacheSaveTimer) {
+            // Сохранение уже прошло, но копию в оболочку (macOS) придержали — см.
+            // syncNativeMessageCache: при уходе отдаём последнюю.
+            if (this._nativeCacheStale) this.syncNativeMessageCache({ force: true });
+            return;
+        }
         clearTimeout(this._messageCacheSaveTimer);
         this._messageCacheSaveTimer = null;
         this._cacheTouchAll = false;
         this._cacheTouched = null;
-        this.saveStoredMessageCache();
+        this.saveStoredMessageCache(null, { forceNative: true });
     }
 
     // The persisted shape of an attachment. Deliberately NOT the render shape:
@@ -328,15 +343,15 @@ ZaliMixin(ZaliInterface, class {
     // True when the attachment payloads are safe to leave out of the localStorage
     // copy, because something else on this platform is keeping them.
     //
-    //   macOS  — declares saveMessageCache, so the full payload goes to the
-    //            native cache file (no quota) and loadStoredMessageCache() folds
-    //            it back in.
+    //   macOS/Windows/Android — declare saveMessageCache + attachmentStore: bytes
+    //            go to the shell's per-attachment files (ATTACHMENT_STORE) and come
+    //            back through restoreNativeAttachmentBytes().
     //   browser— the payload is a blob: URL that is already dead on the next page
-    //            load, so persisting it never achieved anything; history is
-    //            repaired by the network resync instead.
-    //   Windows/iOS/Android — no native cache file, so localStorage is the only
-    //            copy there is. Each attachment's bytes live under their own key
-    //            (attachmentStorageKey), written once; the archive itself is text.
+    //            load, so persisting it never achieved anything; bytes live in
+    //            IndexedDB (attachment_store.js).
+    //   iOS (no saveMessageCache) — localStorage is the only copy there is. Each
+    //            attachment's bytes live under their own key (attachmentStorageKey),
+    //            written once; the archive itself is text.
     messageCachePayloadsHeldElsewhere() {
         if (this.nativeSupports('saveMessageCache')) return true;
         return !this.hasNativeBridge();
@@ -412,21 +427,190 @@ ZaliMixin(ZaliInterface, class {
     // сохранённые фото. Возвращает ключи, на которые ссылается чат.
     syncChatAttachmentBytes(sanitized, previousKeys) {
         const keys = new Set();
-        if (this.attachmentBytesStoredApart()) {
+        const native = this.nativeAttachmentStore();
+        if (native || this.attachmentBytesStoredApart()) {
             for (const msg of sanitized) {
                 (msg.attachments || []).forEach((att, index) => {
                     const key = this.attachmentStorageKey(msg, att, index);
                     if (!key) return;
                     keys.add(key);
                     const payload = att?.dataUrl || att?.data_url || '';
-                    if (payload && String(payload).startsWith('data:')) this.storeAttachmentBytes(key, payload);
+                    if (!payload || !String(payload).startsWith('data:')) return;
+                    if (native) this.putNativeAttachment(key, payload);
+                    else this.storeAttachmentBytes(key, payload);
                 });
             }
         }
-        for (const key of previousKeys || []) {
-            if (!keys.has(key)) this.dropStoredAttachment(key);
-        }
+        const gone = [...(previousKeys || [])].filter(key => !keys.has(key));
+        if (native) this.dropNativeAttachments(gone);
+        else gone.forEach(key => this.dropStoredAttachment(key));
         return keys;
+    }
+
+    // Нативные оболочки (macOS, Windows, Android): байты вложений — в хранилище оболочки, по
+    // файлу на вложение (ATTACHMENT_STORE: AttachmentStore.swift, native/attachment_store.rs,
+    // MessageCacheStore.kt), а копия кеша в оболочке — только текст. Раньше на macOS
+    // байты ехали внутри копии кеша: файл дорастал до сотен МБ, и при каждом запуске
+    // оболочка разбирала его и вставляла в страницу до её старта (~3 с на 221 МБ).
+    nativeAttachmentStore() {
+        return this.nativeSupports('attachmentStore');
+    }
+
+    // Что лежит в хранилище оболочки — по аккаунту (ключи с его префиксом). `listed` —
+    // список уже получен; до этого «нет в наборе» значит «не знаем».
+    nativeAttachmentState() {
+        const prefix = this.attachmentStoragePrefix();
+        if (!this._nativeAtt || this._nativeAtt.prefix !== prefix) {
+            this._nativeAtt = { prefix, stored: new Set(), listed: false, running: false, again: false };
+        }
+        return this._nativeAtt;
+    }
+
+    // Ключ оболочки — без префикса аккаунта: аккаунт там — это папка.
+    nativeAttachmentKey(key) {
+        const prefix = this.attachmentStoragePrefix();
+        return key.startsWith(prefix) ? key.slice(prefix.length) : key;
+    }
+
+    // Байты пишутся один раз на ключ: под одним ключом (id#позиция#имя) они не меняются.
+    putNativeAttachment(key, dataUrl) {
+        const state = this.nativeAttachmentState();
+        if (state.stored.has(key)) return;
+        state.stored.add(key);
+        this.postNativeMessage({ type: NativeMessageTypes.ATTACHMENT_STORE, op: 'put', key: this.nativeAttachmentKey(key), dataUrl });
+    }
+
+    dropNativeAttachments(keys) {
+        if (!keys || !keys.length) return;
+        const state = this.nativeAttachmentState();
+        keys.forEach(key => state.stored.delete(key));
+        this.postNativeMessage({ type: NativeMessageTypes.ATTACHMENT_STORE, op: 'drop', keys: keys.map(key => this.nativeAttachmentKey(key)) });
+    }
+
+    // Вложения ленты без байтов: где лежат и какой ключ. Открытый чат — первым, дальше от
+    // мелких к крупным: фото появляются сразу, видео на десятки МБ — последними.
+    attachmentsMissingBytes() {
+        const out = [];
+        const seen = new Set();
+        const servers = this.S.navMode === 'servers';
+        const currentDm = !servers && this.S.current ? String(this.S.current) : '';
+        const currentServer = servers ? String(this.currentServerChatKey?.() || '') : '';
+        for (const store of ['chats', 'serverChats']) {
+            for (const [chatKey, msgs] of Object.entries(this.S[store] || {})) {
+                if (!Array.isArray(msgs)) continue;
+                const current = store === 'chats' ? chatKey === currentDm : chatKey === currentServer;
+                for (const msg of msgs) {
+                    (msg?.attachments || []).forEach((att, index) => {
+                        if (!att || att.dataUrl || att.data_url) return;
+                        const key = this.attachmentStorageKey(msg, att, index);
+                        if (!key || seen.has(key)) return;
+                        seen.add(key);
+                        out.push({ store, chatKey, key, current, size: Number(att.size) || 0 });
+                    });
+                }
+            }
+        }
+        return out.sort((a, b) => (Number(b.current) - Number(a.current)) || (a.size - b.size));
+    }
+
+    // Вставляет байты во все копии вложения в чате (запись могла смениться, пока шёл запрос).
+    fillAttachmentBytes({ store, chatKey, key }, dataUrl) {
+        let filled = 0;
+        for (const msg of this.S[store]?.[chatKey] || []) {
+            (msg?.attachments || []).forEach((att, index) => {
+                if (!att || att.dataUrl || att.data_url) return;
+                if (this.attachmentStorageKey(msg, att, index) !== key) return;
+                att.dataUrl = dataUrl;
+                filled += 1;
+            });
+        }
+        return filled;
+    }
+
+    // Windows и Android до хранилища оболочки держали байты в localStorage, по ключу на
+    // вложение (attachmentStorageKey). Один раз переносим их в оболочку и освобождаем квоту:
+    // без этого фото прошлых сеансов остались бы серыми карточками. Порядок моста сохраняется,
+    // поэтому `list`, отправленный следом, уже видит перенесённые ключи.
+    migrateLocalAttachmentBytes() {
+        const prefix = this.attachmentStoragePrefix();
+        if (this._attMigratedPrefix === prefix) return 0;
+        this._attMigratedPrefix = prefix;
+        const keys = [];
+        try {
+            for (let i = 0; i < localStorage.length; i += 1) {
+                const key = localStorage.key(i);
+                if (key && key.startsWith(prefix)) keys.push(key);
+            }
+        } catch (e) { return 0; }
+        let moved = 0;
+        for (const key of keys) {
+            let raw = null;
+            try { raw = localStorage.getItem(key); } catch (e) { raw = null; }
+            if (raw && raw.startsWith('data:')) {
+                this.putNativeAttachment(key, raw);
+                moved += 1;
+            }
+            try { localStorage.removeItem(key); } catch (e) { /* уже нет */ }
+        }
+        this._attStored = null;
+        if (keys.length) this.trace(`migrateLocalAttachmentBytes moved=${moved} keys=${keys.length}`);
+        return moved;
+    }
+
+    // После загрузки кеша (в нём нет байтов) и после истории: байты из хранилища оболочки,
+    // по одному вложению на запрос — страница не получает сотни МБ одним куском.
+    async restoreNativeAttachmentBytes() {
+        if (!this.nativeAttachmentStore()) return 0;
+        const state = this.nativeAttachmentState();
+        if (state.running) { state.again = true; return 0; }
+        state.running = true;
+        let restored = 0;
+        try {
+            if (!state.listed) {
+                this.migrateLocalAttachmentBytes();
+                const res = await this.requestNativeAction({ type: NativeMessageTypes.ATTACHMENT_STORE, op: 'list' }, 30 * 1000);
+                if (this._nativeAtt !== state) return 0;
+                (Array.isArray(res?.keys) ? res.keys : []).forEach(key => state.stored.add(state.prefix + String(key)));
+                state.listed = true;
+            }
+            do {
+                state.again = false;
+                for (const item of this.attachmentsMissingBytes()) {
+                    if (!state.stored.has(item.key)) continue;
+                    let res = null;
+                    try {
+                        res = await this.requestNativeAction({ type: NativeMessageTypes.ATTACHMENT_STORE, op: 'get', key: this.nativeAttachmentKey(item.key) }, 60 * 1000);
+                    } catch (e) {
+                        // Байтов нет (файл удалён или битый): не спрашивать снова на каждом проходе.
+                        if (this._nativeAtt === state && /Нет байтов/.test(String(e?.message || ''))) state.stored.delete(item.key);
+                        continue;
+                    }
+                    // Выход или смена аккаунта, пока ждали ответа.
+                    if (this._nativeAtt !== state) return restored;
+                    const dataUrl = String(res?.dataUrl || '');
+                    if (!dataUrl.startsWith('data:')) continue;
+                    if (this.fillAttachmentBytes(item, dataUrl)) {
+                        restored += 1;
+                        this.scheduleRenderMessages();
+                    }
+                }
+            } while (state.again);
+        } catch (e) {
+            this.trace(`restoreNativeAttachmentBytes failed reason=${e?.message || e}`);
+        } finally {
+            state.running = false;
+        }
+        if (restored) this.trace(`restoreNativeAttachmentBytes restored=${restored}`);
+        return restored;
+    }
+
+    // Строки истории приходят и после первого прохода (новый чат, догрузка): досыпаем и им.
+    scheduleNativeAttachmentRestore() {
+        if (!this.nativeAttachmentStore() || this._nativeAttRestoreTimer) return;
+        this._nativeAttRestoreTimer = setTimeout(() => {
+            this._nativeAttRestoreTimer = null;
+            void this.restoreNativeAttachmentBytes();
+        }, 0);
     }
 
     // Загрузка: байты из своих ключей — только там, где в архиве их нет (архив
@@ -586,7 +770,7 @@ ZaliMixin(ZaliInterface, class {
     // The change detector stays the PAYLOAD-FREE serialisation: attachment bytes are
     // immutable once received, and a message whose attachments change is a different
     // message with different ids and sizes, which the stripped string does contain.
-    saveStoredMessageCache(dirty = null) {
+    saveStoredMessageCache(dirty = null, { forceNative = false } = {}) {
         const storageKey = this.messageCacheStorageKey();
         if (!this._cacheMemo || this._cacheMemo.key !== storageKey) {
             // First save, or the account changed: nothing in memory is trustworthy for
@@ -623,6 +807,7 @@ ZaliMixin(ZaliInterface, class {
                     frag: JSON.stringify(this.stripChatPayloads(sanitized)),
                     fragFull: null,
                     attKeys,
+                    attSig: this.messageCacheAttachmentItems(sanitized),
                 });
                 changed = true;
             }
@@ -646,6 +831,18 @@ ZaliMixin(ZaliInterface, class {
                 if (!referenced.has(attKey)) this.dropStoredAttachment(attKey);
             }
         }
+        // macOS: то же для хранилища оболочки — только ключи из полученного списка, на
+        // которые не ссылается ни один чат; чужих и неизвестных ключей запрос не касается.
+        if (full && this.nativeAttachmentStore() && memo.chats.size + memo.serverChats.size > 0) {
+            const state = this.nativeAttachmentState();
+            if (state.listed) {
+                const referenced = new Set();
+                for (const store of ['chats', 'serverChats']) {
+                    for (const entry of memo[store].values()) for (const attKey of entry.attKeys) referenced.add(attKey);
+                }
+                this.dropNativeAttachments([...state.stored].filter(key => !referenced.has(key)));
+            }
+        }
         // Браузер/PWA: байты лежат в IndexedDB, и блок выше их не видит. Ссылки берём из
         // тех же сообщений, что восстанавливает restoreBrowserAttachmentBytes (entry.msgs).
         if (full && !this.hasNativeBridge() && window.ZaliAttachmentStore && memo.chats.size + memo.serverChats.size > 0) {
@@ -664,21 +861,7 @@ ZaliMixin(ZaliInterface, class {
         // are both still right.
         if (!changed) return;
 
-        const compose = (store, pick) => `{${Object.keys(sources[store])
-            .map(key => `${JSON.stringify(key)}:${pick(this._cacheMemo[store].get(key))}`)
-            .join(',')}}`;
-        const lite = `{"chats":${compose('chats', e => e.frag)},"serverChats":${compose('serverChats', e => e.frag)}}`;
-        const fullOf = (e) => {
-            if (e.fragFull === null) e.fragFull = JSON.stringify(e.sanitized);
-            return e.fragFull;
-        };
-        let fullJson = null;
-        const getFullJson = () => {
-            if (fullJson === null) {
-                fullJson = `{"chats":${compose('chats', fullOf)},"serverChats":${compose('serverChats', fullOf)}}`;
-            }
-            return fullJson;
-        };
+        const lite = this.composeMessageCacheJson(e => e.frag);
 
         // The object, not a string: loadInjectedMessageCache() accepts either, and the
         // object is assembled from the memo in O(chats), not O(messages).
@@ -691,15 +874,108 @@ ZaliMixin(ZaliInterface, class {
         if (unchanged) return;
 
         this.writeMessageCacheToStorage(storageKey, lite);
-        if (this.nativeSupports('saveMessageCache')) {
-            // A string, not the object: the bridge copies one string instead of walking
-            // the whole archive graph on the main thread (see WebView.swift).
-            this.postNativeMessage({
-                type: NativeMessageTypes.SAVE_MESSAGE_CACHE,
-                cache: getFullJson(),
-            });
+        this.syncNativeMessageCache({ force: forceNative });
+    }
+
+    // JSON всего кеша из мемо: `pick` — облегчённый (frag) или полный кусок чата.
+    composeMessageCacheJson(pick) {
+        const memo = this._cacheMemo;
+        const sources = { chats: this.S.chats || {}, serverChats: this.S.serverChats || {} };
+        const compose = (store) => `{${Object.keys(sources[store])
+            .filter(key => memo[store].has(key))
+            .map(key => `${JSON.stringify(key)}:${pick(memo[store].get(key))}`)
+            .join(',')}}`;
+        return `{"chats":${compose('chats')},"serverChats":${compose('serverChats')}}`;
+    }
+
+    // Вложения с байтами в виде строк `id#позиция#имя#длина` — по ним видно, изменился
+    // ли набор байтов, ради которых и существует копия кеша в оболочке.
+    messageCacheAttachmentItems(messages) {
+        const items = [];
+        for (const msg of messages || []) {
+            const attachments = msg?.attachments || [];
+            for (let index = 0; index < attachments.length; index += 1) {
+                const payload = attachments[index]?.dataUrl || attachments[index]?.data_url || '';
+                if (!payload) continue;
+                items.push(`${String(msg.id || msg.clientId || '')}#${index}#${String(attachments[index].name || '')}#${payload.length}`);
+            }
+        }
+        return items;
+    }
+
+    messageCacheAttachmentSignature(itemLists) {
+        return itemLists.flat().sort().join('|');
+    }
+
+    // Копия кеша в оболочке (macOS, файл без квоты) — полный JSON с байтами вложений,
+    // десятки МБ одной строкой через мост: её копирует и процесс страницы, и главный
+    // поток приложения. Нужна она ради байтов вложений (localStorage держит кеш без
+    // них и при загрузке главнее — restoreAttachmentPayloads досыпает байты по id) и
+    // как запасная копия. Поэтому отдаём её, только когда изменился набор вложений,
+    // иначе — не чаще NATIVE_MESSAGE_CACHE_REFRESH_MS и при уходе со страницы.
+    // Раньше она уходила на каждое сохранение, а при запуске — на каждую из 15–17
+    // пачек истории от оболочки.
+    syncNativeMessageCache({ force = false } = {}) {
+        if (!this.nativeSupports('saveMessageCache')) return;
+        const memo = this._cacheMemo;
+        if (!memo) return;
+        if (this.nativeAttachmentStore()) {
+            // Байты — в хранилище вложений, копии кеша хватает текста: строка небольшая,
+            // но на каждое сохранение её всё равно не гоняем.
+            const now = Date.now();
+            const fresh = this._nativeCacheSigKey === memo.key
+                && now - (this._nativeCachePostedAt || 0) < ZaliInterface.NATIVE_MESSAGE_CACHE_REFRESH_MS;
+            if (!force && fresh) {
+                this._nativeCacheStale = true;
+                return;
+            }
+            this.postNativeMessage({ type: NativeMessageTypes.SAVE_MESSAGE_CACHE, cache: this.composeMessageCacheJson(e => e.frag) });
+            this._nativeCacheSigKey = memo.key;
+            this._nativeCachePostedAt = now;
+            this._nativeCacheStale = false;
+            return;
+        }
+        const sig = this.messageCacheAttachmentSignature(
+            ['chats', 'serverChats'].flatMap(store => [...memo[store].values()].map(e => e.attSig || [])),
+        );
+        const now = Date.now();
+        if (this._nativeCacheSigKey !== memo.key) {
+            // Первый аккаунт сеанса — оболочка вставила его копию в страницу, с ней и
+            // сверяемся. После смены аккаунта копии под рукой нет: первая правка уйдёт.
+            this._nativeCacheAttSig = this._nativeCacheSigKey === undefined ? this.injectedMessageCacheAttachmentSignature() : null;
+            this._nativeCacheSigKey = memo.key;
+            this._nativeCachePostedAt = now;
+        }
+        const fresh = now - (this._nativeCachePostedAt || 0) < ZaliInterface.NATIVE_MESSAGE_CACHE_REFRESH_MS;
+        if (!force && sig === this._nativeCacheAttSig && fresh) {
+            this._nativeCacheStale = true;
+            return;
+        }
+        const fullJson = this.composeMessageCacheJson((e) => {
+            if (e.fragFull === null) e.fragFull = JSON.stringify(e.sanitized);
+            return e.fragFull;
+        });
+        // A string, not the object: the bridge copies one string instead of walking
+        // the whole archive graph on the main thread (see WebView.swift).
+        this.postNativeMessage({ type: NativeMessageTypes.SAVE_MESSAGE_CACHE, cache: fullJson });
+        this._nativeCacheAttSig = sig;
+        this._nativeCachePostedAt = now;
+        this._nativeCacheStale = false;
+    }
+
+    injectedMessageCacheAttachmentSignature() {
+        try {
+            const injected = this.loadInjectedMessageCache();
+            return this.messageCacheAttachmentSignature(
+                [injected.chats, injected.serverChats].flatMap(store => Object.values(store || {}).map(msgs => this.messageCacheAttachmentItems(msgs))),
+            );
+        } catch (e) {
+            return null;
         }
     }
+
+    // Копия в оболочке без новых вложений обновляется не чаще раза в минуту.
+    static get NATIVE_MESSAGE_CACHE_REFRESH_MS() { return 60 * 1000; }
 
     // The payload-free copy of one chat's sanitized messages.
     stripChatPayloads(messages) {
@@ -788,7 +1064,9 @@ ZaliMixin(ZaliInterface, class {
             return true;
         }
 
-        this.S.chats = normalized;
+        // Раскладка та же — массивы НЕ подменяем: мемо сохранения кеша сверяет чаты по
+        // ссылке (`hit.msgs === msgs`), и новые массивы на каждый вызов (а он идёт из
+        // каждого loadHistory) превращали любое точечное сохранение в полный проход.
         return changed;
     }
 
@@ -872,6 +1150,8 @@ ZaliMixin(ZaliInterface, class {
             if (scope) {
                 const scoped = this.getStoredConversationKey(scope);
                 if (scoped) return scoped;
+                // Личная переписка без выведенного ключа — ключа нет, а не «какой-нибудь».
+                if (this.isDmScope?.(scope)) return '';
             }
             // No fallback to the legacy unsuffixed 'zali_crypto_key_v2' key — see the
             // comment in loadStoredMessageCache() for why: it would hand a brand-new
