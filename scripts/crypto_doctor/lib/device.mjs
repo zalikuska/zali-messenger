@@ -3,7 +3,7 @@
 // the shared SimBackend at the `apiFetch` seam.
 //
 // Everything below that seam is production code: scope canonicalisation, the
-// registry claim/promote/reconcile dance, ECDH envelope sealing and opening, the
+// ECDH envelope sealing and opening, the
 // write lock, the candidate pool. WebCrypto is Node's real implementation, so the
 // crypto is genuinely exercised rather than stubbed.
 import { loadZaliInterface } from '../../voice_doctor/lib/load_interface.mjs';

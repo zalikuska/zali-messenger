@@ -28,7 +28,8 @@ pub struct MessageContent {
     #[serde(default)]
     pub attachments: Vec<AttachmentContent>,
     /// Optional structured payload for messages that are not plain chat text —
-    /// currently call records. Deliberately an opaque, encrypted JSON string: only
+    /// currently call records. Deliberately an opaque JSON string (protected by the
+    /// archive, see `crypto::seal_message_field`): only
     /// the UI interprets it, so restating the same shape in Rust, Swift and JS
     /// would only create three places for it to drift apart.
     ///
@@ -38,7 +39,7 @@ pub struct MessageContent {
     /// sender also puts a human-readable summary in `text`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<String>,
-    /// Opaque encrypted JSON describing the message this one replies to:
+    /// Opaque JSON (inside the encrypted archive) describing the message this one replies to:
     /// `{"id","sender","text","attachmentCount"}`. Same treatment as `call`
     /// above, and for the same reasons — the UI is the only thing that reads
     /// it, and it is exactly as sensitive as the body, since it *contains* a
@@ -109,7 +110,7 @@ impl ZaliModule for ZaliNet {
                 let mut archive_files = Vec::new();
                 let mut attachment_meta = Vec::new();
 
-                let encrypted_payload = crate::crypto::encrypt_message_text(text, key)?;
+                let text_field = crate::crypto::seal_message_field(text, key)?;
 
                 if let Some(items) = args["attachments"].as_array() {
                     for item in items {
@@ -168,16 +169,16 @@ impl ZaliModule for ZaliNet {
 
                 let content = MessageContent {
                     sender: sender.to_string(),
-                    text: encrypted_payload,
+                    text: text_field,
                     timestamp: now_unix_secs(),
                     key_version,
                     attachments: attachment_meta,
                     call: match args["call"].as_str().map(str::trim).filter(|v| !v.is_empty()) {
-                        Some(value) => Some(crate::crypto::encrypt_message_text(value, key)?),
+                        Some(value) => Some(crate::crypto::seal_message_field(value, key)?),
                         None => None,
                     },
                     reply: match args["reply"].as_str().map(str::trim).filter(|v| !v.is_empty()) {
-                        Some(value) => Some(crate::crypto::encrypt_message_text(value, key)?),
+                        Some(value) => Some(crate::crypto::seal_message_field(value, key)?),
                         None => None,
                     },
                 };
@@ -301,16 +302,16 @@ pub fn pack_message_bytes(
         return Err("Missing key parameter".to_string());
     }
 
-    let encrypted_payload = crate::crypto::encrypt_message_text(text, key)?;
-    // Encrypted with the same routine as the body: it names both participants and
-    // when they talked, which is exactly as sensitive as the message text.
-    let encrypted_call = match call.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(value) => Some(crate::crypto::encrypt_message_text(value, key)?),
+    let text_field = crate::crypto::seal_message_field(text, key)?;
+    // Same treatment as the body (`seal_message_field`): it names both participants
+    // and when they talked, and is protected by the archive exactly like the text.
+    let call_field = match call.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => Some(crate::crypto::seal_message_field(value, key)?),
         None => None,
     };
     // Likewise — a reply quote embeds a verbatim copy of another message.
-    let encrypted_reply = match reply.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(value) => Some(crate::crypto::encrypt_message_text(value, key)?),
+    let reply_field = match reply.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => Some(crate::crypto::seal_message_field(value, key)?),
         None => None,
     };
 
@@ -327,7 +328,7 @@ pub fn pack_message_bytes(
 
     let content = MessageContent {
         sender: sender.to_string(),
-        text: encrypted_payload,
+        text: text_field,
         timestamp: now_unix_secs(),
         key_version: if key_version > 0 {
             key_version
@@ -335,8 +336,8 @@ pub fn pack_message_bytes(
             default_pack_key_version()
         },
         attachments: attachment_meta,
-        call: encrypted_call,
-        reply: encrypted_reply,
+        call: call_field,
+        reply: reply_field,
     };
 
     let json = serde_json::to_string(&content).map_err(|e| e.to_string())?;
@@ -888,5 +889,71 @@ mod tests {
             .unwrap();
         assert_eq!(unpacked["sender"].as_str(), Some("Zalikus"));
         assert_eq!(unpacked["text"].as_str(), Some("cross-api"));
+    }
+
+    /// Reads `message.json` straight out of an archive, bypassing field decryption.
+    fn raw_message_json(archive: &[u8], key: &str) -> Value {
+        let files = ZaliSession::new(Some(key), Some(b"ZALIMSSG"))
+            .extract_all_bytes(archive)
+            .unwrap();
+        let (_, bytes) = files.into_iter().find(|(n, _)| n == "message.json").unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn fields_ride_inside_the_archive_without_a_second_encryption() {
+        let key = "k-plain";
+        let archive = pack_message_bytes(
+            "Zalikus",
+            "привет 🔐",
+            key,
+            2,
+            vec![],
+            Some(r#"{"kind":"call"}"#),
+            Some(r#"{"id":"1","text":"q"}"#),
+        )
+        .unwrap();
+        let raw = raw_message_json(&archive, key);
+        assert_eq!(raw["text"].as_str(), Some("привет 🔐"));
+        assert_eq!(raw["call"].as_str(), Some(r#"{"kind":"call"}"#));
+        assert_eq!(raw["reply"].as_str(), Some(r#"{"id":"1","text":"q"}"#));
+        let unpacked = unpack_message_bytes(&archive, key).unwrap();
+        assert_eq!(unpacked.text, "привет 🔐");
+        assert_eq!(unpacked.call.as_deref(), Some(r#"{"kind":"call"}"#));
+        assert_eq!(unpacked.reply.as_deref(), Some(r#"{"id":"1","text":"q"}"#));
+    }
+
+    #[test]
+    fn values_the_reader_would_misread_are_still_encrypted() {
+        // Старый (и текущий) читатель принимает `ZALIENC…` за шифротекст и делает
+        // `trim` — такие значения по-прежнему едут зашифрованными и не искажаются.
+        let key = "k-edge";
+        for text in ["ZALIENCv3:1:2:3:4", "ZALIENC:abc:def", "  отступ", "хвост\n"] {
+            let archive = pack_message_bytes("a", text, key, 2, vec![], None, None).unwrap();
+            let raw = raw_message_json(&archive, key);
+            assert!(raw["text"].as_str().unwrap().starts_with("ZALIENCv3:"), "{text:?}");
+            assert_eq!(unpack_message_bytes(&archive, key).unwrap().text, text);
+        }
+    }
+
+    #[test]
+    fn archives_with_the_old_inner_layer_still_open() {
+        let key = "k-old";
+        let content = MessageContent {
+            sender: "old".to_string(),
+            text: crate::crypto::encrypt_message_text("старое", key).unwrap(),
+            timestamp: 1,
+            key_version: 2,
+            attachments: vec![],
+            call: None,
+            reply: Some(crate::crypto::encrypt_message_text("цитата", key).unwrap()),
+        };
+        let json = serde_json::to_string(&content).unwrap();
+        let archive = ZaliSession::new(Some(key), Some(b"ZALIMSSG"))
+            .create_archive_bytes(vec![("message.json".to_string(), json.into_bytes())])
+            .unwrap();
+        let unpacked = unpack_message_bytes(&archive, key).unwrap();
+        assert_eq!(unpacked.text, "старое");
+        assert_eq!(unpacked.reply.as_deref(), Some("цитата"));
     }
 }

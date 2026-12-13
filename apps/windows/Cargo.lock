@@ -6640,7 +6640,6 @@ dependencies = [
  "base64 0.22.1",
  "dfn3_rs",
  "getrandom 0.2.17",
- "hmac 0.12.1",
  "js-sys",
  "pbkdf2",
  "rand 0.8.6",
@@ -6650,13 +6649,12 @@ dependencies = [
  "socket2 0.6.3",
  "sonora",
  "str0m",
- "subtle",
  "zali_sdk",
 ]
 
 [[package]]
 name = "zali_messenger_win"
-version = "0.2.107"
+version = "0.2.108"
 dependencies = [
  "base64 0.22.1",
  "block",

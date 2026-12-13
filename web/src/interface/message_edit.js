@@ -288,7 +288,7 @@ ZaliMixin(ZaliInterface, class {
             serverId: found.msg.serverId || null,
             channelId: found.msg.channelId || null,
             reason: 'submitMessageEdit',
-        }) || this.loadStoredCryptoKey();
+        });
         const editPeer = isServers ? null : (found.msg.sender === this.myName() ? found.msg.receiver : found.msg.sender);
         const isDmEdit = !isServers && this.isDmScope(this.conversationScopeKey(editPeer));
         if (!cryptoKey) {
@@ -382,6 +382,35 @@ ZaliMixin(ZaliInterface, class {
                 ...list[found.index],
                 editRev: Number(list[found.index].editRev || 0) + 1,
             };
+        }
+        // Браузер перечитывает именно это сообщение, а не историю. Догонка лички
+        // просит только строки не старше последней виденной (`since`, отбор по
+        // времени СОЗДАНИЯ), и правленое старое сообщение в неё не попадало:
+        // собеседник видел текст «до правки» до перезагрузки — и в открытом чате,
+        // и в том, который откроет позже. Событие несёт всё, что нужно для
+        // распаковки (server/src/messages.rs, broadcast_message_edited_event);
+        // новое имя архива не даёт взять текст из сохранённого кеша.
+        if (!this.hasNativeBridge()) {
+            const msg = list?.[found.index] || found.msg;
+            const filename = String(payload.filename || '').trim();
+            const sender = String(payload.sender || msg.sender || msg.from || '').trim();
+            const receiver = String(payload.receiver || msg.receiver || '').trim();
+            if (filename && sender && receiver) {
+                void this.handleIncomingBrowserMessage({
+                    id: messageId,
+                    clientId: msg.clientId || '',
+                    sender,
+                    receiver,
+                    filename,
+                    keyVersion: payload.keyVersion ?? payload.key_version ?? msg.keyVersion,
+                    server_id: payload.serverId || payload.server_id || null,
+                    channel_id: payload.channelId || payload.channel_id || null,
+                    timestamp: msg.timestamp,
+                    reactions: msg.reactions || [],
+                    myReactions: msg.myReactions || [],
+                });
+                return;
+            }
         }
         // syncActiveConversation only ever refreshes whatever is on screen, so
         // there is nothing to do for an edit in a conversation the user is not

@@ -19,11 +19,25 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 const MAGIC: &[u8; 8] = b"ZALIARCH";
+/// Версия 1: ключ архива — PBKDF2-SHA256 (210 000 итераций) от пароля.
 const PROTOCOL_VERSION: u8 = 1;
+/// Версия 2: тот же формат, но ключ — HKDF-SHA256 (`kdf::hkdf_key`). Пишется только
+/// для ключей, которые сгенерировало приложение (`kdf::is_generated_key`): растягивать
+/// 256-битный случайный или выводимый ключ незачем, а PBKDF2 стоил ~20–35 мс на
+/// каждый вывод (в WASM и на телефонах — больше) и на каждый неподошедший кандидат.
+/// Любой другой пароль (сторонний SDK, очень старый клиент) по-прежнему идёт версией 1.
+const PROTOCOL_VERSION_HKDF: u8 = 2;
+/// Пишет ли упаковщик версию 2 по умолчанию. Читают её все клиенты начиная с той
+/// сборки, где появилось это поле; писать её можно только после того, как такие
+/// клиенты разошлись (иначе старый клиент ответит VersionMismatch). Порядок
+/// выкатки — как у окна конвертов v2: сначала читатели, потом писатели.
+pub const WRITE_HKDF_ARCHIVES: bool = false;
 const CHUNK_SIZE: usize = 1024 * 1024;
 const PBKDF2_ITERS: u32 = 210_000;
 /// Назначение соли архива в kdf.rs: у текста внутри архива своя (тот же пароль).
 const ARCHIVE_SALT_DOMAIN: &str = "zali-archive-v1";
+/// HKDF info архива версии 2.
+const ARCHIVE_HKDF_INFO: &[u8] = b"zali-archive-v2";
 
 pub mod kdf;
 
@@ -51,6 +65,7 @@ pub type ArchiveInventory = ([u8; 8], Vec<(String, u64)>);
 pub struct ZaliSession {
     password: Option<String>,
     magic: [u8; 8],
+    hkdf_writes: bool,
 }
 
 impl ZaliSession {
@@ -61,6 +76,45 @@ impl ZaliSession {
         Self {
             password: password.map(|s| s.to_string()),
             magic: magic.copied().unwrap_or(*MAGIC),
+            hkdf_writes: WRITE_HKDF_ARCHIVES,
+        }
+    }
+
+    /// Писать ли версию 2 (HKDF) для сгенерированных ключей — вместо `WRITE_HKDF_ARCHIVES`.
+    pub fn with_hkdf_writes(mut self, enabled: bool) -> Self {
+        self.hkdf_writes = enabled;
+        self
+    }
+
+    /// Версия, которую запишет упаковщик.
+    fn write_version(&self) -> u8 {
+        match &self.password {
+            Some(pwd) if self.hkdf_writes && kdf::is_generated_key(pwd) => PROTOCOL_VERSION_HKDF,
+            _ => PROTOCOL_VERSION,
+        }
+    }
+
+    /// Соль и ключ для упаковщика.
+    fn writer_key(version: u8, pwd: &str) -> ([u8; 16], [u8; 32]) {
+        if version == PROTOCOL_VERSION_HKDF {
+            // HKDF дёшев — соль случайная на каждый архив, кэш не нужен.
+            let mut salt = [0u8; 16];
+            rand::thread_rng().fill_bytes(&mut salt);
+            (salt, kdf::hkdf_key(pwd, &salt, ARCHIVE_HKDF_INFO))
+        } else {
+            // Соль одна на пароль до конца процесса — PBKDF2 выводится один раз
+            // (kdf.rs). Nonce по-прежнему случайный на каждый архив.
+            let salt = kdf::writer_salt(ARCHIVE_SALT_DOMAIN, pwd);
+            (salt, kdf::derive_key(pwd, &salt, PBKDF2_ITERS))
+        }
+    }
+
+    /// Ключ для распаковщика по версии из заголовка.
+    fn reader_key(version: u8, pwd: &str, salt: &[u8; 16]) -> [u8; 32] {
+        if version == PROTOCOL_VERSION_HKDF {
+            kdf::hkdf_key(pwd, salt, ARCHIVE_HKDF_INFO)
+        } else {
+            kdf::derive_key(pwd, salt, PBKDF2_ITERS)
         }
     }
 
@@ -92,7 +146,8 @@ impl ZaliSession {
     ) -> Result<Vec<u8>, ZaliError> {
         let mut out = Vec::new();
         out.write_all(&self.magic)?;
-        out.write_u8(PROTOCOL_VERSION)?;
+        let version = self.write_version();
+        out.write_u8(version)?;
 
         let write_str = |buf: &mut Vec<u8>, s: &str| -> io::Result<()> {
             let len = s.len().min(255) as u8;
@@ -112,13 +167,11 @@ impl ZaliSession {
         let mut key = [0u8; 32];
         let mut base_nonce = [0u8; 12];
         if let Some(pwd) = &self.password {
-            // Соль одна на пароль до конца процесса — ключ выводится один раз
-            // (kdf.rs). Nonce по-прежнему случайный на каждый архив.
-            let salt = kdf::writer_salt(ARCHIVE_SALT_DOMAIN, pwd);
+            let (salt, derived) = Self::writer_key(version, pwd);
             out.write_all(&salt)?;
             rand::thread_rng().fill_bytes(&mut base_nonce);
             out.write_all(&base_nonce)?;
-            key = kdf::derive_key(pwd, &salt, PBKDF2_ITERS);
+            key = derived;
         }
 
         let mut chunk_idx: u32 = 1;
@@ -166,7 +219,7 @@ impl ZaliSession {
             return Err(ZaliError::FormatMismatch);
         }
         let version = cur.read_u8()?;
-        if version != PROTOCOL_VERSION {
+        if version != PROTOCOL_VERSION && version != PROTOCOL_VERSION_HKDF {
             return Err(ZaliError::VersionMismatch);
         }
 
@@ -202,7 +255,7 @@ impl ZaliSession {
             let mut salt = [0u8; 16];
             cur.read_exact(&mut salt)?;
             cur.read_exact(&mut base_nonce)?;
-            key = kdf::derive_key(pwd, &salt, PBKDF2_ITERS);
+            key = Self::reader_key(version, pwd, &salt);
         }
 
         let mut chunk_idx: u32 = 1;
@@ -287,7 +340,7 @@ impl ZaliSession {
         if found_mag != self.magic {
             return Err(ZaliError::FormatMismatch);
         }
-        if in_file.read_u8()? != PROTOCOL_VERSION {
+        if !matches!(in_file.read_u8()?, PROTOCOL_VERSION | PROTOCOL_VERSION_HKDF) {
             return Err(ZaliError::VersionMismatch);
         }
 
@@ -332,7 +385,8 @@ impl ZaliSession {
     ) -> Result<(), ZaliError> {
         let mut out = File::create(output)?;
         out.write_all(&self.magic)?;
-        out.write_u8(PROTOCOL_VERSION)?;
+        let version = self.write_version();
+        out.write_u8(version)?;
 
         let write_str = |f: &mut File, s: &str| -> io::Result<()> {
             let len = s.len().min(255) as u8;
@@ -356,13 +410,11 @@ impl ZaliSession {
         let mut key = [0u8; 32];
         let mut base_nonce = [0u8; 12];
         if let Some(pwd) = &self.password {
-            // Соль одна на пароль до конца процесса — ключ выводится один раз
-            // (kdf.rs). Nonce по-прежнему случайный на каждый архив.
-            let salt = kdf::writer_salt(ARCHIVE_SALT_DOMAIN, pwd);
+            let (salt, derived) = Self::writer_key(version, pwd);
             out.write_all(&salt)?;
             rand::thread_rng().fill_bytes(&mut base_nonce);
             out.write_all(&base_nonce)?;
-            key = kdf::derive_key(pwd, &salt, PBKDF2_ITERS);
+            key = derived;
         }
 
         let mut chunk_idx: u32 = 1;
@@ -420,7 +472,7 @@ impl ZaliSession {
             return Err(ZaliError::FormatMismatch);
         }
         let version = in_file.read_u8()?;
-        if version != PROTOCOL_VERSION {
+        if version != PROTOCOL_VERSION && version != PROTOCOL_VERSION_HKDF {
             return Err(ZaliError::VersionMismatch);
         }
 
@@ -456,7 +508,7 @@ impl ZaliSession {
             let mut salt = [0u8; 16];
             in_file.read_exact(&mut salt)?;
             in_file.read_exact(&mut base_nonce)?;
-            key = kdf::derive_key(pwd, &salt, PBKDF2_ITERS);
+            key = Self::reader_key(version, pwd, &salt);
         }
 
         let out_base = PathBuf::from(output_dir);
@@ -555,5 +607,84 @@ impl ZaliSession {
             progress((i + 1) as f64 / count as f64, &name);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod format_v2_tests {
+    use super::*;
+
+    /// base64url(SHA-256("")) — форма любого ключа, который генерирует приложение.
+    const GENERATED: &str = "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU";
+
+    fn pack(session: &ZaliSession) -> Vec<u8> {
+        session
+            .create_archive_bytes(vec![("message.json".to_string(), b"{\"t\":1}".to_vec())])
+            .unwrap()
+    }
+
+    #[test]
+    fn default_writer_still_writes_version_1() {
+        // Пока WRITE_HKDF_ARCHIVES выключен, старые клиенты читают всё, что мы пишем.
+        let bytes = pack(&ZaliSession::new(Some(GENERATED), None));
+        assert_eq!(bytes[8], PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn hkdf_archive_round_trips_and_needs_the_right_key() {
+        let writer = ZaliSession::new(Some(GENERATED), None).with_hkdf_writes(true);
+        let bytes = pack(&writer);
+        assert_eq!(bytes[8], PROTOCOL_VERSION_HKDF);
+        let files = ZaliSession::new(Some(GENERATED), None).extract_all_bytes(&bytes).unwrap();
+        assert_eq!(files[0].1, b"{\"t\":1}");
+        let other = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert!(ZaliSession::new(Some(other), None).extract_all_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn hkdf_archives_get_a_fresh_salt_each_time() {
+        let writer = ZaliSession::new(Some(GENERATED), None).with_hkdf_writes(true);
+        let (a, b) = (pack(&writer), pack(&writer));
+        // magic(8) + ver(1) + "ZALI"(5) + "messenger"(10) + flags(1) + count(4) = 29
+        assert_ne!(a[29..45], b[29..45]);
+    }
+
+    #[test]
+    fn a_human_typed_key_stays_on_pbkdf2() {
+        let bytes = pack(&ZaliSession::new(Some("мой пароль"), None).with_hkdf_writes(true));
+        assert_eq!(bytes[8], PROTOCOL_VERSION);
+        let files = ZaliSession::new(Some("мой пароль"), None).extract_all_bytes(&bytes).unwrap();
+        assert_eq!(files[0].1, b"{\"t\":1}");
+    }
+
+    #[test]
+    fn version_byte_flipped_by_an_attacker_only_fails_authentication() {
+        let mut bytes = pack(&ZaliSession::new(Some(GENERATED), None).with_hkdf_writes(true));
+        bytes[8] = PROTOCOL_VERSION;
+        assert!(matches!(
+            ZaliSession::new(Some(GENERATED), None).extract_all_bytes(&bytes),
+            Err(ZaliError::AuthFailed) | Err(ZaliError::Crypto(_))
+        ));
+    }
+
+    #[test]
+    fn path_api_reads_and_writes_version_2_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.txt");
+        std::fs::write(&src, b"hello").unwrap();
+        let archive = dir.path().join("a.zali");
+        let out = dir.path().join("out");
+        ZaliSession::new(Some(GENERATED), None)
+            .with_hkdf_writes(true)
+            .create_archive(
+                vec![(src.to_string_lossy().into_owned(), "a.txt".to_string())],
+                &archive.to_string_lossy(),
+            )
+            .unwrap();
+        assert_eq!(std::fs::read(&archive).unwrap()[8], PROTOCOL_VERSION_HKDF);
+        let reader = ZaliSession::new(Some(GENERATED), None);
+        assert_eq!(reader.inspect_archive(&archive.to_string_lossy()).unwrap().1.len(), 1);
+        reader.extract_all(&archive.to_string_lossy(), &out.to_string_lossy()).unwrap();
+        assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"hello");
     }
 }

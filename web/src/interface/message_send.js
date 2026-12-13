@@ -152,7 +152,10 @@ ZaliMixin(ZaliInterface, class {
                 await this.syncCloudVaultPackage({ passphrase: recoveredVaultPassphrase, reason: 'sendInputMessage' });
             }
         }
-        const effectiveCryptoKey = cryptoKey || this.loadStoredCryptoKey();
+        // Только ключ, разрешённый для ЭТОЙ переписки. Прежний запасной путь
+        // `|| loadStoredCryptoKey()` мог вернуть ключ другой, ранее открытой переписки
+        // (или ключ, вписанный когда-то вручную в настройках — поле убрано).
+        const effectiveCryptoKey = cryptoKey;
         if (!effectiveCryptoKey) {
             this.trace(`sendInputMessage missingKey clientId=${clientId}`);
             this.addLogEntry({ type: 'ERROR', msg: 'Для отправки сообщения нужен E2E-ключ', ts: new Date().toLocaleTimeString() });

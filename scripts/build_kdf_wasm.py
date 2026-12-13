@@ -31,10 +31,28 @@ def render(data: bytes) -> str:
     )
 
 
+def reproducible_env() -> dict:
+    """Пути машины не должны попадать в модуль.
+
+    В wasm попадают пути исходников зависимостей (строки мест паники): на Mac
+    `/Users/<имя>/.cargo/registry/…`, в CI `/home/runner/.cargo/…`. Из-за этого тот же
+    rustc давал разные байты локально и в CI, и `--check` падал на верном коммите (так
+    0.2b107 уронил crypto-doctor). Переписываем оба корня на постоянные.
+    """
+    cargo_home = os.path.abspath(os.environ.get("CARGO_HOME") or os.path.expanduser("~/.cargo"))
+    flags = [
+        f"--remap-path-prefix={cargo_home}=/cargo",
+        f"--remap-path-prefix={ROOT}=/zali",
+    ]
+    env = dict(os.environ)
+    env["RUSTFLAGS"] = " ".join(filter(None, [env.get("RUSTFLAGS", ""), *flags]))
+    return env
+
+
 def main() -> int:
     subprocess.run(
         ["cargo", "build", "--release", "--target", "wasm32-unknown-unknown"],
-        cwd=CRATE, check=True,
+        cwd=CRATE, check=True, env=reproducible_env(),
     )
     with open(WASM, "rb") as f:
         data_of_build = f.read()

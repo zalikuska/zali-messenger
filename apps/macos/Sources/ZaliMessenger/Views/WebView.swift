@@ -1265,7 +1265,6 @@ struct WebView {
             let script = """
             (function () {
                 try {
-                    const input = document.getElementById('inputCryptoKey');
                     const scope = String(window.__ZALI_ACTIVE_CONVERSATION_SCOPE || '').trim();
                     const stored = scope
                         ? (() => {
@@ -1285,7 +1284,7 @@ struct WebView {
                     const ifaceFallback = iface && typeof iface.loadStoredCryptoKey === 'function'
                         ? String(iface.loadStoredCryptoKey() || '').trim()
                         : '';
-                    return String((ifaceStored || stored || (input && input.value) || ifaceFallback || '')).trim();
+                    return String((ifaceStored || stored || ifaceFallback || '')).trim();
                 } catch (e) {
                     return '';
                 }

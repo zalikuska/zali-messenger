@@ -1174,13 +1174,9 @@
                                             <span class="settings-card-note">zali_crypto</span>
                                         </div>
                                         <div class="settings-stack">
-                                            <div class="settings-secret-row">
-                                                <input type="password" id="inputCryptoKey" class="settings-input" placeholder="Введите общий E2E-ключ" aria-label="Ключ шифрования" autocomplete="off" spellcheck="false" autocapitalize="none">
-                                                <button class="btn-flat" id="cryptoKeyToggleBtn" type="button" aria-pressed="false">Показать</button>
-                                            </div>
                                             <p class="settings-help">Текущий ключ: <code id="currentCryptoKeyValue" class="crypto-key-value">не задан</code></p>
                                             <p class="settings-help" id="currentCryptoKeyMeta">Контекст: общий ключ</p>
-                                            <p class="settings-help">Измените секретную фразу для E2E-шифрования. Для чтения переписки собеседники должны использовать одинаковый ключ, и он не должен храниться в коде.</p>
+                                            <p class="settings-help">Ключи переписок вычисляются автоматически: в личных чатах — из ключей аккаунтов обоих собеседников, в каналах — из адреса канала. Вводить их вручную не нужно.</p>
                                             <label class="server-toggle settings-toggle">
                                                 <input id="inputVaultCloudSyncEnabled" type="checkbox">
                                                 <span>

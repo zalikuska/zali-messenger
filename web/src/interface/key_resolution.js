@@ -45,179 +45,10 @@ ZaliMixin(ZaliInterface, class {
             return key;
         }
 
-        const existing = this.getStoredConversationKey(scope);
-        if (existing) {
-            this.syncNativeConversationKeys();
-            this.updateCryptoKeyDisplay({
-                key: existing,
-                peer,
-                serverId,
-                channelId,
-            });
-            // Reconcile with the server registry in the background: a key that is
-            // present locally can still be a fork invented by this device before
-            // the real one arrived. Not awaited — a stale-but-working key must not
-            // delay opening the chat.
-            void this.reconcileConversationKey(scope, existing, { reason: `existing:${reason}` });
-            return existing;
-        }
-
-        if (this.S.session?.token) {
-            const recoveredVaultPassphrase = this.S.auth?.vaultPassphrase || await this.loadVaultUnlockSecret(this.S.session.token);
-            if (recoveredVaultPassphrase) {
-                this.S.auth.vaultPassphrase = recoveredVaultPassphrase;
-                await this.restoreCloudVaultSnapshot({ reason: `resolveConversationCryptoKey:${reason}` });
-                // restoreCloudVaultSnapshot читает только локальный кэш — на свежем
-                // устройстве он пуст, а фоновый sync из postAuthSetup ещё не успел
-                // сходить в облако. Без этого await ключ генерировался временным,
-                // хотя настоящий уже лежал в cloud vault (гонка на ~1 секунду).
-                if (!this.getStoredConversationKey(scope) && !this._cloudVaultResolveFetchDone) {
-                    this._cloudVaultResolveFetchDone = true;
-                    await this.syncCloudVaultPackage({ passphrase: recoveredVaultPassphrase, reason: `resolveConversationCryptoKey:${reason}` });
-                }
-            }
-            await this.syncIncomingKeyEnvelopes({ reason: `resolveConversationCryptoKey:${reason}`, triggerRefresh: false, force: true });
-
-            // A timed-out/dropped vault or envelope fetch above looks identical to "this
-            // conversation genuinely has no key yet" — both just leave the scope unresolved.
-            // That distinction matters a lot here: inventing a local key below is NOT
-            // reversible — it gets published to the peer as the new canonical key, silently
-            // orphaning the real key (and all history encrypted under it) that a slower
-            // network round-trip would have found. So retry a couple of times with backoff
-            // before giving up, instead of inventing on the very first empty result.
-            // Does a canonical key already exist for this scope? If so, inventing
-            // one here would be strictly wrong — the answer is to make the holders
-            // republish an envelope for this device, not to fork the conversation.
-            await this.fetchCanonicalKeyIds([scope]);
-            const knownCanonical = this.canonicalKeyIdCache().get(scope) || '';
-            if (knownCanonical) {
-                const promoted = await this.promoteCanonicalConversationKey(scope, knownCanonical, { reason });
-                if (!promoted) await this.requestKeyRepublish(scope, { reason });
-            }
-
-            // Wait only when there is something to wait FOR.
-            //
-            // This used to sleep 1.5 s and then 3 s unconditionally, with a vault sync
-            // and an envelope sync inside each round — up to 4.5 s of dead time plus
-            // six round trips, awaited on the path that opens a chat and on the path
-            // that sends a message. The reason for waiting at all is sound and stays:
-            // inventing a key here is irreversible, it gets published as the scope's
-            // key, and doing that because a slow round trip had not landed yet orphans
-            // the real key along with every message under it.
-            //
-            // But that risk only exists when a key we do not have might be out there.
-            // The registry answers exactly that question, and it has already been asked
-            // above: `knownCanonical` set means somebody holds a key for this scope, so
-            // waiting is warranted. Empty means the lookup succeeded and found no claim
-            // — nothing to lose the race to — and the retries were pure latency.
-            //
-            // A FAILED lookup is not "no claim": fetchCanonicalKeyIds returns its cache
-            // on error and an absent entry means "unknown". That case is treated as
-            // worth waiting for, same as a known claim.
-            //
-            // Which is why this asks canonicalLookupSucceeded() rather than looking at
-            // the cache: an absent cache entry is produced BOTH by "the registry has no
-            // claim" and by "we never got an answer", so testing the cache would have
-            // reported "unknown" every single time and this whole branch would have
-            // waited exactly as long as before while looking like it did not.
-            const worthWaiting = !!knownCanonical || !this.canonicalLookupSucceeded(scope);
-            if (worthWaiting) {
-                for (let attempt = 0; attempt < 2 && !this.getStoredConversationKey(scope); attempt += 1) {
-                    this.trace(`resolveConversationCryptoKey reason=${reason} scope=${scope} retry=${attempt} canonical=${knownCanonical ? 'known' : 'unknown'}`);
-                    await new Promise(resolve => setTimeout(resolve, 600 + attempt * 1200));
-                    if (recoveredVaultPassphrase) {
-                        await this.syncCloudVaultPackage({ passphrase: recoveredVaultPassphrase, reason: `resolveConversationCryptoKey:${reason}:retry${attempt}` });
-                    }
-                    await this.syncIncomingKeyEnvelopes({ reason: `resolveConversationCryptoKey:${reason}:retry${attempt}`, triggerRefresh: false, force: true });
-                    if (knownCanonical && !this.getStoredConversationKey(scope)) {
-                        await this.promoteCanonicalConversationKey(scope, knownCanonical, { reason: `${reason}:retry${attempt}` });
-                    }
-                }
-            } else {
-                this.trace(`resolveConversationCryptoKey reason=${reason} scope=${scope} no_wait=true registry_empty=true`);
-            }
-        }
-
-        const restored = this.getStoredConversationKey(scope);
-        if (restored) {
-            this.syncNativeConversationKeys();
-            this.updateCryptoKeyDisplay({
-                key: restored,
-                peer,
-                serverId,
-                channelId,
-            });
-            void this.reconcileConversationKey(scope, restored, { reason: `restored:${reason}` });
-            return restored;
-        }
-
-        const localKey = this.randomBase64(32).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-        // Through the same write lock promoteCanonicalConversationKey uses below —
-        // this scope's first write must not race a concurrent background
-        // reconcile/promote running for a different scope at the same time.
-        await this.withConversationKeysWriteLock(() => {
-            const stored = this.loadStoredConversationKeys();
-            stored[scope] = localKey;
-            this.saveStoredConversationKeys(stored);
-        });
-        this.setKey(localKey);
-        this.trace(`resolveConversationCryptoKey reason=${reason} scope=${scope} generated=true`);
-
-        // Register the new key as this scope's canonical one. First-write-wins, so
-        // if another device already claimed the scope while we were generating,
-        // reconcileConversationKey adopts the winner (from a candidate we already
-        // hold, or by asking the holders to republish) instead of leaving two live
-        // keys behind. This is the step that makes divergence self-correcting
-        // rather than permanent.
-        const reconciled = await this.reconcileConversationKey(scope, localKey, { reason: `generated:${reason}` });
-        if (reconciled && reconciled !== localKey) {
-            this.updateCryptoKeyDisplay({ key: reconciled, peer, serverId, channelId });
-            return reconciled;
-        }
-
-        const owner = this.dmScopeOwner(scope);
-        const meName = String(this.myName() || '').trim().toLowerCase();
-        const isChannelScope = !!(serverId && channelId);
-        if (owner && meName && owner !== meName) {
-            // Non-owner had to invent a key because the owner's envelope was not
-            // available/decryptable yet — incoming messages from the peer will stay
-            // unreadable until the owner's key is adopted.
-            this.addLogEntry({ type: 'WARN', msg: `Ключ диалога не получен от собеседника, сгенерирован временный (scope=${scope})`, ts: new Date().toLocaleTimeString() });
-        } else if (isChannelScope) {
-            this.addLogEntry({ type: 'INFO', msg: `Сгенерирован новый ключ канала (scope=${scope})`, ts: new Date().toLocaleTimeString() });
-        } else {
-            this.addLogEntry({ type: 'INFO', msg: `Сгенерирован новый ключ диалога (scope=${scope})`, ts: new Date().toLocaleTimeString() });
-        }
-        this.updateCryptoKeyDisplay({ key: localKey, peer, serverId, channelId });
-
-        // Own devices first, and for every scope kind: a channel key is just as
-        // unreachable for our other devices as a DM key is, and they have no other
-        // way back to it once the cloud vault lags.
-        void this.publishConversationKeyToOwnDevices({ scope, key: localKey, reason });
-
-        const requiresPeerEnvelope = !!(peer && !serverId && !channelId && String(peer).trim() !== this.myName());
-        if (requiresPeerEnvelope) {
-            void this.publishConversationKeyToPeer({ peer, scope, key: localKey, reason }).then((published) => {
-                if (published === true) {
-                    if (!this._publishedKeyScopes) this._publishedKeyScopes = new Set();
-                    this._publishedKeyScopes.add(scope);
-                } else {
-                    // 'no_devices' included: the peer has no registered devices yet, so
-                    // nothing was delivered — keep the scope unmarked so the next send
-                    // retries once the peer's device appears.
-                    this.trace(`resolveConversationCryptoKey reason=${reason} scope=${scope} publish_pending=true result=${published}`);
-                }
-            });
-        } else if (isChannelScope) {
-            // Channel keys used to only ever be generated locally and never handed
-            // to the rest of the server — every member who opened the channel before
-            // anyone else's envelope arrived invented their own random key, so only
-            // members who happened to share crypto material some other way (e.g.
-            // multi-device vault sync) could read each other. Fan the new key out to
-            // every other current server member the same way DM keys are published.
-            void this.publishConversationKeyToServerMembers({ serverId, channelId, scope, key: localKey, reason });
-        }
-        return localKey;
+        // conversationScopeKey даёт только `dm:` и `server:` — оба разобраны выше.
+        // Случайный ключ переписки больше не придумывается ни для какого scope.
+        this.trace(`resolveConversationCryptoKey reason=${reason} scope=${scope} unknown_scope=true`, {}, 'WARN');
+        return '';
     }
 
     ensureConversationCryptoKey({ peer = null, serverId = null, channelId = null, reason = 'auto' } = {}) {
@@ -1250,37 +1081,11 @@ ZaliMixin(ZaliInterface, class {
         const displayKey = String(Object.values(nextKeys)[0] || '').trim();
         this.updateCryptoKeyDisplay({ key: displayKey });
         this.refreshAfterKey();
-        // The vault merge above is last-writer-wins on the active key (the previous
-        // one is kept as a decryption candidate, so nothing becomes unreadable).
-        // That is fine as an interim state, but the registry has the final say —
-        // reconcile in the background so the active/sending key converges on the
-        // canonical one instead of on whichever device synced most recently.
-        void this.reconcileVaultScopes(
-            Object.keys(incomingKeys).map(scope => this.canonicalConversationScope(scope))
-        );
+        // Слияние «последний пишущий выигрывает» по активному ключу: прежний остаётся
+        // кандидатом расшифровки. Активный случайный ключ для отправки больше не
+        // используется (личка и каналы — выводимые ключи), так что сверять его с
+        // реестром незачем.
         return Object.keys(nextKeys).length;
-    }
-
-    // Align the active key of each freshly merged vault scope with the server
-    // registry. Runs off the critical path; a failure just leaves the interim
-    // (still decryptable) state in place until the next sync.
-    async reconcileVaultScopes(scopes = []) {
-        const list = (Array.isArray(scopes) ? scopes : [])
-            .map(scope => String(scope || '').trim())
-            // `server:` намеренно исключён: у каналов канонического ключа в реестре
-            // нет, он выводится из scope (deriveServerChannelKey).
-            .filter(scope => scope.startsWith('dm:'))
-            .slice(0, 200);
-        if (!list.length || !this.S.session?.token) return 0;
-        const canonical = await this.fetchCanonicalKeyIds(list);
-        let promoted = 0;
-        for (const scope of list) {
-            const wanted = String(canonical.get(scope) || '').trim();
-            if (!wanted) continue;
-            if (await this.promoteCanonicalConversationKey(scope, wanted, { reason: 'vault' })) promoted += 1;
-        }
-        if (promoted) this.trace(`reconcileVaultScopes promoted=${promoted}`);
-        return promoted;
     }
 
     // Does the vault event we just read already contain every key this device holds?

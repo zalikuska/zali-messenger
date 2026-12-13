@@ -611,10 +611,6 @@ class ZaliStyler {
         // loadStoredConversationKeys(). Not needed for correctness or for display
         // (updateKeyDisplay() below reads this.currentKey directly) — just remove it.
 
-        const input = document.getElementById('inputCryptoKey');
-        if (input && input.value !== this.currentKey) {
-            input.value = this.currentKey;
-        }
         this.updateKeyDisplay();
 
         console.log('[zali_styler] Ключ E2E обновлён в UI');

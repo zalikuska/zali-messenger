@@ -16743,17 +16743,6 @@ body[data-design-mode="focus"] .auth-link { border: 0; }
     display: none;
 }
 
-.settings-secret-row {
-    display: flex;
-    gap: 10px;
-    align-items: center;
-}
-
-.settings-secret-row .settings-input {
-    flex: 1 1 auto;
-    min-width: 0;
-}
-
 
 /* «sync» рядом с аватаром — пометка для разработчика. */
 #avatarTargetLabel { display: none; }

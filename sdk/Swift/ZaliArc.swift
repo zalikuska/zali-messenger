@@ -5,6 +5,11 @@ import CommonCrypto
 class ZaliArc {
     private let magic = "ZALIMSSG".data(using: .utf8)!
     private let currentVersion: UInt8 = 1
+    /// Версия 2 — ключ через HKDF-SHA256 вместо PBKDF2 (см. sdk/Rust `PROTOCOL_VERSION_HKDF`).
+    private let hkdfVersion: UInt8 = 2
+    private let hkdfInfo = "zali-archive-v2".data(using: .utf8)!
+    /// Как `WRITE_HKDF_ARCHIVES` в sdk/Rust: версию 2 читают все, писать — после выкатки читателей.
+    var hkdfWrites = false
     private let bufferSize = 1024 * 1024
 
     private func readExact(_ handle: FileHandle, count: Int) throws -> Data {
@@ -58,7 +63,8 @@ class ZaliArc {
         let handle = try FileHandle(forWritingTo: outURL)
         defer { try? handle.close() }
 
-        handle.write(magic); handle.write(Data([currentVersion]))
+        let version = (hkdfWrites && password.map(Self.isGeneratedKey) == true) ? hkdfVersion : currentVersion
+        handle.write(magic); handle.write(Data([version]))
         for s in [zaliId, domain] {
             let d = s.data(using: .utf8)!.prefix(255)
             handle.write(Data([UInt8(d.count)])); handle.write(d)
@@ -75,7 +81,7 @@ class ZaliArc {
             var salt = Data(count: 16); _ = salt.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }
             handle.write(salt)
             baseNonce = Data(AES.GCM.Nonce()); handle.write(baseNonce!)
-            masterKey = deriveKeyPBKDF2(password: pwd, salt: salt)
+            masterKey = version == hkdfVersion ? deriveKeyHKDF(password: pwd, salt: salt) : deriveKeyPBKDF2(password: pwd, salt: salt)
         }
 
         var globalChunkIdx: UInt32 = 1
@@ -114,7 +120,8 @@ class ZaliArc {
         defer { try? handle.close() }
 
         guard try readExact(handle, count: 8) == magic else { throw NSError(domain: "Z", code: 1, userInfo: nil) }
-        guard try readExact(handle, count: 1)[0] == currentVersion else { throw NSError(domain: "Z", code: 2, userInfo: nil) }
+        let version = try readExact(handle, count: 1)[0]
+        guard version == currentVersion || version == hkdfVersion else { throw NSError(domain: "Z", code: 2, userInfo: nil) }
         let idLen = try readExact(handle, count: 1)[0]
         guard String(data: try readExact(handle, count: Int(idLen)), encoding: .utf8) == expectedId else { throw NSError(domain: "Z", code: 3, userInfo: nil) }
         let domLen = try readExact(handle, count: 1)[0]; _ = try readExact(handle, count: Int(domLen))
@@ -129,7 +136,7 @@ class ZaliArc {
         if isEnc {
             guard let pwd = password else { throw NSError(domain: "Z", code: 4, userInfo: nil) }
             let salt = try readExact(handle, count: 16); baseNonce = try readExact(handle, count: 12)
-            masterKey = deriveKeyPBKDF2(password: pwd, salt: salt)
+            masterKey = version == hkdfVersion ? deriveKeyHKDF(password: pwd, salt: salt) : deriveKeyPBKDF2(password: pwd, salt: salt)
         }
 
         var globalChunkIdx: UInt32 = 1
@@ -168,6 +175,21 @@ class ZaliArc {
                 try FileManager.default.moveItem(at: tmpURL, to: fullURL)
             } catch { try? outH.close(); try? FileManager.default.removeItem(at: tmpURL); throw error }
         }
+    }
+
+    /// HKDF-SHA256, 32 байта — как `kdf::hkdf_key` в sdk/Rust (пароль — байты UTF-8).
+    private func deriveKeyHKDF(password: String, salt: Data) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: Data(password.utf8)),
+                               salt: salt, info: hkdfInfo, outputByteCount: 32)
+    }
+
+    /// Как `kdf::is_generated_key`: base64url без паддинга от 32 байт.
+    static func isGeneratedKey(_ password: String) -> Bool {
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".utf8)
+        let bytes = Array(password.utf8)
+        guard bytes.count == 43, bytes.allSatisfy({ alphabet.contains($0) }),
+              let last = bytes.last, let value = alphabet.firstIndex(of: last) else { return false }
+        return value & 0b11 == 0
     }
 
     private func deriveKeyPBKDF2(password: String, salt: Data) -> SymmetricKey {

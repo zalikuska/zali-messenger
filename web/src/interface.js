@@ -171,8 +171,6 @@ const DefaultApiRoutes = Object.freeze({
         base: apiRoute('/key-envelopes'),
     },
     conversationKeys: {
-        lookup: (scopes) => apiRoute(`/conversation-keys?scopes=${encodeURIComponent(scopes)}`),
-        claim: apiRoute('/conversation-keys/claim'),
         republish: apiRoute('/conversation-keys/republish'),
     },
     historyTickets: apiRoute('/history-tickets'),

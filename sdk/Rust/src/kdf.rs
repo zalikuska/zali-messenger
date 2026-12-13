@@ -1,4 +1,9 @@
-//! PBKDF2 один раз на ключ, а не на каждое сообщение.
+//! PBKDF2 один раз на ключ, а не на каждое сообщение — и HKDF для архивов v2.
+//!
+//! С 2026-12-14 архив версии 2 выводит ключ через `hkdf_key` (для ключей, которые
+//! сгенерировало приложение, `is_generated_key`), а поля внутри архива больше не
+//! шифруются вторым слоем. Всё ниже про PBKDF2 относится к архивам v1, к прочим
+//! паролям и к редким `ZALIENCv3`-полям.
 //!
 //! Каждое сообщение — это архив `.zali` (PBKDF2 на 210 000 итераций) и внутри него
 //! текст `ZALIENCv3:` (ещё один PBKDF2), плюс по одному на цитату и запись о звонке.
@@ -87,6 +92,40 @@ pub fn writer_salt(domain: &'static str, password: &str) -> [u8; 16] {
     salt
 }
 
+/// HKDF-SHA256 (RFC 5869) → 32 байта: extract с солью, один блок expand с `info`.
+/// Для ключей высокой энтропии — им растягивание PBKDF2 ничего не даёт.
+pub fn hkdf_key(password: &str, salt: &[u8], info: &[u8]) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    type HmacSha256 = Hmac<Sha256>;
+    let mut extract = <HmacSha256 as Mac>::new_from_slice(salt).expect("HMAC accepts any key size");
+    extract.update(password.as_bytes());
+    let prk = extract.finalize().into_bytes();
+    let mut expand = <HmacSha256 as Mac>::new_from_slice(&prk).expect("HMAC accepts any key size");
+    expand.update(info);
+    expand.update(&[1u8]);
+    expand.finalize().into_bytes().into()
+}
+
+/// Ключ, который сгенерировало приложение: base64url без паддинга от 32 байт
+/// (случайный ключ переписки, выводимый ключ лички, ключ канала = base64url(SHA-256)).
+/// Только такому ключу архив версии 2 выводит AES-ключ через HKDF; всё прочее —
+/// например, пароль из стороннего SDK или очень старого клиента, — остаётся на PBKDF2.
+pub fn is_generated_key(password: &str) -> bool {
+    password.len() == 43
+        && password
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        // 43 символа base64url = 258 бит; последний символ несёт лишь 4 значащих бита,
+        // остальные два должны быть нулевыми — иначе это не кодировка 32 байт.
+        && password
+            .bytes()
+            .last()
+            .and_then(|b| B64URL.iter().position(|&c| c == b))
+            .is_some_and(|v| v & 0b11 == 0)
+}
+
+const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,6 +140,31 @@ mod tests {
         assert_eq!(derive_key("pw", &salt, 1000), expected);
         assert_ne!(derive_key("pw2", &salt, 1000), expected);
         assert_ne!(derive_key("pw", &salt, 1001), expected);
+    }
+
+    #[test]
+    fn hkdf_matches_rfc5869_test_case_1() {
+        // RFC 5869 A.1: IKM = 0x0b×22, salt = 0x00..0x0c, info = 0xf0..0xf9; первые 32 байта OKM.
+        let ikm = String::from_utf8(vec![0x0b; 22]).unwrap();
+        let salt: Vec<u8> = (0x00..=0x0c).collect();
+        let info: Vec<u8> = (0xf0..=0xf9).collect();
+        let expected = [
+            0x3c, 0xb2, 0x5f, 0x25, 0xfa, 0xac, 0xd5, 0x7a, 0x90, 0x43, 0x4f, 0x64, 0xd0, 0x36,
+            0x2f, 0x2a, 0x2d, 0x2d, 0x0a, 0x90, 0xcf, 0x1a, 0x5a, 0x4c, 0x5d, 0xb0, 0x2d, 0x56,
+            0xec, 0xc4, 0xc5, 0xbf,
+        ];
+        assert_eq!(hkdf_key(&ikm, &salt, &info), expected);
+    }
+
+    #[test]
+    fn generated_key_shape() {
+        // base64url(SHA-256(...)) — как ключ канала.
+        assert!(is_generated_key("47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"));
+        assert!(!is_generated_key("47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFV")); // лишние биты
+        assert!(!is_generated_key("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU")); // не url-safe
+        assert!(!is_generated_key("47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU="));
+        assert!(!is_generated_key("пароль"));
+        assert!(!is_generated_key(""));
     }
 
     #[test]

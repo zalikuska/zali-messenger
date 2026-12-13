@@ -27,7 +27,7 @@ ZaliMixin(ZaliInterface, class {
         this.bindSettingsEvents();                        // настройки, сетевая конфигурация и модалка сервера
         this.bindStylerEvents();                          // выбор темы и селекторы стилизатора
         this.bindStyleSliderEvents();                     // слайдеры оформления
-        this.bindCryptoKeyEvents();                       // ручной ввод ключа шифрования
+        this.bindSettingsDevToggleEvents();               // «Для разработчиков» в настройках
         this.bindWindowChromeEvents();                    // перетаскивание окна, ресайз, горячие клавиши
         this.bindConnectionInfoEvents();                  // клик по точке соединения: попап со статусом, пингом и скоростью
         this.bindProfileEvents();                         // оверлей профиля: вкладки, комментарии, стена автографов
@@ -2214,32 +2214,8 @@ ZaliMixin(ZaliInterface, class {
 
     }
 
-    /** Ручной ввод ключа шифрования. Вызывается только из bindEvents(). */
-    bindCryptoKeyEvents() {
-        // 7. Cryptography setting custom key
-        // Routes through zali_styler which proxies to Swift → Rust backend
-        const inputCryptoKey = document.getElementById('inputCryptoKey');
-        if (inputCryptoKey) {
-            const storedKey = this.loadStoredCryptoKey();
-            if (storedKey && !inputCryptoKey.value.trim()) {
-                inputCryptoKey.value = storedKey;
-            }
-            inputCryptoKey.addEventListener('input', (e) => {
-                const newKey = e.target.value.trim();
-                this.saveStoredCryptoKey(newKey);
-                this.bus.send('zali_styler:set_key', newKey);
-            });
-        }
-        // Ключ скрыт точками: его видно по кнопке, а не любому, кто смотрит на экран.
-        const cryptoKeyToggleBtn = document.getElementById('cryptoKeyToggleBtn');
-        if (inputCryptoKey && cryptoKeyToggleBtn) {
-            cryptoKeyToggleBtn.addEventListener('click', () => {
-                const show = inputCryptoKey.type === 'password';
-                inputCryptoKey.type = show ? 'text' : 'password';
-                cryptoKeyToggleBtn.textContent = show ? 'Скрыть' : 'Показать';
-                cryptoKeyToggleBtn.setAttribute('aria-pressed', String(show));
-            });
-        }
+    /** Переключатель «Для разработчиков» в настройках. Вызывается только из bindEvents(). */
+    bindSettingsDevToggleEvents() {
         // «Для разработчиков» (журнал, трассировка звонков) свёрнуто по умолчанию.
         const devToggle = document.getElementById('settingsDevToggle');
         if (devToggle) {

@@ -250,59 +250,6 @@ ZaliMixin(ZaliInterface, class {
         return { serverId, channelId };
     }
 
-    // Fans a channel's conversation key out to every other current server member
-    // via the same per-device key-envelope mechanism used for DMs. Unlike a DM
-    // (single recipient), a channel can have any number of members and the
-    // membership list can change, so this is re-run on every resolve/retry
-    // rather than tracked with a one-shot "published" flag.
-    // `keys` may carry several candidates for one scope (a republish request is
-    // answered with every key we hold for it). They are fanned out per member in one
-    // pass rather than by calling this once per key: each call costs a members
-    // lookup and, inside publishConversationKeyToPeer, a devices lookup per member,
-    // so the per-key loop it replaces multiplied both by the candidate count. A
-    // twenty-member server answering one request with three candidates spent sixty
-    // directory lookups before publishing anything — and every member that cannot
-    // read the channel sends a request of its own.
-    async publishConversationKeyToServerMembers({ serverId, channelId, scope, key, keys = null, reason = 'auto' } = {}) {
-        // Больше не рассылает ничего. Ключ канала выводится из его scope
-        // (deriveServerChannelKey), то есть уже есть у каждого участника до всякой
-        // сети — а веерная рассылка конвертов «по устройству на участника» и была
-        // тем механизмом, из-за которого канал читали только те двое, у кого обмен
-        // случайно сошёлся. Метод оставлен заглушкой, чтобы не разбирать по всему
-        // коду ветки republish/takeover, которые его зовут.
-        const scopedForChannel = String(scope || '').trim() || (serverId && channelId ? `server:${String(serverId).trim()}:${String(channelId).trim()}` : '');
-        if (this.isServerChannelScope(scopedForChannel)) {
-            this.trace(`publishConversationKeyToServerMembers skipped reason=${reason} scope=${scopedForChannel} derived_key=true`);
-            return 0;
-        }
-        const sid = String(serverId || '').trim();
-        const cid = String(channelId || '').trim();
-        const scoped = String(scope || '').trim();
-        const secrets = Array.from(new Set(
-            (Array.isArray(keys) ? keys : [key])
-                .map(value => String(value || '').trim())
-                .filter(Boolean)
-        )).slice(0, ZaliInterface.MAX_REPUBLISH_CANDIDATES);
-        if (!this.S.session?.token || !sid || !cid || !scoped || !secrets.length) return 0;
-        const me = String(this.myName() || '').trim();
-        let members = [];
-        try {
-            members = await this.loadServerMembers(sid);
-        } catch (e) {
-            this.trace(`publishConversationKeyToServerMembers failed reason=${reason} scope=${scoped} error=${e?.message || e}`, {}, 'WARN');
-            return 0;
-        }
-        const recipients = members
-            .map(member => String(member?.username || '').trim())
-            .filter(username => username && username !== me);
-        const results = await Promise.allSettled(recipients.map(peer =>
-            this.publishConversationKeyToPeer({ peer, scope: scoped, keys: secrets, reason })
-        ));
-        const published = results.filter(r => r.status === 'fulfilled' && r.value === true).length;
-        this.trace(`publishConversationKeyToServerMembers reason=${reason} scope=${scoped} members=${recipients.length} keys=${secrets.length} published=${published}`);
-        return published;
-    }
-
     // Someone in a conversation we share told the server they cannot decrypt it.
     // If we hold that scope's key, push it straight back to them — this is the
     // targeted counterpart of retryPublishConversationKeys' full sweep and is what
@@ -534,18 +481,6 @@ ZaliMixin(ZaliInterface, class {
                 this.addLogEntry({ type: 'INFO', msg: `Ключи: на сервере нет конвертов для этого устройства (${String(identity.deviceId || '').slice(0, 12)})`, ts: new Date().toLocaleTimeString() });
                 return 0;
             }
-            // One batched lookup of the canonical key id per scope in this batch.
-            // With it, adoption is a fact ("this envelope carries the registered
-            // key") instead of the old lexicographic-owner guess, which had no rule
-            // at all for `server:` channel scopes — every channel member kept their
-            // own key forever and only ever converged by luck.
-            const batchScopes = Array.from(new Set(
-                envelopes
-                    .map(record => this.canonicalConversationScope(String(record?.scope || '').trim()))
-                    .filter(Boolean)
-            ));
-            const canonical = await this.fetchCanonicalKeyIds(batchScopes);
-
             // Envelopes are never deleted server-side, and every sync re-downloads the
             // whole set for this device — a full ECDH derive plus AES open per row, on
             // a path that runs on login, on every key_envelope_available push, on every
@@ -644,9 +579,8 @@ ZaliMixin(ZaliInterface, class {
             }
             if (seenChanged) this.saveOpenedEnvelopeStamps(seen);
 
-            // The load-mutate-save below must not race promoteCanonicalConversationKey
-            // or the "generate a new key" write in _resolveConversationCryptoKeyImpl —
-            // both can run concurrently in the background for a different scope. See
+            // The load-mutate-save below must not race other writers of the key store
+            // (channel-key adoption runs in the background). See
             // withConversationKeysWriteLock.
             const { imported, skippedSame } = await this.withConversationKeysWriteLock(async () => {
                 const stored = this.loadStoredConversationKeys();
@@ -663,29 +597,15 @@ ZaliMixin(ZaliInterface, class {
                         else skippedSame += 1;
                         continue;
                     }
-                    const wantedKeyId = String(canonical.get(scope) || '').trim();
-                    const isCanonical = wantedKeyId
-                        ? (await this.conversationKeyId(payload.key)) === wantedKeyId
-                        : false;
+                    // Случайный ключ лички — тоже только для чтения истории:
+                    // отправляют выводимым (dm_keys.js), так что какой из старых ключей
+                    // «активный», значит лишь порядок перебора. Первый становится на
+                    // пустое место, остальные — кандидатами.
                     if (!current) {
                         stored[scope] = payload.key;
                         imported += 1;
-                    } else if (current !== payload.key && isCanonical) {
-                        this.trace(`syncIncomingKeyEnvelopes adopt canonical key scope=${scope} sender=${payload.sender}`);
-                        this.setActiveConversationKey(stored, scope, payload.key);
+                    } else if (this.addAltConversationKey(stored, scope, payload.key)) {
                         imported += 1;
-                    } else if (current !== payload.key && !wantedKeyId && this.keyEnvelopeOverridesLocal(scope, payload)) {
-                        // The canonical owner's key becomes the active (sending) key so
-                        // both peers converge. Preserve the previous key as a decryption
-                        // candidate so messages already encrypted with it stay readable.
-                        this.trace(`syncIncomingKeyEnvelopes adopt owner key scope=${scope} sender=${payload.sender}`);
-                        this.setActiveConversationKey(stored, scope, payload.key);
-                        imported += 1;
-                    } else if (current !== payload.key) {
-                        // Not the canonical key, but keep it as a decryption candidate:
-                        // the peer may have encrypted messages with it before convergence.
-                        if (this.addAltConversationKey(stored, scope, payload.key)) imported += 1;
-                        else skippedSame += 1;
                     } else {
                         skippedSame += 1;
                     }
@@ -774,29 +694,18 @@ ZaliMixin(ZaliInterface, class {
     async resetEncryptionKeys() {
         this.trace('resetEncryptionKeys start');
         // 1. Clear local AES conversation keys
-        this._publishedKeyScopes = new Set();
         this._vaultSnapshotApplied = false;
         // The key store is about to be emptied, so every envelope has to be openable
         // again — the memo would otherwise skip exactly the rows that refill it.
         this._openedEnvelopeStamps = null;
         try { localStorage.removeItem(this.openedEnvelopeStampsStorageKey()); } catch (e) {}
-        // Remember which scopes are being reset. Without this the registry would
-        // defeat the reset: every regenerated key would lose the (non-forced)
-        // claim to the pre-reset row and the client would keep asking the peer to
-        // republish a key the user just deliberately threw away.
-        //
-        // Persisted, not held in a Set on the instance: a scope is only force-claimed
-        // when that conversation is next resolved, so an in-memory queue silently
-        // expired at the next relaunch and the reset never reached any chat the user
-        // had not happened to open in that session.
-        this.queueForceClaimScopes(
-            Object.keys(this.loadStoredConversationKeys())
-                .filter(scope => scope.startsWith('dm:') || scope.startsWith('server:'))
-        );
-        // Every scope is about to get a brand-new key of our own making, so no scope
-        // is waiting on an unreachable canonical key any more.
-        this.saveScopeMarkMap(this.staleCanonicalStorageKey(), {});
-        this.canonicalKeyIdCache().clear();
+        // Метки ушедшего реестра ключей (force-claim, «зависший канонический ключ»):
+        // клиент их больше не читает, а сброс — подходящий момент убрать хвосты.
+        try {
+            const suffix = this._userSuffix();
+            localStorage.removeItem(`zali_force_claim_scopes_v1${suffix}`);
+            localStorage.removeItem(`zali_stale_canonical_v1${suffix}`);
+        } catch (e) {}
         this.saveStoredConversationKeys({});
         try { sessionStorage.removeItem(this.cryptoKeyStorageKey()); } catch (e) {}
         try { localStorage.removeItem(this.cryptoKeyStorageKey()); } catch (e) {}
@@ -1069,39 +978,4 @@ ZaliMixin(ZaliInterface, class {
                     : `<span class="chat-hdr-key is-missing">Ключ не задан: сообщения не расшифруются</span>`)));
     }
 
-    saveStoredCryptoKey(key) {
-        try {
-            const value = (key || '').trim();
-            this.trace(`saveStoredCryptoKey keySet=${!!value} length=${value.length}`);
-            if (value) {
-                sessionStorage.setItem(this.cryptoKeyStorageKey(), value);
-                localStorage.removeItem(this.cryptoKeyStorageKey());
-            } else {
-                sessionStorage.removeItem(this.cryptoKeyStorageKey());
-                localStorage.removeItem(this.cryptoKeyStorageKey());
-            }
-            try {
-                window.__ZALI_SAVED_KEY = value;
-            } catch (e) {}
-            try {
-                const scope = String(window.__ZALI_ACTIVE_CONVERSATION_SCOPE || this.activeConversationScope || '').trim();
-                if (scope) {
-                    const stored = this.loadStoredConversationKeys();
-                    if (value) {
-                        stored[scope] = value;
-                    } else {
-                        delete stored[scope];
-                    }
-                    this.saveStoredConversationKeys(stored);
-                }
-            } catch (e) {}
-            if (this.nativeSupports('setKey')) {
-                this.trace(`saveStoredCryptoKey native setKey keySet=${!!value}`);
-                this.syncNativeConversationKeys();
-            }
-            if (this.S.session?.token && this.S.auth?.vaultPassphrase && !this.cloudVaultSyncInFlight) {
-                this.scheduleCloudVaultSync(300);
-            }
-        } catch (e) {}
-    }
 });

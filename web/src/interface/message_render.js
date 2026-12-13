@@ -92,13 +92,9 @@ ZaliMixin(ZaliInterface, class {
     //
     // _renderMessagesNow() hits one of these per undecryptable message, so a
     // screenful of unreadable history used to fire, from inside the render
-    // frame, one POST *and* one canonical-key lookup per message — the lookup
-    // has no cache shortcut of its own, so fifty placeholders meant a hundred
-    // requests leaving at once, plus a DOM read of the log panel for each. The
-    // reports are worth keeping; doing them during the frame is not.
-    //
-    // Deferred out of the frame, and the whole batch shares a single canonical
-    // lookup instead of repeating it per message.
+    // frame, one POST per message (plus, back then, a registry lookup each) and
+    // a DOM read of the log panel for each. The reports are worth keeping; doing
+    // them during the frame is not — so they are deferred out of it and batched.
     queueDecryptFailureReport(details = {}) {
         // Сюда приходит каждая перерисовка заглушки — в журнал только впервые за сеанс
         // на сообщение: в сводку `keys.placeholder_<причина>`, строкой — раз в минуту
@@ -133,22 +129,8 @@ ZaliMixin(ZaliInterface, class {
         const batch = this._decryptFailureQueue || [];
         this._decryptFailureQueue = [];
         if (!batch.length) return;
-        const scopes = Array.from(new Set(batch
-            .map(details => details.scope || this.conversationScopeKey(
-                details.sender === this.myName() ? details.receiver : details.sender,
-                details.serverId,
-                details.channelId,
-            ))
-            .filter(Boolean)));
-        // One lookup for the whole batch; each report below then reads it from
-        // the cache instead of asking again.
-        // Реестра у личных переписок больше нет — спрашивать о них незачем.
-        const registryScopes = scopes.filter(scope => !this.isDmScope(scope));
-        if (registryScopes.length) {
-            try { await this.fetchCanonicalKeyIds(registryScopes); } catch (e) {}
-        }
         for (const details of batch) {
-            await this.reportDecryptFailure({ ...details, useCachedCanonicalKeyIds: true });
+            await this.reportDecryptFailure(details);
         }
     }
 
@@ -204,15 +186,6 @@ ZaliMixin(ZaliInterface, class {
             );
             const localKey = scope ? this.getStoredConversationKey(scope) : '';
             const localKeyId = localKey ? await this.conversationKeyId(localKey) : '';
-            let canonicalKeyId = '';
-            if (scope && !this.isDmScope(scope)) {
-                try {
-                    const canonical = await this.fetchCanonicalKeyIds([scope], {
-                        allowCached: !!details.useCachedCanonicalKeyIds,
-                    });
-                    canonicalKeyId = canonical.get(scope) || '';
-                } catch (e) { /* best-effort — see fetchCanonicalKeyIds's own fallback */ }
-            }
             this.flushLogEntries();
             const logBody = document.getElementById('logBody');
             const recentLog = logBody
@@ -232,8 +205,10 @@ ZaliMixin(ZaliInterface, class {
                 messageTimestamp: details.messageTimestamp || '',
                 hasLocalKey: !!localKey,
                 localKeyId,
-                canonicalKeyId,
-                keyMatches: (localKeyId && canonicalKeyId) ? (localKeyId === canonicalKeyId) : null,
+                // Реестра канонических ключей у клиента больше нет; поля остаются
+                // пустыми ради формы отчёта, которую читает сервер.
+                canonicalKeyId: '',
+                keyMatches: null,
                 deviceId: this.currentDeviceId(),
                 platform: this.hasNativeBridge() ? 'native' : 'browser',
                 userAgent: (typeof navigator !== 'undefined' && navigator.userAgent) || '',

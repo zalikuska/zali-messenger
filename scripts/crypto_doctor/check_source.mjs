@@ -78,17 +78,20 @@ record('the republish answer offers every candidate, not just the active key',
     const body = start > -1 ? src.slice(start, src.indexOf('\n    }\n', start)) : '';
     const dm = body.indexOf('this.isDmScope(scope)');
     const random = body.indexOf('randomBase64(');
-    record('a DM key is derived before any random key could be generated',
-        dm > -1 && random > -1 && dm < random, `isDmScope@${dm} randomBase64@${random}`);
+    // С уходом реестра случайного ключа в разрешении нет вовсе — ни для какого scope.
+    record('a DM key is derived, and no random key is ever generated on resolve',
+        dm > -1 && random === -1, `isDmScope@${dm} randomBase64@${random}`);
     record('getStoredConversationKey returns only the derived key for a DM scope',
         /getStoredConversationKey\(scope\)\s*\{[\s\S]{0,200}?isDmScope\(key\)\) return this\.derivedDmSendKey\(key\)/.test(src));
     record('the DM ML-KEM encapsulation is deterministic (seeded from the account key)',
         /ZaliMlKem768\.encapsulate\(target\.ek,\s*m\)/.test(src));
 }
 
-// A failed lookup must never be read as "no canonical key exists".
-record('a failed canonical lookup returns the cache, never an empty answer',
-    /fetchCanonicalKeyIds[\s\S]{0,1400}?catch[\s\S]{0,200}?return this\.canonicalKeyIdCache\(\)/.test(src));
+// Личка и каналы выводят ключ, а реестр канонических ключей (claim/lookup/takeover), который
+// выбирал между случайными ключами, клиенту больше не нужен — и не должен вернуться.
+record('the client no longer claims or looks up canonical conversation keys',
+    !/apiRoutes\.conversationKeys\.(claim|lookup)\b/.test(src)
+    && !/\basync (claimConversationKey|fetchCanonicalKeyIds|reconcileConversationKey|requestStaleCanonicalTakeover)\(/.test(src));
 
 // A decrypt failure has to trigger recovery, not just telemetry.
 // Requiring the definition to exist is not enough — deleting just the call site
@@ -127,15 +130,7 @@ record('envelope decryption verifies the recipient device',
 // Concurrent read-modify-write over the key store must be serialized.
 record('the key store is written under the write lock',
     /withConversationKeysWriteLock/.test(src)
-    && /promoteCanonicalConversationKey[\s\S]{0,400}?withConversationKeysWriteLock/.test(src));
-
-// The registry must only ever see a fingerprint.
-{
-    const claim = src.slice(src.indexOf('async claimConversationKey('), src.indexOf('async requestKeyRepublish('));
-    record('the claim request sends a key id, never the key',
-        /keyId/.test(claim) && !/body: JSON\.stringify\(\{[^}]*key:/.test(claim),
-        'claimConversationKey body must contain keyId only');
-}
+    && /_syncIncomingKeyEnvelopesImpl[\s\S]*?withConversationKeysWriteLock/.test(src));
 
 // Every native shell must derive the DM scope the way the web layer files its keys:
 // lowercased, sorted on the lowercased names. A shell that skips lowercasing never
