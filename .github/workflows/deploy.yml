@@ -1,7 +1,7 @@
 name: Deploy
 
-# Автовыкладка на прод после CI (решение владельца, 2026-12-05): когда server.yml или
-# build.yml успешно закончились на main, `scripts/deploy.py auto` выкладывает то, что они
+# Автовыкладка на прод после CI (решение владельца, 2026-12-05): когда server.yml,
+# build.yml или build-macos.yml успешно закончились на main, `scripts/deploy.py auto` выкладывает то, что они
 # собрали, — сервер, сайт msg.zalikus.org, релизы macOS/Windows/Android (если версия
 # коммита новее опубликованной). Шаг, чей workflow ещё идёт, ждёт следующего запуска;
 # сделанный — пропускается. Подробности и модель доверия — в docstring deploy.py.
@@ -13,7 +13,7 @@ name: Deploy
 # scripts/deploy/ci_secrets.sh.
 on:
   workflow_run:
-    workflows: ["Server build", "Build apps"]
+    workflows: ["Server build", "Build apps", "Build macOS"]
     types: [completed]
     branches: [main]
   workflow_dispatch:

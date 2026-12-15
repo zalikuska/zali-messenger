@@ -1,13 +1,12 @@
 name: Build apps
 
-# Собирает все клиенты: macOS, Windows (exe + онлайн-установщик), Android,
-# а также standalone веб-клиент (WASM). Тесты — в ci.yml.
+# Собирает клиенты: Windows (exe + онлайн-установщик), Android, а также standalone
+# веб-клиент (WASM). macOS — отдельный workflow build-macos.yml: очередь macOS-раннеров
+# GitHub не должна задерживать выкладку остального. Тесты — в ci.yml.
 #
 # Артефакты грузятся БЕЗ повторной упаковки (`archive: false`, upload-artifact v7):
 # GitHub не заворачивает одиночный файл в zip поверх уже готового, а имя
-# артефакта = имя файла. Единственный zip — macOS, и он нужен по делу:
-# `.app` это каталог, а апдейтер (`UpdateService.installAndRelaunch`) ждёт именно
-# `ditto`-архив.
+# артефакта = имя файла.
 on:
   push:
     branches: [main]
@@ -52,87 +51,6 @@ env:
   ZALI_WS_BASE_URL: wss://msgs.zalikus.org
 
 jobs:
-  macos:
-    name: macOS
-    runs-on: macos-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-      id-token: write      # attestation (Sigstore) — её проверяет scripts/deploy.py
-      attestations: write
-    env:
-      # Сертификат «ZaliMessenger Local» (scripts/deploy/ci_secrets.sh). Без него бандл
-      # подписан ad-hoc — уведомления macOS не работают, — и артефакт получает имя
-      # -unsigned: автовыкладка (deploy.yml) такой не публикует.
-      HAS_SIGNING: ${{ secrets.MACOS_SIGNING_P12 != '' && github.event_name != 'pull_request' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-
-      - uses: ./.github/actions/rust-cache
-        with:
-          workspaces: "core -> target"
-          key: macos-app
-
-      # Самоподписанный сертификат — во временную связку раннера и в доверенные для
-      # codeSign: иначе `security find-identity -v` его не покажет, и build_app.sh уйдёт в ad-hoc.
-      - name: Import signing certificate
-        if: env.HAS_SIGNING == 'true'
-        env:
-          P12: ${{ secrets.MACOS_SIGNING_P12 }}
-          P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
-        run: |
-          KC="$RUNNER_TEMP/zali-signing.keychain-db"
-          KCPW=$(openssl rand -hex 16)
-          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/signing.p12"
-          security create-keychain -p "$KCPW" "$KC"
-          security set-keychain-settings -lut 21600 "$KC"
-          security unlock-keychain -p "$KCPW" "$KC"
-          security import "$RUNNER_TEMP/signing.p12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign
-          rm -f "$RUNNER_TEMP/signing.p12"
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$KCPW" "$KC" >/dev/null
-          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
-          security find-certificate -c "ZaliMessenger Local" -p "$KC" > "$RUNNER_TEMP/signing.pem"
-          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/signing.pem"
-          security find-identity -v -p codesigning "$KC" | grep -q "ZaliMessenger Local"
-
-      # bundle_web.py → ядро (--features apm,sfu) → swift build → .app → подпись → самопроверка
-      # на ссылки вне бандла: всё делает сам скрипт.
-      - name: Build ZaliMessenger.app
-        run: ./scripts/build_app.sh
-
-      # Именно ditto: он сохраняет симлинки и права, и им же апдейтер распаковывает.
-      # Публикуемое имя — только у бандла, подписанного «ZaliMessenger Local» (Authority
-      # codesign печатает лишь с -dvv: с -dv проверка молча считала всё ad-hoc).
-      - name: Package .app
-        id: pkg
-        run: |
-          VER=$(sed -n 's/^APP_VERSION="\(.*\)"/\1/p' scripts/build_app.sh)
-          if codesign -dvv ZaliMessenger.app 2>&1 | grep -q '^Authority=ZaliMessenger Local'; then
-            FILE="ZaliMessenger-$VER.zip"
-          else
-            FILE="ZaliMessenger-$VER-unsigned.zip"
-            echo "::warning::бандл подписан ad-hoc — не для публикации"
-          fi
-          ditto -c -k --keepParent ZaliMessenger.app "$FILE"
-          echo "file=$FILE" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          path: ${{ steps.pkg.outputs.file }}
-          archive: false
-          if-no-files-found: error
-
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        if: github.event_name != 'pull_request'
-        with:
-          subject-path: ${{ steps.pkg.outputs.file }}
-
   windows:
     name: Windows
     runs-on: windows-latest

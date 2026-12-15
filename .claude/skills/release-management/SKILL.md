@@ -52,7 +52,7 @@ Cargo требует строгий SemVer, поэтому `apps/windows/Cargo.t
 `zali-ops-deploy`). На VPS больше ничего не собирается и не пуллится.
 
 - **Автовыкладка (решение владельца, 2026-12-05):** `git push origin main` — и всё.
-  `.github/workflows/deploy.yml` запускается после каждого успешного `server.yml`/`build.yml`
+  `.github/workflows/deploy.yml` запускается после каждого успешного `server.yml`/`build.yml`/`build-macos.yml` (macOS — отдельный workflow: очередь macOS-раннеров не задерживает остальное; не собрался — релиз macOS ждёт, прочие уходят)
   на main и зовёт `deploy.py auto`: сервер → сайт `msg.zalikus.org` → релизы macOS/Windows/
   Android. Шаг, чей workflow ещё идёт, ждёт следующего запуска (окончание второго workflow
   запустит deploy.yml снова); сделанный пропускается; коммит старее выложенного (по истории

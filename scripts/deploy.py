@@ -59,6 +59,7 @@ NAMESPACE = "zali-deploy@zalikus"
 PRINCIPAL = "zali-deploy"
 WORKFLOW = ".github/workflows/server.yml"
 BUILD_WORKFLOW = ".github/workflows/build.yml"
+MACOS_WORKFLOW = ".github/workflows/build-macos.yml"
 ARTIFACT = "zali_server-linux-x86_64"
 PLATFORM_EXT = {"macos": "zip", "windows": "exe", "android": "apk"}
 PATCH_NOTES_DIR = ROOT / "docs" / "patchnotes"
@@ -444,7 +445,7 @@ def runs_for_commit(repo, commit):
     запускался (его пути не менялись). Незавершённые не ждём: их окончание само запустит
     deploy.yml ещё раз."""
     found = {}
-    for workflow in (WORKFLOW, BUILD_WORKFLOW):
+    for workflow in (WORKFLOW, BUILD_WORKFLOW, MACOS_WORKFLOW):
         name = workflow.rsplit("/", 1)[-1]
         listing = gh_json(f"repos/{repo}/actions/workflows/{name}/runs?head_sha={commit}&per_page=10")
         runs = [r for r in listing.get("workflow_runs", [])
@@ -569,13 +570,31 @@ def cmd_auto(cfg, args):
                 print(f"{platform}: опубликована {current} — {version} не новее, пропускаю")
                 continue
             name = f"ZaliMessenger-{version}.{ext}"
-            if name not in names:
+            if platform == "macos":
+                # macOS собирает отдельный workflow: не готов — остальное выходит без него,
+                # а его завершение само запустит deploy.yml ещё раз.
+                mac_run = runs[MACOS_WORKFLOW]
+                if not mac_run:
+                    print("macos: build-macos.yml для этого коммита не запускался — пропускаю")
+                    continue
+                if mac_run.get("status") != "completed":
+                    print(f"macos: сборка {mac_run['id']} ещё идёт — выложу, когда закончится")
+                    continue
+                if mac_run.get("conclusion") != "success":
+                    print(f"ВНИМАНИЕ: macos: сборка {mac_run['id']}: {mac_run.get('conclusion')} — не публикую")
+                    continue
+                check_run(repo, mac_run, MACOS_WORKFLOW)
+                src_run, src_workflow = mac_run, MACOS_WORKFLOW
+                src_names = artifact_names(repo, mac_run["id"])
+            else:
+                src_run, src_workflow, src_names = build_run, BUILD_WORKFLOW, names
+            if name not in src_names:
                 unsigned = f"ZaliMessenger-{version}-unsigned.{ext}"
-                why = "собрана без ключа подписи (секрет не задан)" if unsigned in names else "артефакта нет"
+                why = "собрана без ключа подписи (секрет не задан)" if unsigned in src_names else "артефакта нет"
                 print(f"ВНИМАНИЕ: {platform}: {name} — {why}, не публикую")
                 continue
-            path = download_artifact(repo, build_run["id"], name, workdir)
-            verify_attestation(repo, path, BUILD_WORKFLOW, build_run, args.allow_unattested)
+            path = download_artifact(repo, src_run["id"], name, workdir)
+            verify_attestation(repo, path, src_workflow, src_run, args.allow_unattested)
             try:
                 body, media = release_sign.signed_release(
                     platform, version, f"{base}/releases/{name}", file=str(path), notes=notes,
