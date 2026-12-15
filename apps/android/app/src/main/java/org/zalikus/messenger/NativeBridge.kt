@@ -2360,12 +2360,17 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
     }
 
     /**
-     * Один раз за установку — системный вопрос «не ограничивать работу в фоне». Под экономией
-     * батареи (Doze, App Standby) FCM с высоким приоритетом понижается до обычного, когда
-     * приложение долго не открывали: пуш приходит пачкой при следующем пробуждении, а сокет
-     * приложения в фоне рвётся раньше. Спрашиваем уже после разрешения на уведомления (при
-     * следующем входе), чтобы два системных окна не налезали друг на друга. Приложение не из
-     * Play — ограничение Play на это разрешение к нему не относится.
+     * Один раз за установку — открываем системный экран «Оптимизация батареи», где человек сам
+     * выбирает «не ограничивать» для приложения. Под экономией батареи (Doze, App Standby) FCM с
+     * высоким приоритетом понижается до обычного, когда приложение долго не открывали: пуш приходит
+     * пачкой при следующем пробуждении, а сокет приложения в фоне рвётся раньше. Спрашиваем уже
+     * после разрешения на уведомления (при следующем входе), чтобы два системных окна не налезали
+     * друг на друга.
+     *
+     * Прямой диалог (ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS) требует разрешения
+     * REQUEST_IGNORE_BATTERY_OPTIMIZATIONS в манифесте — Play Protect блокирует установку APK с
+     * ним (0.2b107–0.2b112, проверено на телефоне и в эмуляторе), поэтому разрешения нет, а экран
+     * настроек открывается без него.
      */
     private fun requestBatteryOptimizationExemptionOnce() {
         val activity = context as? Activity ?: return
@@ -2376,10 +2381,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         prefs.edit().putBoolean(BATTERY_PROMPT_ASKED, true).apply()
         try {
             activity.startActivity(
-                android.content.Intent(
-                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                    android.net.Uri.parse("package:${context.packageName}"),
-                )
+                android.content.Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
             )
         } catch (e: Exception) {
             android.util.Log.w("ZaliNative", "battery optimization prompt failed: ${e.message}")
