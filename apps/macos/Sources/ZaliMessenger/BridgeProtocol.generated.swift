@@ -39,7 +39,6 @@ enum BridgeProtocolMessageType: String, CaseIterable {
     case resolveTenor = "RESOLVE_TENOR"
     case saveMessageCache = "SAVE_MESSAGE_CACHE"
     case savePendingOutbox = "SAVE_PENDING_OUTBOX"
-    case saveStyle = "SAVE_STYLE"
     case screenRotation = "SCREEN_ROTATION"
     case sendMessage = "SEND_MESSAGE"
     case setAppearance = "SET_APPEARANCE"

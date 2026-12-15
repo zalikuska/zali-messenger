@@ -260,8 +260,15 @@ self.addEventListener('fetch', (event) => {
     // while the native shells, which embed the bundle at build time, did get them.
     // The shell is a handful of files off the same origin; paying one conditional
     // request for it is cheaper than debugging a version skew nobody can see.
+    //
+    // `cache: 'no-cache'` — всегда с условным запросом (If-None-Match → 304). Без него
+    // fetch() идёт через HTTP-кеш браузера, а nginx отдаёт каркас без Cache-Control и
+    // с Last-Modified 2000 года: эвристика кеша считает такой файл свежим на годы, и
+    // index.html (со ссылкой app.js?v=…) не перепроверялся — браузерные клиенты
+    // сидели на старой сборке, хотя network-first формально включён (0.2b107: у
+    // обновлённых собеседников не было флага dm-derived-v1, отправка блокировалась).
     event.respondWith(
-        fetch(event.request)
+        fetch(event.request, { cache: 'no-cache' })
             .then((response) => {
                 // Кешируем только сам каркас: URL с query (`/?open={"sender":…}` из
                 // уведомлений и т. п.) копили в CacheStorage имена собеседников и

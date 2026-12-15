@@ -311,7 +311,7 @@ ZaliMixin(ZaliInterface, class {
             </button>
             <div class="peer-context-menu-volume">
                 <div class="peer-context-menu-volume-head"><span>Громкость</span><strong id="screenVolumeValue">${percent}%</strong></div>
-                <input type="range" min="0" max="100" step="5" value="${percent}" id="screenVolumeRange"
+                <input type="range" min="0" max="100" step="5" value="${percent}" id="screenVolumeRange" data-unit="%" data-default="100"
                        class="peer-context-menu-range" aria-label="Громкость звука демонстрации">
             </div>
         ` : `
@@ -337,12 +337,9 @@ ZaliMixin(ZaliInterface, class {
         });
         const range = menu.querySelector('#screenVolumeRange');
         const label = menu.querySelector('#screenVolumeValue');
-        const paintRange = (value) => range?.style.setProperty('--fill', `${Math.max(0, Math.min(100, value))}%`);
-        paintRange(percent);
         range?.addEventListener('input', () => {
             const value = Number(range.value) || 0;
             if (label) label.textContent = `${value}%`;
-            paintRange(value);
             this.setScreenVolumePercent(name, value);
         });
 
@@ -441,7 +438,7 @@ ZaliMixin(ZaliInterface, class {
         menu.innerHTML = `${chatItem}${profileItems}${pinItem}${recoveryItem}${muteItem}${localItems}
             ${(fromVoice && isSelf) ? '' : `<div class="peer-context-menu-volume">
                 <div class="peer-context-menu-volume-head"><span>Громкость</span><strong id="contactVolumeValue">${percent}%</strong></div>
-                <input type="range" min="0" max="200" step="5" value="${percent}" id="contactVolumeRange"
+                <input type="range" min="0" max="200" step="5" value="${percent}" id="contactVolumeRange" data-unit="%" data-default="100"
                        class="peer-context-menu-range" aria-label="Громкость собеседника">
             </div>`}
             ${(isSelf || fromVoice) ? '' : `
@@ -524,16 +521,11 @@ ZaliMixin(ZaliInterface, class {
         });
         const range = menu.querySelector('#contactVolumeRange');
         const label = menu.querySelector('#contactVolumeValue');
-        // Шкала 0–200 %, поэтому доля закрашенной части — это value/200,
-        // а не value: без пересчёта 100 % заливало бы ползунок целиком.
-        const paintRange = (value) => range?.style.setProperty('--fill', `${Math.max(0, Math.min(100, value / 2))}%`);
-        paintRange(percent);
         range?.addEventListener('input', () => {
             // 0 — валидное значение (полная тишина): `|| 100` отправляло ползунок с нуля на 100 %.
             const parsed = Number(range.value);
             const value = Number.isFinite(parsed) ? parsed : 100;
             if (label) label.textContent = `${value}%`;
-            paintRange(value);
             this.setPeerVolumePercent(name, value);
         });
 

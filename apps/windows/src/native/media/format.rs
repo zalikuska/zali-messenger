@@ -331,7 +331,7 @@ impl Processing {
 /// Тонкая настройка обработки микрофона (зеркало core `VoiceTuning`, но без зависимости от
 /// фичи `apm`: разбор страницы тестируется везде). Страница шлёт её в `options.tuning`
 /// (`start` и `set_processing`): `nsStrength`, `gateEnabled`, `gateSensitivity`, `gateHoldMs`,
-/// `gateDepthDb`, `agcTargetDbfs`; отсутствующее поле остаётся прежним. Диапазоны — как в core.
+/// `gateDepthDb`, `agcTargetDbfs`, `voiceCompression`; отсутствующее поле остаётся прежним. Диапазоны — как в core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tuning {
     pub ns_strength: u8,
@@ -340,10 +340,11 @@ pub struct Tuning {
     pub gate_hold_ms: u16,
     pub gate_depth_db: u8,
     pub agc_target_dbfs: i8,
+    pub compression: u8,
 }
 
 impl Tuning {
-    pub const DEFAULT: Self = Self { ns_strength: 100, gate_enabled: true, gate_sensitivity: 50, gate_hold_ms: 300, gate_depth_db: 40, agc_target_dbfs: -24 };
+    pub const DEFAULT: Self = Self { ns_strength: 100, gate_enabled: true, gate_sensitivity: 50, gate_hold_ms: 300, gate_depth_db: 40, agc_target_dbfs: -18, compression: 100 };
 
     pub fn from_options(options: &serde_json::Value, fallback: Self) -> Self {
         let Some(obj) = options.get("tuning").filter(|v| v.is_object()) else { return fallback };
@@ -366,6 +367,9 @@ impl Tuning {
         }
         if let Some(v) = num("agcTargetDbfs") {
             t.agc_target_dbfs = v.clamp(-36.0, -12.0) as i8;
+        }
+        if let Some(v) = num("voiceCompression") {
+            t.compression = v.clamp(0.0, 100.0) as u8;
         }
         t
     }

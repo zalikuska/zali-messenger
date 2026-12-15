@@ -179,10 +179,12 @@ class ZaliStyler {
         this.currentTheme = 'lime';
         this._systemQuery = null;
 
-        // CSS variable defaults that can be modified by the styler
+        // Значения переменных текущей схемы (их пишет setTheme инлайном на <html>).
+        // Не сохраняются никуда: схема каждый запуск собирается заново из имени в
+        // localStorage. До 0.2b109 весь этот набор уходил в оболочку (SAVE_STYLE) и
+        // возвращался при запуске отдельным <style> поверх style.css — замороженный
+        // слой, в котором навсегда оставались переменные старых сборок.
         this.currentVars = {};
-        this.currentRadius = 18;
-        this.saveTimer = null;
     }
 
     init(loader) {
@@ -190,9 +192,7 @@ class ZaliStyler {
 
         // Register commands on the bus
         this.bus.registerCommand('zali_styler', 'set_theme',         (themeName) => this.setTheme(themeName));
-        this.bus.registerCommand('zali_styler', 'set_variable',      (name, val) => this.setVariable(name, val));
         this.bus.registerCommand('zali_styler', 'get_themes',        ()          => Object.keys(this.themes));
-        this.bus.registerCommand('zali_styler', 'save_style',        ()          => this.saveStyleToNative());
         this.bus.registerCommand('zali_styler', 'set_key',           (key)       => this.setKey(key));
         this.bus.registerCommand('zali_styler', 'set_appearance',    (mode)      => this.setAppearance(mode));
         this.bus.registerCommand('zali_styler', 'get_appearance',    ()          => ({ mode: this.appearance, resolved: this.resolvedAppearance() }));
@@ -202,25 +202,13 @@ class ZaliStyler {
         this.appearance = this.loadStoredAppearance();
         this._watchSystemAppearance();
 
-        // Load saved style from UserDefaults if available
-        const restoredSavedStyle = this._loadSavedStyle();
-
         const storedKey = this._loadStoredKey();
         if (storedKey) {
             this.setKey(storedKey);
         }
 
         const storedTheme = this.loadStoredThemeName();
-        if (storedTheme && this.themes[storedTheme]) {
-            this.setTheme(storedTheme, { persist: false, remember: false });
-        } else if (!restoredSavedStyle || this.resolvedAppearance() === 'light') {
-            // Сохранённый CSS без имени схемы — тёмная lime из старых сборок;
-            // в светлой теме он не годится, поэтому ставим схему явно.
-            this.setTheme('lime', { persist: false, remember: false });
-        } else {
-            this.markActiveThemeButton(storedTheme || '');
-            this._applyAppearanceAttrs();
-        }
+        this.setTheme(storedTheme && this.themes[storedTheme] ? storedTheme : 'lime', { remember: false });
         this.markActiveAppearanceButton();
     }
 
@@ -453,44 +441,6 @@ class ZaliStyler {
         return '';
     }
 
-    /**
-     * Try to load persisted custom CSS from the app's saved state.
-     * The native layer can inject `window.__ZALI_SAVED_CSS` at startup.
-     */
-    _loadSavedStyle() {
-        if (window.__ZALI_SAVED_CSS) {
-            // Inject the saved CSS blob as a <style> tag override
-            let styleTag = document.getElementById('zali-custom-style');
-            if (!styleTag) {
-                styleTag = document.createElement('style');
-                styleTag.id = 'zali-custom-style';
-                document.head.appendChild(styleTag);
-            }
-            styleTag.textContent = window.__ZALI_SAVED_CSS;
-            this._ingestSavedVars(window.__ZALI_SAVED_CSS);
-            console.log('[zali_styler] Восстановлены сохраненные стили из UserDefaults');
-            return true;
-        }
-        return false;
-    }
-
-    _ingestSavedVars(cssText) {
-        const varRegex = /(--[A-Za-z0-9-_]+)\s*:\s*([^;]+);/g;
-        let match;
-        while ((match = varRegex.exec(cssText)) !== null) {
-            const [, name, value] = match;
-            this.currentVars[name] = value.trim();
-        }
-
-        const radiusValue = this.currentVars['--r-msg'];
-        if (radiusValue) {
-            const parsed = parseInt(radiusValue, 10);
-            if (!Number.isNaN(parsed)) {
-                this.currentRadius = parsed;
-            }
-        }
-    }
-
     nativeBridge() {
         return window.__ZALI_NATIVE || null;
     }
@@ -542,8 +492,7 @@ class ZaliStyler {
         const theme = this.themePalette(themeName);
 
         for (const [key, val] of Object.entries(theme)) {
-            this.setVariable(key, val, { persist: false });
-            this.currentVars[key] = val;
+            this.setVariable(key, val);
         }
 
         if (options.remember !== false) {
@@ -552,26 +501,12 @@ class ZaliStyler {
         this.markActiveThemeButton(themeName);
         this._applyAppearanceAttrs();
         console.log(`[zali_styler] Установлена цветовая схема "${themeName}" (${this.resolvedAppearance()})`);
-        if (options.persist !== false) this.saveStyleToNative();
         return true;
     }
 
-    setVariable(name, val, options = {}) {
+    setVariable(name, val) {
         document.documentElement.style.setProperty(name, val);
         this.currentVars[name] = val;
-        if (options.persist !== false) {
-            this.queueSaveStyle();
-        }
-    }
-
-    queueSaveStyle() {
-        if (this.saveTimer) {
-            clearTimeout(this.saveTimer);
-        }
-        this.saveTimer = setTimeout(() => {
-            this.saveTimer = null;
-            this.saveStyleToNative();
-        }, 120);
     }
 
     setKey(key) {
@@ -624,31 +559,6 @@ class ZaliStyler {
         if (metaEl) {
             metaEl.textContent = meta || 'Контекст: общий ключ';
         }
-    }
-
-    /**
-     * Compiles all current CSS variable overrides into a :root {} block
-     * and sends them to the native Swift layer for persistence in Web/style.css.
-     */
-    saveStyleToNative() {
-        if (!this.nativeSupports('saveStyle')) {
-            console.log('[zali_styler] Native bridge не обнаружен, сохранение пропущено');
-            return;
-        }
-
-        // Build :root override block from all current vars
-        const varLines = Object.entries(this.currentVars)
-            .map(([k, v]) => `    ${k}: ${v};`)
-            .join('\n');
-
-        const cssBlock = `:root {\n${varLines}\n    --r-msg: ${this.currentRadius}px;\n}\n`;
-
-        this.postNativeMessage({
-            type: 'SAVE_STYLE',
-            css: cssBlock
-        });
-
-        console.log('[zali_styler] Стили отправлены на сохранение в Web/style.css');
     }
 }
 window.ZaliStyler = ZaliStyler;

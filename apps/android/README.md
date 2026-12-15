@@ -51,7 +51,7 @@ instead sidesteps the WebView's CORS enforcement entirely (same fix as iOS).
 - **`window.__ZALI_NATIVE_CAPS__` lists every capability explicitly.**
   `window.ZaliAndroidBridge` falls into `bootstrap.js`'s generic "transport"
   branch, whose *defaults* already claim `sendMessage`, `setKey`, `sessionSync`,
-  `saveStyle`, `saveMessageCache` — before those were actually handled here, JS
+  `saveMessageCache` — before those were actually handled here, JS
   believed outgoing messages were natively sent and silently dropped them
   instead of queueing them for retry (`flushPendingOutbox()` in interface.js).
   Set new capabilities explicitly here rather than relying on the branch defaults.

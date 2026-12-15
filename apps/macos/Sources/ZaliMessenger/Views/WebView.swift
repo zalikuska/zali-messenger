@@ -2622,15 +2622,6 @@ struct WebView {
                 // Для Windows (WebView2 не отдаёт console.*): здесь те же строки уже
                 // пришли через consoleHook → zaliLog, второй раз не пишем.
                 case .webLog: break
-                case .saveStyle: do {
-                    let css = dict["css"] as? String ?? ""
-                    UserDefaults.standard.set(css, forKey: "custom_css")
-
-                    DispatchQueue.main.async {
-                        self.consoleLog("Swift: Стили сохранены в UserDefaults")
-                    }
-                }
-
                 case .setAppearance: do {
                     // Светлота окна за веб-темой: «светофоры», системные меню и фон
                     // под WebView (виден при ресайзе). Запоминаем для следующего запуска.
@@ -3035,7 +3026,6 @@ struct WebView {
             "sessionSync": true,
             "networkConfig": true,
             "setKey": true,
-            "saveStyle": true,
             // Светлота окна за темой (SET_APPEARANCE, Services/WindowAppearance.swift).
             "appearance": true,
             "saveMessageCache": true,
@@ -3100,9 +3090,9 @@ struct WebView {
             }
             config.userContentController.addUserScript(WKUserScript(source: probeBootstrap, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         }
-        let savedCss = UserDefaults.standard.string(forKey: "custom_css") ?? ""
-        let savedCssBootstrap = "window.__ZALI_SAVED_CSS = \(WebView.javascriptLiteral(savedCss));"
-        config.userContentController.addUserScript(WKUserScript(source: savedCssBootstrap, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        // До 0.2b109 веб слал по SAVE_STYLE весь :root{} темы, а оболочка вставляла его
+        // слоем поверх style.css на каждом запуске. Тему веб собирает сам из localStorage.
+        UserDefaults.standard.removeObject(forKey: "custom_css")
         let inMemorySavedKey = NetworkService.shared.currentKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let savedKey = inMemorySavedKey.isEmpty ? Coordinator.loadLegacyCryptoKey().trimmingCharacters(in: .whitespacesAndNewlines) : inMemorySavedKey
         let bootstrap = "window.__ZALI_SAVED_KEY = \(WebView.javascriptLiteral(savedKey));"

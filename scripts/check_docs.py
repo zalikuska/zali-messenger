@@ -101,7 +101,7 @@ CLAIMS = [
     ("voice-calls", "через **150 с** после закрытия", "server/src/realtime.rs", r"from_secs\(150\)"),
     ("voice-calls", "`MAX_MESH_VIDEO_PEERS` (15)", "web/src/interface/voice_media.js", r"MAX_MESH_VIDEO_PEERS\(\)\s*\{\s*return 15;"),
     ("voice-calls", "`MAX_MESH_AUDIO_PEERS` (15)", "web/src/interface/voice_media.js", r"MAX_MESH_AUDIO_PEERS\(\)\s*\{\s*return 15;"),
-    ("voice-calls", "Аудио `maxBitrate` — 64 кбит/с", "web/src/interface/voice_media.js", r"maxBitrate = 64000"),
+    ("voice-calls", "Аудио `maxBitrate` — 96 кбит/с", "web/src/interface/voice_media.js", r"maxBitrate = 96000"),
     ("voice-calls", "протокольный `Ping` каждые 20 с", "server/src/realtime.rs", r"interval\(Duration::from_secs\(20\)\)"),
     ("android-client", "`ZaliCoreBridge.MAX_DECRYPT_CANDIDATES` (12)", "apps/android/app/src/main/java/org/zalikus/messenger/ZaliCoreBridge.kt", r"MAX_DECRYPT_CANDIDATES: Int = 12"),
     ("message-lifecycle", "Текст обрезается до 280 символов", "web/src/interface/message_edit.js", r"REPLY_QUOTE_MAX_CHARS\(\)\s*\{\s*return 280;"),

@@ -640,11 +640,12 @@ ZaliMixin(ZaliInterface, class {
                 : empty('Серверов пока нет', 'Создайте свой сервер или войдите по коду', this.emptyActionsHTML('servers')));
             return;
         }
-        const q = String(this.S.searchQ || '').toLowerCase();
+        // Каналы не фильтруются по S.searchQ: это запрос поиска по личкам, а поле
+        // поиска в режиме серверов скрыто (style.css) — человек не увидел бы, почему
+        // список пуст, и не смог бы его очистить.
         const inCallRoomId = this.voiceLiveCallType?.() === 'channel' ? String(this.voice.roomId || '') : '';
         const rows = (server.channels || [])
             .filter(Boolean)
-            .filter(ch => !q || String(ch.name || '').toLowerCase().includes(q))
             .map(ch => {
                 const kind = this.normalizeChannelKind(ch.kind);
                 const active = ch.id === this.S.activeChannel ? ' active' : '';
@@ -677,7 +678,7 @@ ZaliMixin(ZaliInterface, class {
             }).join('');
         const html = rows
             ? `<div class="sidebar-channel-list">${rows}</div>`
-            : empty(q ? 'Ничего не найдено' : 'Каналов нет', q ? 'Попробуйте другой запрос' : 'Создайте канал в настройках сервера');
+            : empty('Каналов нет', 'Создайте канал в настройках сервера');
         this.commitListHTML(target, 'servers', html);
         this.fillVoiceChannelTimers();
         if ((server.channels || []).some(ch => ch && this.normalizeChannelKind(ch.kind) === 'voice')) this.ensureServerVoicePoll();

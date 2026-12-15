@@ -165,6 +165,41 @@ class ZaliNativeAudioSink {
         this.ready = null;
         this.frames = 0;
         this.closed = false;
+        // Плавный мьют/размут (2026-12-14, «сделай размуты более плавными»): усиление кадров
+        // идёт к цели линейно по отсчётам, а не прыгает — без щелчка на обрыве и без рывка
+        // на полную громкость посреди слова. Рампа — по кадрам, которые реально приходят от
+        // оболочки, то есть в реальном времени звука. См. voice_call.js: setVoiceMuted.
+        this.gain = 1;
+        this.gainTarget = 1;
+        this.gainStep = 0;
+    }
+
+    /** Усиление к `target` (0…1) за `ms` миллисекунд звука; 0 мс — сразу. */
+    setGain(target, ms = 0) {
+        this.gainTarget = Math.max(0, Math.min(1, Number(target) || 0));
+        const samples = Math.max(0, Math.round((Number(ms) || 0) * 48));
+        if (!samples) {
+            this.gain = this.gainTarget;
+            this.gainStep = 0;
+            return;
+        }
+        this.gainStep = (this.gainTarget - this.gain) / samples;
+    }
+
+    /** Применяет текущую рампу к кадру (`ch` каналов, чередование). */
+    applyGain(pcm, ch) {
+        if (this.gain === 1 && this.gainTarget === 1) return;
+        const frames = Math.floor(pcm.length / ch);
+        for (let i = 0; i < frames; i++) {
+            if (this.gain !== this.gainTarget) {
+                const next = this.gain + this.gainStep;
+                // Допуск — на накопленную ошибку сложения: иначе рампа «не доходила» на один отсчёт.
+                const reached = this.gainStep > 0 ? next >= this.gainTarget - 1e-6 : next <= this.gainTarget + 1e-6;
+                this.gain = reached ? this.gainTarget : next;
+            }
+            const g = this.gain;
+            for (let c = 0; c < ch; c++) pcm[i * ch + c] *= g;
+        }
     }
 
     static available() {
@@ -214,6 +249,7 @@ class ZaliNativeAudioSink {
         // Отдельная копия: данные транспорта (общая память WebView2) освобождаются сразу.
         const pcm = new Float32Array(count);
         new Uint8Array(pcm.buffer).set(frame.payload.subarray(0, count * 4));
+        this.applyGain(pcm, ch);
         if (this.writer) {
             const data = new AudioData({
                 format: ch > 1 ? 'f32' : 'f32-planar',
@@ -753,6 +789,11 @@ ZaliMixin(ZaliInterface, class {
             }, 'WARN');
             this.endNativeMediaStream(stream, 'start-failed');
             throw error;
+        }
+        // Плавный мьют микрофона (voice_call.js: setVoiceMuted) — через усиление приёмника.
+        if (kind === 'mic' && entry.audio?.track) {
+            const sink = entry.audio;
+            entry.audio.track.__zaliFade = (target, ms) => sink.setGain(target, ms);
         }
         const tracks = [entry.video?.track, entry.audio?.track].filter(Boolean);
         for (const track of tracks) {

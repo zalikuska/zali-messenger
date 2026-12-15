@@ -11,7 +11,8 @@
 //!
 //! ```text
 //!  опорный сигнал (что играет) ──→ ┐
-//!  микрофон → [ФВЧ + AEC3 (sonora)] → [DeepFilterNet3] → [AGC2 адаптивный (sonora)] → [затвор по SNR] → выход
+//!  микрофон → [ФВЧ + AEC3 (sonora)] → [DeepFilterNet3] → [AGC2 адаптивный (sonora)] → [затвор по SNR]
+//!          → [уровень речи] → [разборчивость + компрессор + ограничитель] → выход
 //! ```
 //!
 //! * AEC3 — чистый Rust-порт эхоподавителя WebRTC (`sonora`). На стенде не хуже
@@ -34,6 +35,11 @@
 //!   −47 дБFS — минус 46 дБ на выходе), а встроенный микрофон MacBook даёт речь на
 //!   −30…−45 дБFS (живые звонки 2026-11). Поэтому вход поднимается до уровня, на котором
 //!   DFN3 работает лучше всего, а выход того же кадра делится обратно.
+//! * Последний каскад (`VoiceDynamics`, только с AGC) — то, чем голос в Discord «не теряется»
+//!   на фоне игры: мягкий подъём 2–4 кГц (разборчивость), компрессор 3:1 над уровнем речи
+//!   (громкие слоги не выпрыгивают, тихие концы слов не тонут) и ограничитель пиков на
+//!   −1 дБFS вместо жёсткого среза. Цель уровня по умолчанию — −18 дБFS (было −24: на столько
+//!   же тише звука игр и Discord, жалоба 2026-12-14).
 //! * Предел ослабления шумодава — по тому, насколько речь громче ровного шума: в тихой
 //!   комнате без предела (щелчки снимаются целиком), под сильным шумом 30 дБ — без
 //!   предела DFN3 вместе с шумом съедает тихие куски речи (сходство на белом шуме при
@@ -83,6 +89,10 @@ pub struct VoiceTuning {
     pub gate_depth_db: u8,
     /// Уровень, к которому сводится громкость речи после AGC, дБFS (−36…−12).
     pub agc_target_dbfs: i8,
+    /// Сжатие голоса, 0…100 % (`VoiceDynamics`): 100 — компрессор 3:1 и подъём 3 кГц на +3 дБ
+    /// (ровно и разборчиво на фоне игры), 0 — без сжатия и подъёма, только ограничитель пиков
+    /// (живее и выразительнее).
+    pub compression: u8,
 }
 
 impl VoiceTuning {
@@ -92,7 +102,8 @@ impl VoiceTuning {
         gate_sensitivity: 50,
         gate_hold_ms: 300,
         gate_depth_db: 40,
-        agc_target_dbfs: -24,
+        agc_target_dbfs: -18,
+        compression: 100,
     };
 
     /// Приводит значения к допустимым диапазонам (значения приходят со страницы).
@@ -104,6 +115,7 @@ impl VoiceTuning {
             gate_hold_ms: self.gate_hold_ms.min(2000),
             gate_depth_db: self.gate_depth_db.min(60),
             agc_target_dbfs: self.agc_target_dbfs.clamp(-36, -12),
+            compression: self.compression.min(100),
         }
     }
 
@@ -493,6 +505,7 @@ pub struct VoiceProcessor {
     highpass: Highpass,
     gate: SpeechGate,
     output_level: OutputLevel,
+    dynamics: VoiceDynamics,
     render_fifo: Vec<f32>,
     capture_fifo: Vec<f32>,
     scratch_render: Vec<f32>,
@@ -684,6 +697,7 @@ impl VoiceProcessor {
             highpass: Highpass::new(100.0),
             gate: SpeechGate::new(),
             output_level: OutputLevel::new(),
+            dynamics: VoiceDynamics::new(),
             render_fifo: Vec::with_capacity(FRAME * 4),
             capture_fifo: Vec::with_capacity(FRAME * 4),
             scratch_render: vec![0.0; FRAME],
@@ -714,6 +728,8 @@ impl VoiceProcessor {
         self.tuning = tuning;
         self.gate.apply_tuning(&tuning);
         self.output_level.target_db = tuning.agc_target_dbfs as f32;
+        self.dynamics.target_db = tuning.agc_target_dbfs as f32;
+        self.dynamics.set_strength(tuning.compression);
     }
 
     /// Меняет набор обработок на лету. Состояние AEC сохраняется, если он остаётся включённым.
@@ -727,6 +743,11 @@ impl VoiceProcessor {
             self.align = Aligner::default();
         }
         self.agc.apply_config(agc_config(config));
+        if Self::dynamics_on(config) && !Self::dynamics_on(self.config) {
+            self.dynamics = VoiceDynamics::new();
+            self.dynamics.target_db = self.tuning.agc_target_dbfs as f32;
+            self.dynamics.set_strength(self.tuning.compression);
+        }
         if config.noise_suppression && !self.config.noise_suppression {
             self.atten_lim_db = 100.0;
             self.denoise.set_attenuation_limit(100.0);
@@ -747,6 +768,13 @@ impl VoiceProcessor {
             self.levels.speech = (None, 0);
         }
         self.config = config;
+    }
+
+    /// `VoiceDynamics` настроен на выход `OutputLevel` (компенсация вернёт речь к цели), а
+    /// тот работает только вместе с шумодавом (ему нужна оценка речи затвора). Без шумодава
+    /// компенсация +5 дБ легла бы на голос, который никто не свёл к цели.
+    fn dynamics_on(c: VoiceProcessingConfig) -> bool {
+        c.auto_gain && c.noise_suppression
     }
 
     fn bypass(&self) -> bool {
@@ -1000,7 +1028,10 @@ impl VoiceProcessor {
                 self.denoise.set_attenuation_limit_smooth(lim, std::time::Duration::from_millis(10));
             }
         }
-        // Громкая цель AGC (настройка) может вывести пик за ±1 — обрезаем здесь, а не в конце цепочки.
+        if Self::dynamics_on(self.config) {
+            self.dynamics.process(&mut self.scratch_a);
+        }
+        // Страховка: ограничитель уже держит пики ниже −1 дБFS, без AGC и шумодава его нет.
         for v in self.scratch_a.iter_mut() {
             *v = v.clamp(-1.0, 1.0);
         }
@@ -1276,7 +1307,7 @@ struct OutputLevel {
 }
 
 impl OutputLevel {
-    const TARGET_DB: f32 = -24.0;
+    const TARGET_DB: f32 = -18.0;
     const DEADBAND_DB: f32 = 2.0;
     const MIN_GAIN_DB: f32 = -24.0;
     /// Вверх — добор там, где AGC2 не дотягивает: очень тихий микрофон (−65 дБFS) он
@@ -1309,6 +1340,156 @@ impl OutputLevel {
         let from = self.gain_db;
         self.gain_db = if target < from { (from - Self::DOWN_DB_PER_FRAME).max(target) } else { (from + Self::UP_DB_PER_FRAME).min(target) };
         apply_ramp(frame, (SpeechGate::db_to_lin(from), SpeechGate::db_to_lin(self.gain_db)), false);
+    }
+}
+
+/// Последний каскад голоса (AGC вместе с шумодавом): разборчивость, компрессор, ограничитель.
+///
+/// Уровень речи `OutputLevel` выравнивает медленно (секунды) и держит весь динамический
+/// диапазон фразы: громкие слоги на 10–15 дБ выше тихих концов слов, и на фоне звука игры
+/// тихое пропадает — «неотчётливо», хотя в среднем голос на месте. Discord на этом месте
+/// сжимает голос (AGC WebRTC с цифровой компрессией) — поэтому там «слышно хорошо».
+///
+/// * Подъём 3 кГц (+3 дБ, широкий колокол) — согласные, по которым разбирают слова; именно
+///   эту полосу закрывает музыка и звук игр.
+/// * Компрессор 3:1 по огибающей мощности (атака 5 мс, отпускание 120 мс) с порогом на
+///   `THRESHOLD_OVER_DB` выше цели и мягким коленом; компенсация `MAKEUP_DB` возвращает
+///   средний уровень речи к цели.
+/// * Сила (`VoiceTuning::compression`, 0…1 здесь) ведёт всё сразу: степень 1 + 2·s (до 3:1),
+///   подъём 3·s дБ, компенсация — пропорционально тому, сколько срезает компрессор. 0 —
+///   голос как после `OutputLevel`, только с ограничителем.
+/// * Ограничитель пиков на `CEILING` без задержки: усиление сразу вниз до пика, обратно —
+///   за ~60 мс. Раньше пики за ±1 просто срезались (слышимый хрип на громкой цели).
+struct VoiceDynamics {
+    presence: Biquad,
+    env_pow: f32,
+    comp_gain_db: f32,
+    lim_gain: f32,
+    /// Цель уровня речи, дБFS (`VoiceTuning::agc_target_dbfs`).
+    target_db: f32,
+    /// Сила 0…1 (`VoiceTuning::compression` / 100) и выведенные из неё параметры.
+    strength: f32,
+    ratio: f32,
+    makeup: f32,
+}
+
+impl VoiceDynamics {
+    const PRESENCE_HZ: f32 = 3000.0;
+    const PRESENCE_Q: f32 = 0.8;
+    const PRESENCE_DB: f32 = 3.0;
+    const THRESHOLD_OVER_DB: f32 = 3.0;
+    /// Степень при полной силе.
+    const RATIO: f32 = 3.0;
+    const KNEE_DB: f32 = 6.0;
+    /// Компенсация при полной силе: средний уровень речи остаётся на цели (тест
+    /// `agc_target_moves_the_speech_level`).
+    const MAKEUP_DB: f32 = 5.0;
+    const ATTACK_S: f32 = 0.005;
+    const RELEASE_S: f32 = 0.12;
+    /// −1 дБFS.
+    const CEILING: f32 = 0.891;
+    const LIMITER_RELEASE_S: f32 = 0.06;
+
+    fn new() -> Self {
+        let mut d = Self {
+            presence: Biquad::peaking(Self::PRESENCE_HZ, Self::PRESENCE_Q, Self::PRESENCE_DB),
+            env_pow: 0.0,
+            comp_gain_db: 0.0,
+            lim_gain: 1.0,
+            target_db: VoiceTuning::DEFAULT.agc_target_dbfs as f32,
+            strength: -1.0,
+            ratio: Self::RATIO,
+            makeup: 1.0,
+        };
+        d.set_strength(VoiceTuning::DEFAULT.compression);
+        d
+    }
+
+    /// Сила из настройки (0…100 %). Состояние огибающей и фильтра сохраняется — без щелчка.
+    fn set_strength(&mut self, percent: u8) {
+        let s = percent.min(100) as f32 / 100.0;
+        if s == self.strength {
+            return;
+        }
+        self.strength = s;
+        self.ratio = 1.0 + (Self::RATIO - 1.0) * s;
+        let full = 1.0 - 1.0 / Self::RATIO;
+        self.makeup = SpeechGate::db_to_lin(Self::MAKEUP_DB * (1.0 - 1.0 / self.ratio) / full);
+        self.presence.set_peaking(Self::PRESENCE_HZ, Self::PRESENCE_Q, Self::PRESENCE_DB * s);
+    }
+
+    fn coef(seconds: f32) -> f32 {
+        (-1.0 / (seconds * SAMPLE_RATE as f32)).exp()
+    }
+
+    /// Снижение усиления компрессора, дБ (≤ 0), для уровня `db` — с мягким коленом.
+    fn reduction_db(&self, db: f32) -> f32 {
+        let over = db - (self.target_db + Self::THRESHOLD_OVER_DB);
+        let slope = 1.0 / self.ratio - 1.0;
+        if slope == 0.0 {
+            return 0.0;
+        }
+        let half = Self::KNEE_DB / 2.0;
+        if over <= -half {
+            0.0
+        } else if over >= half {
+            slope * over
+        } else {
+            slope * (over + half) * (over + half) / (2.0 * Self::KNEE_DB)
+        }
+    }
+
+    fn process(&mut self, frame: &mut [f32]) {
+        let (att, rel) = (Self::coef(Self::ATTACK_S), Self::coef(Self::RELEASE_S));
+        let lim_rel = Self::coef(Self::LIMITER_RELEASE_S);
+        let makeup = self.makeup;
+        for v in frame.iter_mut() {
+            let x = self.presence.process(*v);
+            let p = x * x;
+            let c = if p > self.env_pow { att } else { rel };
+            self.env_pow = p + c * (self.env_pow - p);
+            // Огибающая мощности синуса — половина пика: +3 дБ, чтобы порог был в дБFS RMS.
+            let level_db = 10.0 * (self.env_pow * 2.0).max(1e-12).log10();
+            self.comp_gain_db = self.reduction_db(level_db);
+            let y = x * SpeechGate::db_to_lin(self.comp_gain_db) * makeup;
+            let need = if y.abs() * self.lim_gain > Self::CEILING { Self::CEILING / y.abs() } else { 1.0 };
+            self.lim_gain = if need < self.lim_gain { need } else { 1.0 + lim_rel * (self.lim_gain - 1.0) };
+            *v = y * self.lim_gain;
+        }
+    }
+}
+
+/// Биквад RBJ (колокол), состояние между кадрами.
+struct Biquad {
+    b: [f32; 3],
+    a: [f32; 2],
+    x: [f32; 2],
+    y: [f32; 2],
+}
+
+impl Biquad {
+    fn peaking(f0: f32, q: f32, gain_db: f32) -> Self {
+        let mut f = Self { b: [1.0, 0.0, 0.0], a: [0.0, 0.0], x: [0.0; 2], y: [0.0; 2] };
+        f.set_peaking(f0, q, gain_db);
+        f
+    }
+
+    /// Новые коэффициенты, состояние то же (смена на лету без щелчка; 0 дБ — ровно проход).
+    fn set_peaking(&mut self, f0: f32, q: f32, gain_db: f32) {
+        let a_lin = 10f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f32::consts::PI * f0 / SAMPLE_RATE as f32;
+        let alpha = w0.sin() / (2.0 * q);
+        let cos = w0.cos();
+        let a0 = 1.0 + alpha / a_lin;
+        self.b = [(1.0 + alpha * a_lin) / a0, -2.0 * cos / a0, (1.0 - alpha * a_lin) / a0];
+        self.a = [-2.0 * cos / a0, (1.0 - alpha / a_lin) / a0];
+    }
+
+    fn process(&mut self, x0: f32) -> f32 {
+        let y0 = self.b[0] * x0 + self.b[1] * self.x[0] + self.b[2] * self.x[1] - self.a[0] * self.y[0] - self.a[1] * self.y[1];
+        self.x = [x0, self.x[0]];
+        self.y = [y0, self.y[0]];
+        y0
     }
 }
 
@@ -1379,6 +1560,7 @@ pub unsafe extern "C" fn zali_apm_set_tuning(
     gate_hold_ms: u32,
     gate_depth_db: u32,
     agc_target_dbfs: i32,
+    compression: u32,
 ) {
     if apm.is_null() {
         return;
@@ -1390,6 +1572,7 @@ pub unsafe extern "C" fn zali_apm_set_tuning(
         gate_hold_ms: gate_hold_ms.min(2000) as u16,
         gate_depth_db: gate_depth_db.min(60) as u8,
         agc_target_dbfs: agc_target_dbfs.clamp(-36, -12) as i8,
+        compression: compression.min(100) as u8,
     };
     if let Ok(mut inner) = (*apm).inner.lock() {
         inner.set_tuning(tuning);

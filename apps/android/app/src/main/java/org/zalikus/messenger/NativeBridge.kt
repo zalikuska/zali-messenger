@@ -357,7 +357,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
      *
      * `window.ZaliAndroidBridge` falls into `bootstrap.js`'s generic "transport but
      * not macBridge" branch, whose *defaults* already claim `sendMessage`,
-     * `setKey`, `sessionSync`, `saveStyle`, and `saveMessageCache` — before any of
+     * `setKey`, `sessionSync` and `saveMessageCache` — before any of
      * those were actually handled here, JS believed outgoing messages were
      * natively sent and silently dropped them instead of queueing them for retry
      * (`flushPendingOutbox()` in interface.js). Every capability is listed
@@ -413,7 +413,6 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
             setKey: true,
             sendMessage: true,
             sessionSync: false,
-            saveStyle: false,
             // Светлота окна за темой (SET_APPEARANCE → MainActivity.applyAppearance).
             appearance: true,
             // Текстовая копия кеша — в filesDir/MessageCache, байты вложений — по файлу на

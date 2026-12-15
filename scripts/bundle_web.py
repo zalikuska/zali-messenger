@@ -131,20 +131,6 @@ def main():
     if not css_replaced:
         raise RuntimeError("Could not find <link rel=\"stylesheet\" href=\"style.css...\"> in index.html to inline")
 
-    # Inject saved CSS loader script right after <head> open tag or before </head>
-    saved_css_loader = """
-    <script>
-    // Inject persisted custom CSS overrides from UserDefaults (set by native Swift layer)
-    (function() {
-        if (window.__ZALI_SAVED_CSS) {
-            var s = document.createElement('style');
-            s.id = 'zali-custom-style';
-            s.textContent = window.__ZALI_SAVED_CSS;
-            document.head.appendChild(s);
-        }
-    })();
-    </script>"""
-    inline_html = inline_html.replace('</head>', saved_css_loader + '\n</head>')
 
     def parse_ice_servers(raw):
         if not raw:

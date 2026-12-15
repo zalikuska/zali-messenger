@@ -61,6 +61,7 @@ ZaliMixin(ZaliInterface, class {
                 audio.remove?.();
             } catch (e) {}
             this.voice.remoteAudios.delete(name);
+            this.applyAllRemoteBoost?.();
         }
         const video = this.voice.remoteVideos.get(name);
         if (video) {

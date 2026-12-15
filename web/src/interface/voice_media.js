@@ -484,15 +484,22 @@ ZaliMixin(ZaliInterface, class {
         const eol = text.includes('\r\n') ? '\r\n' : '\n';
         const lines = text.split(eol);
         const videoPts = new Set();
+        const opusPts = new Set();
         const withFmtp = new Set();
         for (const line of lines) {
             const rtp = /^a=rtpmap:(\d+) (H264|H265|VP8|VP9|AV1)\/90000/i.exec(line);
             if (rtp) videoPts.add(rtp[1]);
+            const opus = /^a=rtpmap:(\d+) opus\/48000/i.exec(line);
+            if (opus) opusPts.add(opus[1]);
         }
-        if (!videoPts.size) return text;
+        if (!videoPts.size && !opusPts.size) return text;
         const out = [];
         for (const line of lines) {
             const fmtp = /^a=fmtp:(\d+) /.exec(line);
+            if (fmtp && opusPts.has(fmtp[1])) {
+                out.push(this.voiceOpusFmtp(line));
+                continue;
+            }
             if (fmtp && videoPts.has(fmtp[1])) {
                 withFmtp.add(fmtp[1]);
                 out.push(/x-google-start-bitrate=/.test(line) ? line.replace(/x-google-start-bitrate=\d+/, `x-google-start-bitrate=${start}`) : `${line};x-google-start-bitrate=${start}`);
@@ -514,6 +521,24 @@ ZaliMixin(ZaliInterface, class {
             .filter(line => line !== null)
             .join(eol);
     }
+
+    // Голос — Opus 64 кбит/с, как в Discord (2026-12-14: «неотчётливо на фоне другого
+    // звука»). Без этого libwebrtc шлёт речь на ~32 кбит/с: полоса режется, согласные
+    // мылятся, и именно они пропадают под звуком игры. Параметр в НАШЕМ описании говорит
+    // собеседнику, как кодировать то, что он шлёт нам (RFC 7587), — поэтому ставится в
+    // каждое уходящее SDP. FEC — восстановление потерянного пакета из следующего.
+    voiceOpusFmtp(line) {
+        let next = String(line);
+        const set = (key, value) => {
+            const re = new RegExp(`([;\\s])${key}=[^;]*`);
+            next = re.test(next) ? next.replace(re, `$1${key}=${value}`) : `${next};${key}=${value}`;
+        };
+        set('maxaveragebitrate', ZaliInterface.VOICE_OPUS_BITRATE);
+        set('useinbandfec', 1);
+        return next;
+    }
+
+    static get VOICE_OPUS_BITRATE() { return 64000; }
 
     createVoiceOfferFor(entry) {
         if (!entry?.pc) return Promise.reject(new Error('no peer connection'));
@@ -1724,8 +1749,8 @@ ZaliMixin(ZaliInterface, class {
     // The for-of over a typed array also allocated an iterator per call; an index
     // loop reads the same samples with no allocation at all.
     // ── Выравнивание громкости собеседников (2026-11-26) ───────────────────────
-    // Голос каждого по умолчанию сводится к одному уровню речи (−24 дБFS, как у выхода
-    // нативного APM на Mac/Windows): у кого-то тихий микрофон, браузер без AGC или
+    // Голос каждого по умолчанию сводится к одному уровню речи (−18 дБFS с 2026-12-14, как у
+    // выхода нативного APM на Mac/Windows; на −24 голос терялся на фоне звука игр): у кого-то тихий микрофон, браузер без AGC или
     // старая версия клиента — и его «вообще не слышно». Множитель входит в
     // remoteVolumeFactor (prefs.js) — поверх ползунков человека и общего; громче 100 %
     // играет усиленный путь applyRemoteBoost, тише — сам <audio>.
@@ -1739,6 +1764,11 @@ ZaliMixin(ZaliInterface, class {
         let sum = 0;
         for (let i = 0; i < meter.floatData.length; i++) sum += meter.floatData[i] * meter.floatData[i];
         const db = 10 * Math.log10(Math.max(sum / meter.floatData.length, 1e-12));
+        // Источник графа отдаёт звук — теперь через него можно играть панораму (prefs.js).
+        if (!meter.alive && db > -90) {
+            meter.alive = true;
+            this.applyRemoteBoost?.(peer);
+        }
         const st = meter.autoLevel || (meter.autoLevel = { floorDb: -70, levelPow: 0, speech: 0, gainDb: 0, appliedDb: 0 });
         // Шум собеседника — медленный минимум: вниз сразу, вверх 1 дБ/с (тик 80 мс).
         st.floorDb = db < st.floorDb ? db : st.floorDb + 0.08;
@@ -1750,7 +1780,7 @@ ZaliMixin(ZaliInterface, class {
         let target = 0;
         // Решаем после ~2 с голоса: иначе первое «алло» дёргало бы громкость.
         if (st.speech >= 25 && st.levelPow > 0) {
-            const over = 10 * Math.log10(st.levelPow) + 24;
+            const over = 10 * Math.log10(st.levelPow) - ZaliInterface.VOICE_SPEECH_LEVEL_DB;
             if (Math.abs(over) > 3) target = Math.max(-12, Math.min(20, -over));
         }
         // Вверх 3 дБ/с, вниз 12 дБ/с.
@@ -1761,10 +1791,38 @@ ZaliMixin(ZaliInterface, class {
         }
     }
 
+    static get VOICE_SPEECH_LEVEL_DB() { return -18; }
+
     remoteAutoGain(peer) {
         if (this.audioPrefs?.autoLevelRemote === false) return 1;
         const st = this.voice?.meterRemote?.get(String(peer || '').trim())?.autoLevel;
         return st ? 10 ** (st.appliedDb / 20) : 1;
+    }
+
+    // Уровень ГОЛОСА для индикаторов (кольцо «говорит», полосы уровня), а не всего сигнала
+    // (2026-12-14: «показатели громкости показывают сырую, до очистки»). Прежний
+    // computeAnalyserLevel мерил RMS всего сигнала с 8-битного анализатора: остаток шума
+    // после шумодава (дыхание, вентилятор, клавиатура в паузах), поднятый новым уровнем голоса
+    // −18 дБ, зажигал кольцо, хотя собеседники его почти не слышат. Теперь — по float-данным,
+    // относительно медленного минимума шума этого же источника: тишина и ровный фон — 0,
+    // голос — от VOICE_LEVEL_OVER_FLOOR_DB над шумом. Шкала 0…1 та же, что у прежнего.
+    static get VOICE_LEVEL_OVER_FLOOR_DB() { return 8; }
+
+    computeVoiceLevel(meter) {
+        const analyser = meter?.analyser;
+        if (!analyser) return 0;
+        if (typeof analyser.getFloatTimeDomainData !== 'function') return this.computeAnalyserLevel(analyser, meter.data);
+        if (!meter.floatData || meter.floatData.length !== analyser.fftSize) meter.floatData = new Float32Array(analyser.fftSize);
+        analyser.getFloatTimeDomainData(meter.floatData);
+        let sum = 0;
+        for (let i = 0; i < meter.floatData.length; i++) sum += meter.floatData[i] * meter.floatData[i];
+        const db = 10 * Math.log10(Math.max(sum / meter.floatData.length, 1e-12));
+        // Минимум шума: вниз сразу, вверх 1 дБ/с (тик ~125 мс) — фразы его не поднимают.
+        const floor = Number.isFinite(meter.voiceFloorDb) ? meter.voiceFloorDb : db;
+        meter.voiceFloorDb = db < floor ? db : floor + 0.125;
+        const gate = Math.max(meter.voiceFloorDb + ZaliInterface.VOICE_LEVEL_OVER_FLOOR_DB, -60);
+        // Над порогом — 0…1 на 36 дБ: тихая речь ~0,2, обычная ~0,5, громкая — к 1.
+        return Math.max(0, Math.min(1, (db - gate) / 36));
     }
 
     computeAnalyserLevel(analyser, buffer = null) {
@@ -1865,7 +1923,7 @@ ZaliMixin(ZaliInterface, class {
 
         let localLevel = 0;
         if (localMeter?.analyser) {
-            localLevel = this.computeAnalyserLevel(localMeter.analyser, localMeter.data);
+            localLevel = this.computeVoiceLevel(localMeter);
         }
 
         let remoteLevel = 0;
@@ -1874,7 +1932,7 @@ ZaliMixin(ZaliInterface, class {
         const tileLevels = {};
         for (const item of remoteMeters) {
             this.updateRemoteAutoLevel(item.peer, item.meter);
-            const level = this.computeAnalyserLevel(item.meter.analyser, item.meter.data);
+            const level = this.computeVoiceLevel(item.meter);
             remoteLevel = Math.max(remoteLevel, level);
             tileLevels[String(item.peer || '').trim().toLowerCase()] = Math.round(level * 100);
         }
@@ -1894,16 +1952,15 @@ ZaliMixin(ZaliInterface, class {
         }
     }
 
-    // 512 kbit/s was not a limit, it was a decoration: Opus voice runs at 24–32
-    // kbit/s and would never have reached it. 64 kbit/s is still twice what the
-    // encoder asks for — no quality is given up — while actually bounding a runaway
-    // encoder, which matters because in a mesh this is paid once PER PEER.
+    // 512 kbit/s was not a limit, it was a decoration. Since 2026-12-14 Opus runs at
+    // 64 kbit/s (voiceOpusFmtp, as Discord); the cap sits above it with room for RTP
+    // overhead and still bounds a runaway encoder, paid once PER PEER in a mesh.
     async applyVoiceAudioBitrateLimit(sender) {
         if (!sender) return;
         try {
             const params = sender.getParameters();
             if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-            params.encodings[0].maxBitrate = 64000;
+            params.encodings[0].maxBitrate = 96000;
             await sender.setParameters(params);
         } catch (error) {
             this.voiceTrace('audio-bitrate-limit-failed', { error: error?.message || String(error) }, 'WARN');
@@ -2154,7 +2211,8 @@ ZaliMixin(ZaliInterface, class {
         }
         audio.srcObject = stream;
         this.ensureMeterEntry(name, stream);
-        this.applyRemoteBoost(name);
+        // Новый собеседник сдвигает места остальных на панораме (prefs.js, voicePan).
+        this.applyAllRemoteBoost();
         if (this.audioPrefs?.speakerDeviceId && typeof audio.setSinkId === 'function') {
             audio.setSinkId(this.audioPrefs.speakerDeviceId).catch(error => {
                 this.voiceTrace?.('speaker-sink-failed', { peer: name, error: error?.message || String(error) }, 'WARN');

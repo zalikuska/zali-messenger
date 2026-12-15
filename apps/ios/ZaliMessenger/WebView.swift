@@ -127,7 +127,6 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
             setKey: true,
             sendMessage: true,
             sessionSync: false,
-            saveStyle: false,
             saveMessageCache: false,
             downloadAttachment: true,
             serverHistory: false,

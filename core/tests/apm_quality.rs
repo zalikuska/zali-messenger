@@ -836,7 +836,8 @@ fn speech_survives_moderate_room_noise() {
 fn every_mic_lands_at_one_speech_level() {
     // Любой микрофон, от очень тихого −65 до громкого −10 дБFS, выходит к собеседникам на одном
     // уровне. До 2026-11-26 AGC2 только поднимал тихих: −18 и −10 выходили на −19 и −11,
-    // остальные — на −24, а −65 — на −32 (см. `OutputLevel`). Плюс ни одного съеденного начала фразы.
+    // остальные — на −24, а −65 — на −32 (см. `OutputLevel`). Цель — `VoiceTuning::DEFAULT` (−18 с
+    // 2026-12-14). Плюс ни одного съеденного начала фразы.
     let base = live_like_speech();
     let fd = |x: &[f32]| -> Vec<f64> { x.chunks(FRAME).map(|c| 10.0 * (energy(c) / FRAME as f64).max(1e-12).log10()).collect() };
     let cd = fd(&base);
@@ -876,7 +877,8 @@ fn every_mic_lands_at_one_speech_level() {
         let on_avg = onset.iter().sum::<f64>() / onset.len() as f64;
         let on_max = onset.iter().cloned().fold(-99.0, f64::max);
         eprintln!("in {in_db}: out speech {lvl:.1} dBFS (steady {lvl_steady:.1}), onset avg {on_avg:+.1} max {on_max:+.1}, lost head {lost_head} tail {lost_tail} of {tot}");
-        assert!((lvl_steady + 24.0).abs() <= 2.5, "in {in_db}: steady {lvl_steady:.1}");
+        let target = VoiceTuning::DEFAULT.agc_target_dbfs as f64;
+        assert!((lvl_steady - target).abs() <= 2.5, "in {in_db}: steady {lvl_steady:.1}");
         assert!(on_max < 4.0, "in {in_db}: onset {on_max:+.1}");
         // Края фраз — кадры до −27 дБ от речи: у микрофона −65 это −92 дБFS, ниже любого
         // реального шума, их проверять бессмысленно.
@@ -962,7 +964,7 @@ fn default_tuning_is_a_no_op() {
     let (mic, _, _) = clicks_between_phrases();
     assert_eq!(run(AGC, &vec![0.0; mic.len()], &mic), run_tuned(AGC, VoiceTuning::DEFAULT, &mic));
     // И значения вне диапазона обрезаются, а не ломают обработку.
-    let wild = VoiceTuning { ns_strength: 255, gate_enabled: true, gate_sensitivity: 255, gate_hold_ms: 60_000, gate_depth_db: 255, agc_target_dbfs: 100 };
+    let wild = VoiceTuning { ns_strength: 255, gate_enabled: true, gate_sensitivity: 255, gate_hold_ms: 60_000, gate_depth_db: 255, agc_target_dbfs: 100, compression: 255 };
     let out = run_tuned(AGC, wild, &mic);
     assert!(out.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
 }
@@ -1056,13 +1058,13 @@ fn agc_target_moves_the_speech_level() {
 fn ffi_set_tuning_matches_the_rust_api() {
     use zali_messenger_core::audio_processing::*;
     let (mic, _, _) = clicks_between_phrases();
-    let tuning = VoiceTuning { ns_strength: 60, gate_enabled: false, gate_sensitivity: 70, gate_hold_ms: 500, gate_depth_db: 20, agc_target_dbfs: -20 };
+    let tuning = VoiceTuning { ns_strength: 60, gate_enabled: false, gate_sensitivity: 70, gate_hold_ms: 500, gate_depth_db: 20, agc_target_dbfs: -20, compression: 40 };
     let expected = run_tuned(AGC, tuning, &mic);
     let apm = zali_apm_new(false, true, true);
     let mut got = Vec::new();
     let mut buf = vec![0.0f32; 4096];
     unsafe {
-        zali_apm_set_tuning(apm, 60, false, 70, 500, 20, -20);
+        zali_apm_set_tuning(apm, 60, false, 70, 500, 20, -20, 40);
         for chunk in mic.chunks(FRAME) {
             let k = zali_apm_process_capture(apm, chunk.as_ptr(), chunk.len(), buf.as_mut_ptr(), buf.len());
             got.extend_from_slice(&buf[..k]);
@@ -1121,3 +1123,60 @@ fn echo_before_the_reference_by_timestamps_is_found_by_the_probe() {
     }
 }
 
+
+#[test]
+fn loud_and_quiet_stretches_come_out_closer_together() {
+    // Голос «не теряется» на фоне игры, когда тихие куски фразы не уходят на 15 дБ ниже громких
+    // (жалоба 2026-12-14: «в Discord слышно хорошо»). Полсекунды громко, полсекунды на 16 дБ тише —
+    // на выходе разница заметно меньше, а пики не выходят за −1 дБFS.
+    let base = live_like_speech();
+    let seg = SAMPLE_RATE as usize / 2;
+    let mic: Vec<f32> = base.iter().enumerate().map(|(i, s)| if (i / seg) % 2 == 0 { s * 2.5 } else { s * 0.4 }).collect();
+    let out = run(AGC, &vec![0.0f32; mic.len()], &mic);
+    let (spread_in, spread_out, peak) = spread(&base, &mic, &out);
+    eprintln!("разброс громко/тихо: вход {spread_in:.1} дБ, выход {spread_out:.1} дБ, пик {peak:.3}");
+    assert!(spread_out < spread_in - 4.0, "компрессор не сближает: {spread_in:.1} → {spread_out:.1}");
+    assert!(peak <= 0.9, "пик {peak:.3} выше −1 дБFS");
+}
+
+#[test]
+fn compression_setting_trades_evenness_for_expression() {
+    // «Сжатие голоса» в настройках: 0 % — живая динамика (разброс почти как у входа), 100 % —
+    // ровно; уровень речи на цели при любой силе, пики не выше −1 дБFS.
+    let base = live_like_speech();
+    let seg = SAMPLE_RATE as usize / 2;
+    let mic: Vec<f32> = base.iter().enumerate().map(|(i, s)| if (i / seg) % 2 == 0 { s * 2.5 } else { s * 0.4 }).collect();
+    let mut spreads = vec![];
+    for c in [0u8, 50, 100] {
+        let out = run_tuned(AGC, VoiceTuning { compression: c, ..VoiceTuning::DEFAULT }, &mic);
+        let (_, spread_out, peak) = spread(&base, &mic, &out);
+        let d = NS_DELAY_FRAMES;
+        let frames: Vec<f64> = out.chunks(FRAME).skip(900 + d).map(|c| 10.0 * (energy(c) / FRAME as f64).max(1e-12).log10()).filter(|&x| x > -45.0).collect();
+        let lvl = 10.0 * (frames.iter().map(|x| 10f64.powf(x / 10.0)).sum::<f64>() / frames.len() as f64).log10();
+        eprintln!("сжатие {c} %: разброс {spread_out:.1} дБ, уровень {lvl:.1}, пик {peak:.3}");
+        assert!(peak <= 0.9, "сжатие {c}: пик {peak:.3}");
+        assert!((lvl + 18.0).abs() <= 3.0, "сжатие {c}: уровень {lvl:.1}");
+        spreads.push(spread_out);
+    }
+    assert!(spreads[0] > spreads[1] + 1.0 && spreads[1] > spreads[2] + 1.0, "сила не монотонна: {spreads:?}");
+}
+
+/// Разница уровня громких и тихих полусекунд (вход, выход) и пик выхода.
+fn spread(base: &[f32], mic: &[f32], out: &[f32]) -> (f64, f64, f32) {
+    let seg = SAMPLE_RATE as usize / 2;
+    let d = NS_DELAY_FRAMES * FRAME;
+    let level = |x: &[f32], loud: bool, shift: usize| -> f64 {
+        let (mut e, mut n) = (0f64, 0usize);
+        for i in (SAMPLE_RATE as usize * 9)..mic.len().saturating_sub(shift) {
+            if ((i / seg) % 2 == 0) == loud && base[i].abs() > 0.01 {
+                e += (x[i + shift] as f64).powi(2);
+                n += 1;
+            }
+        }
+        10.0 * (e / n.max(1) as f64).max(1e-12).log10()
+    };
+    let spread_in = level(mic, true, 0) - level(mic, false, 0);
+    let spread_out = level(out, true, d) - level(out, false, d);
+    let peak = out.iter().fold(0f32, |m, v| m.max(v.abs()));
+    (spread_in, spread_out, peak)
+}

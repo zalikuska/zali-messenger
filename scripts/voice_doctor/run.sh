@@ -39,6 +39,10 @@ run "native SFU screen: encoder starved -> heavy codecs banned, restart on H.264
     node scripts/voice_doctor/check_native_sfu_load.mjs
 run "mic recovery: dead native mic reopened, mute survives (real client code)" \
     node scripts/voice_doctor/check_mic_recovery.mjs
+run "spatial voices: pan only through a live graph to the chosen speakers (real client code)" \
+    node scripts/voice_doctor/check_spatial_voices.mjs
+run "mic fade: mute fades out then disables, unmute ramps up from zero (real client code)" \
+    node scripts/voice_doctor/check_mic_fade.mjs
 
 if [ "$WITH_TURN" = "1" ]; then
   run "live TURN relay path" python3 scripts/voice_doctor/check_turn.py

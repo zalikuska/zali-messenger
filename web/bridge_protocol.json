@@ -62,11 +62,6 @@
         "historyPage"
       ]
     },
-    "SAVE_STYLE": {
-      "fields": [
-        "css"
-      ]
-    },
     "SET_APPEARANCE": {
       "fields": [
         "appearance",

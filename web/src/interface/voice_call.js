@@ -498,15 +498,49 @@ ZaliMixin(ZaliInterface, class {
     setVoiceMuted(nextMuted, { remember = true } = {}) {
         const stream = this.voice.localStream;
         if (!stream) return false;
-        for (const track of stream.getAudioTracks()) {
-            track.enabled = !nextMuted;
-        }
+        for (const track of stream.getAudioTracks()) this.fadeVoiceMicTrack(track, !nextMuted);
         this.voice.muted = nextMuted;
         // Выбор человека переживает выход из канала: войдя в следующий, он должен
         // остаться без микрофона, а не заговорить сам (resetVoiceState сбрасывает
         // voice.muted, а запоминает выбор именно этот флаг).
         if (remember) this._voiceMutedPref = nextMuted;
         return true;
+    }
+
+    // Плавный мьют/размут (2026-12-14). Нативный микрофон (Mac, Windows: `__zaliFade` ставит
+    // native_media.js) не обрывается и не включается рывком: мьют — затухание за
+    // VOICE_MUTE_FADE_MS, и только потом дорожка выключается; размут — дорожка включается с
+    // нулевым усилением и за VOICE_UNMUTE_FADE_MS выходит на полную. Размут посреди
+    // затухания продолжает с текущего уровня. У дорожки движка (браузер, Android) усиления
+    // нет — там по-прежнему сразу.
+    static get VOICE_MUTE_FADE_MS() { return 40; }
+    static get VOICE_UNMUTE_FADE_MS() { return 80; }
+
+    fadeVoiceMicTrack(track, on) {
+        clearTimeout(track.__zaliMuteTimer);
+        track.__zaliMuteTimer = 0;
+        const fade = typeof track.__zaliFade === 'function' ? track.__zaliFade : null;
+        if (!fade) {
+            track.enabled = on;
+            return;
+        }
+        if (on) {
+            if (!track.enabled) fade(0, 0);
+            track.enabled = true;
+            fade(1, ZaliInterface.VOICE_UNMUTE_FADE_MS);
+            return;
+        }
+        if (!track.enabled) return;
+        fade(0, ZaliInterface.VOICE_MUTE_FADE_MS);
+        // Запас на очередь кадров: дорожка выключается, когда затухание уже ушло. Потом усиление
+        // возвращается к 1 — глушит уже `enabled`: клон дорожки («Послушать себя» в звонке
+        // мьютит звонок) берёт те же кадры и иначе слышал бы тишину.
+        track.__zaliMuteTimer = setTimeout(() => {
+            track.__zaliMuteTimer = 0;
+            if (!this.voice.muted || this.voiceMicTrack() !== track) return;
+            track.enabled = false;
+            fade(1, 0);
+        }, ZaliInterface.VOICE_MUTE_FADE_MS + 40);
     }
 
     toggleVoiceMute() {

@@ -124,6 +124,19 @@
         "site"
       ],
       "port": 8096
+    },
+    {
+      "name": "web-static-8091",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "8091",
+        "--directory",
+        "web"
+      ],
+      "port": 8091,
+      "autoPort": false
     }
   ]
 }

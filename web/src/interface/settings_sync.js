@@ -113,6 +113,7 @@ ZaliMixin(ZaliInterface, class {
                             ms: typeof p.messageSound === 'string' ? p.messageSound : '',
                             rt: typeof p.ringtone === 'string' ? p.ringtone : '',
                             vs: p.voiceSounds !== false,
+                            sv: p.spatialVoices !== false,
                         });
                     } catch (e) { return null; }
                 },
@@ -127,6 +128,7 @@ ZaliMixin(ZaliInterface, class {
                     if (typeof v.ms === 'string') this.audioPrefs.messageSound = v.ms;
                     if (typeof v.rt === 'string') this.audioPrefs.ringtone = v.rt;
                     if (typeof v.vs === 'boolean') this.audioPrefs.voiceSounds = v.vs;
+                    if (typeof v.sv === 'boolean') { this.audioPrefs.spatialVoices = v.sv; this.applyAllRemoteBoost?.(); }
                     this.saveAudioPrefs();
                     this.renderSoundSettings?.();
                     const slider = document.getElementById('inputMasterVolume');

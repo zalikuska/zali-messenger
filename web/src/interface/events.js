@@ -26,7 +26,6 @@ ZaliMixin(ZaliInterface, class {
         this.bindAuthEvents();                            // экран входа: форма, сеть, гость
         this.bindSettingsEvents();                        // настройки, сетевая конфигурация и модалка сервера
         this.bindStylerEvents();                          // выбор темы и селекторы стилизатора
-        this.bindStyleSliderEvents();                     // слайдеры оформления
         this.bindSettingsDevToggleEvents();               // «Для разработчиков» в настройках
         this.bindWindowChromeEvents();                    // перетаскивание окна, ресайз, горячие клавиши
         this.bindConnectionInfoEvents();                  // клик по точке соединения: попап со статусом, пингом и скоростью
@@ -1376,6 +1375,9 @@ ZaliMixin(ZaliInterface, class {
                 this.setMasterVolumePercent(inputMasterVolume.value);
             });
         }
+        document.getElementById('inputSpatialVoices')?.addEventListener('change', (event) => {
+            this.setSpatialVoicesEnabled(!!event.target.checked);
+        });
         if (inputNotificationVolume) {
             inputNotificationVolume.addEventListener('input', () => {
                 this.setNotificationVolumePercent(inputNotificationVolume.value);
@@ -2157,58 +2159,6 @@ ZaliMixin(ZaliInterface, class {
                         this.renderServerModal();
                     }
                 }
-            });
-        }
-
-    }
-
-    /** Слайдеры оформления. Вызывается только из bindEvents(). */
-    bindStyleSliderEvents() {
-        const sliderSuggestHeight = document.getElementById('sliderSuggestHeight');
-        if (sliderSuggestHeight) {
-            sliderSuggestHeight.addEventListener('input', (e) => {
-                const height = `${e.target.value}px`;
-                const out = document.getElementById('suggestHeightVal');
-                if (out) out.textContent = height;
-                this.bus.send('zali_styler:set_variable', '--contact-suggest-max-h', height);
-            });
-        }
-
-        const sliderSuggestContrast = document.getElementById('sliderSuggestContrast');
-        if (sliderSuggestContrast) {
-            sliderSuggestContrast.addEventListener('input', (e) => {
-                const percent = Number(e.target.value) || 0;
-                const bgAlpha = Math.min(0.98, Math.max(0.72, 0.58 + (percent / 100) * 0.32));
-                const borderAlpha = Math.min(0.95, Math.max(0.18, 0.08 + (percent / 100) * 0.28));
-                const shadowAlpha = Math.min(0.65, Math.max(0.24, 0.12 + (percent / 100) * 0.5));
-                // Через токены темы (style.css :root), чтобы слайдер не красил подсказку в тёмное в светлой теме.
-                const bg = `rgba(var(--surface-rgb),${bgAlpha.toFixed(3)})`;
-                const border = `rgba(var(--ink-rgb),${borderAlpha.toFixed(3)})`;
-                const shadow = `0 22px 48px rgba(0,0,0,calc(${shadowAlpha.toFixed(3)} * var(--shadow-k)))`;
-                const out = document.getElementById('suggestContrastVal');
-                if (out) out.textContent = `${percent}%`;
-                this.bus.send('zali_styler:set_variable', '--contact-suggest-bg', bg);
-                this.bus.send('zali_styler:set_variable', '--contact-suggest-border', border);
-                this.bus.send('zali_styler:set_variable', '--contact-suggest-shadow', shadow);
-            });
-        }
-
-        const sliderSuggestDensity = document.getElementById('sliderSuggestDensity');
-        if (sliderSuggestDensity) {
-            sliderSuggestDensity.addEventListener('input', (e) => {
-                const density = Number(e.target.value) || 0;
-                const padY = Math.max(8, 16 - Math.round(density / 3));
-                const padX = Math.max(10, 16 - Math.round(density / 4));
-                const gap = Math.max(4, 12 - Math.round(density / 3));
-                const font = Math.min(16, 13 + Math.round(density / 8));
-                const hint = Math.max(0.34, Math.min(0.72, 0.42 + density / 60));
-                const out = document.getElementById('suggestDensityVal');
-                if (out) out.textContent = String(density);
-                this.bus.send('zali_styler:set_variable', '--contact-suggest-item-pad-y', `${padY}px`);
-                this.bus.send('zali_styler:set_variable', '--contact-suggest-item-pad-x', `${padX}px`);
-                this.bus.send('zali_styler:set_variable', '--contact-suggest-gap', `${gap}px`);
-                this.bus.send('zali_styler:set_variable', '--contact-suggest-font', `${font}px`);
-                this.bus.send('zali_styler:set_variable', '--contact-suggest-hint', `rgba(var(--ink-rgb),${hint.toFixed(3)})`);
             });
         }
 

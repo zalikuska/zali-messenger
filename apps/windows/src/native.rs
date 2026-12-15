@@ -102,7 +102,7 @@ const BRIDGE_PROTOCOL_JSON: &str = include_str!("../../../web/bridge_protocol.js
 // `version`, which must stay strict SemVer for Cargo itself and no longer tracks
 // this value 1:1. Bump this — and the mirror in scripts/build_app.sh's
 // APP_VERSION — on every release published via POST /api/version.
-const APP_DISPLAY_VERSION: &str = "0.2b108";
+const APP_DISPLAY_VERSION: &str = "0.2b109";
 
 include!(concat!(env!("OUT_DIR"), "/bridge_protocol.rs"));
 
@@ -167,10 +167,10 @@ pub fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {
     Some(((value >> 16) as u8, (value >> 8) as u8, value as u8))
 }
 
-/// Фон окна при старте — из сохранённого стиля (SAVE_STYLE кладёт туда все
-/// переменные темы, среди них `--bg-rgb: r,g,b`), чтобы светлая тема не
-/// открывалась тёмным (или белым WebView2) прямоугольником до загрузки страницы.
-pub fn saved_background_rgb(css: &str) -> Option<(u8, u8, u8)> {
+/// `--bg-rgb: r,g,b` из `custom_style.css` старых сборок. До 0.2b109 веб слал
+/// по SAVE_STYLE весь `:root{}` темы, оболочка хранила его и вставляла слоем
+/// поверх style.css; теперь файл читается один раз ради цвета фона и удаляется.
+pub fn legacy_background_rgb(css: &str) -> Option<(u8, u8, u8)> {
     let start = css.find("--bg-rgb:")? + "--bg-rgb:".len();
     let rest = &css[start..];
     let value = &rest[..rest.find(';')?];
@@ -179,8 +179,19 @@ pub fn saved_background_rgb(css: &str) -> Option<(u8, u8, u8)> {
 }
 
 impl NativeState {
+    /// Фон окна при старте — последний цвет из SET_APPEARANCE, чтобы светлая тема
+    /// не открывалась тёмным (или белым WebView2) прямоугольником до загрузки страницы.
     pub fn startup_background_rgb(&self) -> (u8, u8, u8) {
-        saved_background_rgb(&self.saved_css).unwrap_or((9, 11, 14))
+        self.window_background.unwrap_or((9, 11, 14))
+    }
+
+    fn remember_window_background(&mut self, rgb: (u8, u8, u8)) {
+        if self.window_background == Some(rgb) {
+            return;
+        }
+        self.window_background = Some(rgb);
+        let hex = format!("#{:02x}{:02x}{:02x}", rgb.0, rgb.1, rgb.2);
+        let _ = fs::write(&self.background_path, hex);
     }
 }
 
@@ -341,7 +352,8 @@ pub struct NativeState {
     pub current_key: String,
     pub conversation_keys: HashMap<String, String>,
     pub current_device_id: String,
-    pub saved_css: String,
+    /// Последний фон окна из SET_APPEARANCE (`window_background.txt`).
+    pub window_background: Option<(u8, u8, u8)>,
     pub pending_outbox: Vec<Value>,
     /// Текст кеша сообщений текущего аккаунта для вставки в страницу при (пере)загрузке.
     /// Файл — `MessageCache/<ключ>.json`, пишет его поток кеша (native/attachment_store.rs).
@@ -350,7 +362,7 @@ pub struct NativeState {
     pub crypto_keys_by_user: HashMap<String, String>,
     pub conversation_keys_by_user: HashMap<String, HashMap<String, String>>,
     config_path: PathBuf,
-    css_path: PathBuf,
+    background_path: PathBuf,
     /// What `persist_config` last actually wrote/stored, so repeat saves that produce
     /// identical bytes skip the disk write and the credential-store round trips
     /// entirely. Not persisted itself — a fresh process starts with `None` and so
@@ -375,7 +387,6 @@ struct NativeCapabilities {
     set_key: bool,
     set_reaction: bool,
     avatar_fetch: bool,
-    save_style: bool,
     /// Фон окна за светлотой темы (SET_APPEARANCE).
     appearance: bool,
     download_attachment: bool,
@@ -465,7 +476,6 @@ impl Default for NativeCapabilities {
             set_key: true,
             set_reaction: true,
             avatar_fetch: true,
-            save_style: true,
             appearance: true,
             download_attachment: true,
             download_message_attachment: true,
@@ -728,9 +738,18 @@ impl NativeState {
         let root = Self::app_data_dir();
         let _ = fs::create_dir_all(&root);
         let config_path = root.join("native_config.json");
-        let css_path = root.join("custom_style.css");
+        let background_path = root.join("window_background.txt");
         let persisted = Self::load_config(&config_path).unwrap_or_default();
-        let saved_css = fs::read_to_string(&css_path).unwrap_or_default();
+        let legacy_css_path = root.join("custom_style.css");
+        let window_background = fs::read_to_string(&background_path)
+            .ok()
+            .and_then(|raw| parse_hex_rgb(&raw))
+            .or_else(|| {
+                fs::read_to_string(&legacy_css_path)
+                    .ok()
+                    .and_then(|css| legacy_background_rgb(&css))
+            });
+        let _ = fs::remove_file(&legacy_css_path);
         let current_username = persisted.session_username.clone().unwrap_or_default();
         let user_key = user_storage_key(&current_username);
         // Plain file, not Keychain: both shells run unsandboxed as the same OS user, so
@@ -789,7 +808,7 @@ impl NativeState {
                 .cloned()
                 .filter(|map| !map.is_empty())
                 .unwrap_or_else(|| persisted.conversation_keys.clone()),
-            saved_css,
+            window_background,
             pending_outbox: persisted
                 .pending_outbox_by_user
                 .get(&user_key)
@@ -804,7 +823,7 @@ impl NativeState {
             crypto_keys_by_user: persisted.crypto_keys_by_user,
             conversation_keys_by_user: persisted.conversation_keys_by_user,
             config_path,
-            css_path,
+            background_path,
             last_written_config: None,
             last_stored_crypto_key: None,
             last_stored_session_token: None,
@@ -1092,10 +1111,6 @@ impl NativeState {
         });
     }
 
-    fn persist_css(&self) {
-        let _ = fs::write(&self.css_path, &self.saved_css);
-    }
-
     // Write the JS-authored device identity to shared_device_identity_{user}.json next to
     // native_config.json. Read back by NativeState::load()'s injected_device_identity on the
     // next launch. Validates the JSON and requires a non-empty username + deviceId so a
@@ -1171,12 +1186,6 @@ impl NativeState {
                 "window.__ZALI_NATIVE_APP_VERSION = {}; window.__ZALI_NATIVE_PLATFORM = \"windows\";\n",
                 version_json
             ));
-        }
-
-        if !self.saved_css.trim().is_empty() {
-            if let Ok(json) = serde_json::to_string(&self.saved_css) {
-                script.push_str(&format!("window.__ZALI_SAVED_CSS = {};\n", json));
-            }
         }
 
         if !self.current_key.trim().is_empty() {
@@ -1383,20 +1392,15 @@ pub fn handle_ipc_message(
                 }
             }
         }
-        BridgeProtocolMessageType::SaveStyle => {
-            if let Some(css) = payload.get("css").and_then(Value::as_str) {
-                if let Ok(mut guard) = state.lock() {
-                    guard.saved_css = css.to_string();
-                    guard.persist_css();
-                }
-            }
-        }
         BridgeProtocolMessageType::SetAppearance => {
             if let Some(rgb) = payload
                 .get("background")
                 .and_then(Value::as_str)
                 .and_then(parse_hex_rgb)
             {
+                if let Ok(mut guard) = state.lock() {
+                    guard.remember_window_background(rgb);
+                }
                 let _ = proxy.send_event(AppEvent::SetWindowBackground(rgb));
             }
         }

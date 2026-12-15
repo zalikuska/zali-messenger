@@ -42,7 +42,7 @@
     <link rel="manifest" href="manifest.json">
     <link rel="icon" href="icon.svg" type="image/svg+xml">
     <link rel="apple-touch-icon" href="apple-touch-icon.png">
-    <link rel="stylesheet" href="style.css?v=20261207-r105">
+    <link rel="stylesheet" href="style.css?v=20261214-r109-zr7">
     <title>ZaliMessenger</title>
 </head>
 <body data-design-mode="focus">
@@ -731,7 +731,14 @@
                                     </label>
                                     <label class="settings-field">
                                         <span>Громкость собеседников: <span id="masterVolumeValue">100%</span></span>
-                                        <input type="range" min="0" max="200" step="5" value="100" id="inputMasterVolume" class="settings-range">
+                                        <input type="range" min="0" max="200" step="5" value="100" id="inputMasterVolume" class="settings-range" data-unit="%" data-default="100" aria-label="Громкость собеседников">
+                                    </label>
+                                    <label class="server-toggle settings-toggle">
+                                        <input id="inputSpatialVoices" type="checkbox" checked>
+                                        <span>
+                                            <strong>Разносить голоса по сторонам</strong>
+                                            <small>Когда в звонке двое и больше собеседников, каждый звучит со своей стороны — так легче понять, кто говорит, даже если говорят одновременно. Лучше всего слышно в наушниках</small>
+                                        </span>
                                     </label>
                                     <label class="server-toggle settings-toggle">
                                         <input id="inputVoiceProcessing" type="checkbox">
@@ -805,7 +812,7 @@
                                     <div class="sound-settings" id="soundSettings"></div>
                                     <label class="settings-field">
                                         <span>Громкость уведомлений: <span id="notificationVolumeValue">100%</span></span>
-                                        <input type="range" min="0" max="200" step="5" value="100" id="inputNotificationVolume" class="settings-range">
+                                        <input type="range" min="0" max="200" step="5" value="100" id="inputNotificationVolume" class="settings-range" data-unit="%" data-default="100" aria-label="Громкость уведомлений">
                                     </label>
                                     <p class="settings-help">Нажмите на звук, чтобы выбрать и прослушать его. Громкость общая для звука сообщения и рингтона и не влияет на громкость собеседника в разговоре — та настраивается отдельно, в блоке «Микрофон и динамики».</p>
                                 </div>
@@ -2097,7 +2104,7 @@
         <button class="a2hs-banner-close" id="a2hsBannerClose" type="button" aria-label="Закрыть">&times;</button>
     </div>
 
-    <script src="app.js?v=20261208-r109"></script>
+    <script src="app.js?v=20261214-r109-zr7"></script>
 
 
 </body>
