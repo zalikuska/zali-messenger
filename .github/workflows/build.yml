@@ -1,6 +1,6 @@
 name: Build apps
 
-# Собирает все клиенты: macOS, Windows (exe + онлайн-установщик), Android, iOS,
+# Собирает все клиенты: macOS, Windows (exe + онлайн-установщик), Android,
 # а также standalone веб-клиент (WASM). Тесты — в ci.yml.
 #
 # Артефакты грузятся БЕЗ повторной упаковки (`archive: false`, upload-artifact v7):
@@ -313,49 +313,6 @@ jobs:
         if: github.event_name != 'pull_request'
         with:
           subject-path: ${{ steps.pkg.outputs.file }}
-
-  # Без подписи и без артефакта: сборка под симулятор доказывает, что проект,
-  # xcframework с ядром и веб-ресурсы сходятся. Нужен Xcode 26 (SDK iOS 26) —
-  # macos-latest сейчас macOS 26.
-  ios:
-    name: iOS (simulator)
-    runs-on: macos-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
-
-      - uses: ./.github/actions/rust-cache
-        with:
-          workspaces: "core -> target"
-          key: ios-sim
-
-      - name: Bundle web assets
-        run: python3 scripts/bundle_web.py
-
-      - name: Build Rust core xcframework
-        run: ./scripts/build_ios_core.sh
-
-      - name: Generate Xcode project
-        run: |
-          command -v xcodegen >/dev/null || brew install xcodegen
-          cd apps/ios && xcodegen generate
-
-      - name: Build for iOS Simulator
-        run: |
-          xcodebuild build \
-            -project apps/ios/ZaliMessenger.xcodeproj \
-            -scheme ZaliMessenger \
-            -sdk iphonesimulator \
-            -destination 'generic/platform=iOS Simulator' \
-            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
-            CODE_SIGNING_ALLOWED=NO
 
   # Standalone браузерный клиент / PWA и сайт (msg.zalikus.org): дерево
   # build_site_dist.py одним tar.gz — его выкладывает deploy.yml (`deploy.py auto`).
