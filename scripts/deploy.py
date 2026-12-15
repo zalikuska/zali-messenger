@@ -45,6 +45,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -176,18 +177,68 @@ def deliver(cfg, doc, files, out=None, capture=False):
                 f.write(chunk)
         print(f"Записан в {out}")
         return (0, "") if capture else 0
+    # Передача с раннера GitHub на VPS уже не раз обрывалась на середине: ssh молчит, приёмник
+    # ждёт данных без таймаута, и выкладка висела десятки минут. Следим за прогрессом записи и
+    # при остановке рвём соединение и повторяем с новым nonce (обрезанный пакет приёмник
+    # отвергает целиком, ничего не применив).
+    last = None
+    for attempt in range(1, SEND_ATTEMPTS + 1):
+        try:
+            return _send_once(cfg, doc, files, capture)
+        except StalledUpload as e:
+            last = e
+            print(f"Передача оборвалась ({e}); попытка {attempt}/{SEND_ATTEMPTS}", flush=True)
+            doc["nonce"] = secrets.token_hex(16)
+            doc["created"] = int(time.time())
+            time.sleep(5)
+    raise Fail(f"передача не удалась за {SEND_ATTEMPTS} попытки: {last}")
+
+
+SEND_ATTEMPTS = 3
+STALL_SECONDS = 60       # ни одного принятого байта за это время — передача оборвана
+RECEIVE_SECONDS = 900    # потолок на обработку пакета приёмником после передачи
+
+
+class StalledUpload(Exception):
+    pass
+
+
+def _send_once(cfg, doc, files, capture):
     proc = subprocess.Popen(ssh_command(cfg), stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE if capture else None, text=False)
+    progress = [time.monotonic()]
+    sent = [0]
+    done = threading.Event()
+
+    def pump():
+        try:
+            for chunk in frames(cfg, doc, files):
+                proc.stdin.write(chunk)
+                proc.stdin.flush()
+                sent[0] += len(chunk)
+                progress[0] = time.monotonic()
+            proc.stdin.close()
+        except (BrokenPipeError, ValueError, OSError):
+            pass
+        finally:
+            done.set()
+
+    threading.Thread(target=pump, daemon=True).start()
+    while not done.wait(5):
+        if time.monotonic() - progress[0] > STALL_SECONDS:
+            proc.kill()
+            proc.wait()
+            raise StalledUpload(f"{STALL_SECONDS} с без прогресса, отправлено {sent[0] / 1048576:.1f} МБ")
+    # Всё отправлено — дальше работает приёмник (распаковка, рестарт сервиса и т.п.).
     try:
-        for chunk in frames(cfg, doc, files):
-            proc.stdin.write(chunk)
-        proc.stdin.close()
-    except BrokenPipeError:
-        pass
-    if not capture:
-        return proc.wait()
-    text = proc.stdout.read().decode(errors="replace")
-    return proc.wait(), text
+        if not capture:
+            return proc.wait(timeout=RECEIVE_SECONDS)
+        text = proc.stdout.read().decode(errors="replace")
+        return proc.wait(timeout=RECEIVE_SECONDS), text
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise Fail(f"приёмник не ответил за {RECEIVE_SECONDS} с после передачи")
 
 
 # ---------------------------------------------------------------------------
@@ -563,7 +614,9 @@ def cmd_auto(cfg, args):
 
         notes_path, notes = patch_notes_for(version)
         base = need(cfg, "ZALI_DEPLOY_PUBLIC_URL").rstrip("/")
-        bodies, files, media_seen = [], [], set()
+        # Каждая платформа — отдельным пакетом: пакет меньше — обрыв передачи реже, а повтор
+        # перезаливает только его. Медиа патчноута едет с первым пакетом (дальше уже на сервере).
+        packages, media_seen = [], set()
         for platform, ext in PLATFORM_EXT.items():
             current = published_version(cfg, platform)
             if current and parse_version(current) and parse_version(current) >= parse_version(version):
@@ -603,19 +656,25 @@ def cmd_auto(cfg, args):
                 )
             except release_sign.ReleaseError as e:
                 raise Fail(str(e))
-            bodies.append(body)
-            files.append((name, path, "artifact"))
+            files = [(name, path, "artifact")]
             for m in media:
                 if m.name not in media_seen:
                     media_seen.add(m.name)
                     files.append((m.name, m, "media"))
+            packages.append((platform, body, files))
             print(f"{platform}: {current or '—'} → {version}")
-        if not bodies:
+        if not packages:
             print("Релизы: публиковать нечего")
             return 0
         if not notes_path:
             print(f"ВНИМАНИЕ: нет {PATCH_NOTES_DIR.relative_to(ROOT)}/{version}.md — релиз без патчноута")
-        return deliver(cfg, manifest(cfg, "release", files, releases=bodies), files, out("release.pkg"))
+        failed = []
+        for platform, body, files in packages:
+            rc = deliver(cfg, manifest(cfg, "release", files, releases=[body]), files, out(f"release-{platform}.pkg"))
+            if rc:
+                failed.append(platform)
+                print(f"ВНИМАНИЕ: релиз {platform} не выложен (код {rc}) — остальные платформы продолжаю", flush=True)
+        return 1 if failed else 0
 
 
 def main():
