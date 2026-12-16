@@ -1,0 +1,9 @@
+# Настройка gitleaks для .github/workflows/secrets.yml: все правила по умолчанию плюс
+# исключения для того, что секретом не является по построению.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Имена ключей localStorage (zali_…_v1): правило generic-api-key срабатывает на `…_KEY = '…'`"
+regexTarget = "secret"
+regexes = ['''^zali_[a-z0-9_]+_v[0-9]+$''']
