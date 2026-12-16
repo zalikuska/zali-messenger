@@ -14,6 +14,18 @@ path = "src/main.rs"
 # tests/ lives at the repo root (shared location, predates the server/ move),
 # so Cargo's default "tests/ next to Cargo.toml" auto-discovery doesn't see it.
 [[test]]
+name = "hub"
+path = "../tests/hub.rs"
+
+[[test]]
+name = "event"
+path = "../tests/event.rs"
+
+[[test]]
+name = "referral"
+path = "../tests/referral.rs"
+
+[[test]]
 name = "auth_and_devices"
 path = "../tests/auth_and_devices.rs"
 

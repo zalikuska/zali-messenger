@@ -12,6 +12,8 @@ use common::{register_user, spawn_app, spawn_app_with_data_dir, RegisteredUser, 
 use serde_json::{json, Value};
 
 const SUPPLY: i64 = 1_000_000;
+/// Баланс zalikus на свежей базе: эмиссия минус реферальный фонд.
+const RICH: i64 = SUPPLY - 100_000;
 
 async fn balance_of(app: &TestApp, user: &RegisteredUser) -> (i64, i64) {
     let body: Value = app
@@ -47,8 +49,9 @@ async fn assert_supply_conserved(app: &TestApp, viewer: &RegisteredUser) {
         .sum();
     let held = body["held"].as_i64().unwrap();
     let treasuries = body["treasuries"].as_i64().unwrap();
+    let referral = body["referralPool"].as_i64().unwrap();
     assert_eq!(
-        holders + held + treasuries,
+        holders + held + treasuries + referral,
         SUPPLY,
         "supply leaked: holders={} held={} treasuries={}",
         holders,
@@ -139,10 +142,10 @@ async fn creating_a_gift_moves_coins_onto_hold() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["gift"]["status"], "active");
     assert_eq!(body["gift"]["held"], 300);
-    assert_eq!(body["balance"], SUPPLY - 300);
+    assert_eq!(body["balance"], RICH - 300);
     assert_eq!(body["held"], 300);
 
-    assert_eq!(balance_of(&app, &zalikus).await, (SUPPLY - 300, 300));
+    assert_eq!(balance_of(&app, &zalikus).await, (RICH - 300, 300));
     assert_supply_conserved(&app, &zalikus).await;
 
     // Повтор с тем же ключом — та же карточка, второй раз не удерживается.
@@ -150,7 +153,7 @@ async fn creating_a_gift_moves_coins_onto_hold() {
     assert_eq!(replay.status(), 200);
     let replay: Value = replay.json().await.unwrap();
     assert_eq!(replay["gift"]["id"], body["gift"]["id"]);
-    assert_eq!(balance_of(&app, &zalikus).await, (SUPPLY - 300, 300));
+    assert_eq!(balance_of(&app, &zalikus).await, (RICH - 300, 300));
 }
 
 #[tokio::test]
@@ -167,12 +170,12 @@ async fn gift_creation_is_validated() {
     assert_eq!(too_many.status(), 400);
     let zero = create_gift(&app, &zalikus, &server_id, &channel_id, 0, 1, "c").await;
     assert_eq!(zero.status(), 400);
-    let over_supply = create_gift(&app, &zalikus, &server_id, &channel_id, SUPPLY, 2, "d").await;
+    let over_supply = create_gift(&app, &zalikus, &server_id, &channel_id, RICH, 2, "d").await;
     assert_eq!(over_supply.status(), 400);
     let not_member = create_gift(&app, &outsider, &server_id, &channel_id, 1, 1, "e").await;
     assert_eq!(not_member.status(), 403);
 
-    assert_eq!(balance_of(&app, &zalikus).await, (SUPPLY, 0));
+    assert_eq!(balance_of(&app, &zalikus).await, (RICH, 0));
     assert_supply_conserved(&app, &zalikus).await;
 }
 
@@ -220,7 +223,7 @@ async fn each_account_claims_one_charge_and_only_members_can_claim() {
     assert_eq!(claimers.len(), 2);
     assert!(claimers.contains(&"bob") && claimers.contains(&"carol"));
 
-    assert_eq!(balance_of(&app, &zalikus).await, (SUPPLY - 100, 0));
+    assert_eq!(balance_of(&app, &zalikus).await, (RICH - 100, 0));
     assert_supply_conserved(&app, &zalikus).await;
 }
 
@@ -295,7 +298,7 @@ async fn cancel_refunds_only_unclaimed_charges() {
     assert_eq!(cancelled["gift"]["claimedCount"], 1);
     assert_eq!(cancelled["held"], 0);
 
-    assert_eq!(balance_of(&app, &zalikus).await, (SUPPLY - 100, 0));
+    assert_eq!(balance_of(&app, &zalikus).await, (RICH - 100, 0));
     assert_eq!(balance_of(&app, &bob).await.0, 100, "claimed coins must stay with bob");
 
     let late = claim(&app, &carol, &gift_id).await;
@@ -305,7 +308,7 @@ async fn cancel_refunds_only_unclaimed_charges() {
 
     let twice = cancel(&app, &zalikus, &gift_id).await;
     assert_eq!(twice.status(), 409);
-    assert_eq!(balance_of(&app, &zalikus).await, (SUPPLY - 100, 0), "double cancel refunded twice");
+    assert_eq!(balance_of(&app, &zalikus).await, (RICH - 100, 0), "double cancel refunded twice");
     assert_supply_conserved(&app, &zalikus).await;
 }
 
@@ -450,7 +453,7 @@ async fn legacy_supply_is_topped_up_once() {
     let app = spawn_app().await;
     let zalikus = register_user(&app, "zalikus", "hunter22").await;
     let bob = register_user(&app, "bob", "hunter22").await;
-    assert_eq!(balance_of(&app, &zalikus).await, (SUPPLY, 0), "fresh database is seeded with the new supply");
+    assert_eq!(balance_of(&app, &zalikus).await, (RICH, 0), "fresh database is seeded with the new supply");
 
     // Состояние базы до 0.2b56: 100 000 в обороте, маркера доэмиссии нет.
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}/zali_messenger.db", app.data_dir.display()))
@@ -459,14 +462,15 @@ async fn legacy_supply_is_topped_up_once() {
     sqlx::query("UPDATE coin_balances SET balance = 70000 WHERE username = 'zalikus'").execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO coin_balances (username, balance) VALUES ('bob', 30000)
                  ON CONFLICT(username) DO UPDATE SET balance = 30000").execute(&pool).await.unwrap();
-    sqlx::query("DELETE FROM schema_flags WHERE name = 'zalicoin_supply_1m'").execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM schema_flags WHERE name IN ('zalicoin_supply_1m', 'referral_fund_100k')").execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM referral_pool").execute(&pool).await.unwrap();
 
     let restarted = spawn_app_with_data_dir(app.data_dir.clone()).await;
-    assert_eq!(balance_of(&restarted, &zalikus).await, (70000 + SUPPLY - 100_000, 0));
+    assert_eq!(balance_of(&restarted, &zalikus).await, (70000 + RICH - 100_000, 0));
     assert_eq!(balance_of(&restarted, &bob).await, (30000, 0), "other holders are untouched");
     assert_supply_conserved(&restarted, &bob).await;
 
     let again = spawn_app_with_data_dir(app.data_dir.clone()).await;
-    assert_eq!(balance_of(&again, &zalikus).await, (70000 + SUPPLY - 100_000, 0), "top-up is one-shot");
+    assert_eq!(balance_of(&again, &zalikus).await, (70000 + RICH - 100_000, 0), "top-up is one-shot");
     assert_supply_conserved(&again, &bob).await;
 }

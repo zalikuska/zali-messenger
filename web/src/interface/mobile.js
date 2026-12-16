@@ -19,7 +19,9 @@ ZaliMixin(ZaliInterface, class {
     // parked value).
     setMobileListParked(parked) {
         const sidebar = document.querySelector('.sidebar');
-        if (sidebar) sidebar.style.transform = parked ? 'translateY(115%)' : 'translateY(0)';
+        if (!sidebar) return;
+        sidebar.style.transform = parked ? 'translateY(115%)' : 'translateY(0)';
+        sidebar.classList.toggle('is-parked', parked);
     }
 
     // Список уходит сразу, без анимации «вниз». Нужен при переходе на полный экран
@@ -979,6 +981,18 @@ ZaliMixin(ZaliInterface, class {
         // без активного элемента — поэтому пересчёт в следующем кадре, а не сразу.
         document.addEventListener('focusin', schedule);
         document.addEventListener('focusout', schedule);
+        // iOS на фокусе поля внизу прокручивает страницу вверх, а каркас в это же время
+        // сжимается под клавиатуру — поле улетало под самый верх и через полсекунды
+        // возвращалось. Куда прокручивать, iOS решает по положению поля в момент фокуса:
+        // на этот момент уводим его выше экрана — прокручивать нечего.
+        if (iosLike) {
+            document.addEventListener('focusin', (event) => {
+                const field = event.target;
+                if (field?.id !== 'msgInput' || !this.isMobileLayout() || this._kbdOpen) return;
+                field.style.transform = 'translateY(-2000px)';
+                setTimeout(() => { field.style.transform = ''; }, 50);
+            });
+        }
         apply();
     }
 
@@ -1459,7 +1473,9 @@ ZaliMixin(ZaliInterface, class {
         if (tbChat) tbChat.textContent = 'Хаб';
         // Полный экран: список убирается сразу, а не уезжает вниз поверх него.
         this.closeMobileSidebar({ parkNow: true });
+        this.stopHubEditing();
         this.renderHub();
+        void this.refreshHubWidgets({ force: true });
         this.renderHubSegmentNav();
         this.syncMobileChrome();
         // Whether the call strip shows depends on which tab is on screen.

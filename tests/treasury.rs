@@ -56,8 +56,9 @@ async fn assert_supply_conserved(app: &TestApp, viewer: &RegisteredUser) {
         .sum();
     let held = body["held"].as_i64().unwrap();
     let treasuries = body["treasuries"].as_i64().unwrap();
+    let referral = body["referralPool"].as_i64().unwrap();
     assert_eq!(
-        holders + held + treasuries,
+        holders + held + treasuries + referral,
         SUPPLY,
         "supply leaked: holders={} held={} treasuries={}",
         holders,
@@ -249,7 +250,7 @@ async fn role_payout_pays_every_holder_of_the_role() {
     assert_eq!(status, 201, "{}", body);
     assert_eq!(body["operation"]["recipients"], 4);
     assert_eq!(treasury_balance(&app, &zalikus, &server_id).await, 860);
-    assert_eq!(balance(&app, &zalikus).await, SUPPLY - 1000 + 5);
+    assert_eq!(balance(&app, &zalikus).await, SUPPLY - 100_000 - 1000 + 5);
 
     let (_, payouts) = get(&app, &dave, "/api/coins/server-payouts").await;
     assert_eq!(payouts["payouts"].as_array().unwrap().len(), 2);
@@ -353,11 +354,11 @@ async fn deleting_a_server_returns_its_treasury_to_the_owner() {
     give(&app, &zalikus, "bob", 100, "g1").await;
     assert_eq!(deposit_own(&app, &bob, &server_id, 100, "d1").await.0, 201);
     assert_eq!(deposit_own(&app, &zalikus, &server_id, 400, "d2").await.0, 201);
-    assert_eq!(balance(&app, &zalikus).await, SUPPLY - 500);
+    assert_eq!(balance(&app, &zalikus).await, SUPPLY - 100_000 - 500);
 
     let (status, _) = send(&app, &zalikus, Method::DELETE, &format!("/api/servers/{}", server_id), None).await;
     assert_eq!(status, 204);
-    assert_eq!(balance(&app, &zalikus).await, SUPPLY);
+    assert_eq!(balance(&app, &zalikus).await, SUPPLY - 100_000);
 
     let (_, payouts) = get(&app, &zalikus, "/api/coins/server-payouts").await;
     assert_eq!(payouts["payouts"][0]["amount"], 500);

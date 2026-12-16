@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CSS = ROOT / 'web' / 'style.css'
 
 # Потолок правил с префиксом режима оформления (проверка 2). Только уменьшать.
-MAX_DESIGN_MODE_RULES = 649
+MAX_DESIGN_MODE_RULES = 642
 
 PREFIX_RE = re.compile(r'^(?:html\s+)?body\[data-design-mode(?:=(?:"focus"|focus))?\]')
 # Классы и атрибуты, которые JS ставит на <html>: селектор без префикса мог бы

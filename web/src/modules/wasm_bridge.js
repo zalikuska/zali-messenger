@@ -72,9 +72,8 @@
                 const transfer = [];
                 if (value && value.buffer instanceof ArrayBuffer) transfer.push(value.buffer);
                 for (const att of (value && value.attachments) || []) {
-                    // wasm-bindgen отдаёт байты обычным массивом чисел: клонировать его в главный
-                    // поток и там же превращать в Uint8Array — ~1 с на фото (замер 2026-12-08).
-                    // Превращаем здесь, в воркере, и отдаём буфер переносом (без копии).
+                    // Свежий wasm отдаёт Uint8Array; старый (из кеша) — массив чисел, и его
+                    // клонирование в главный поток стоило ~1 с на фото. Буфер уходит переносом.
                     if (att && Array.isArray(att.bytes)) att.bytes = Uint8Array.from(att.bytes);
                     if (att && att.bytes && att.bytes.buffer) transfer.push(att.bytes.buffer);
                 }

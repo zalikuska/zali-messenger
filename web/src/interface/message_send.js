@@ -172,6 +172,7 @@ ZaliMixin(ZaliInterface, class {
                 if (!this.S.serverChats[conversationKey]) this.S.serverChats[conversationKey] = [];
                 this.S.serverChats[conversationKey].push(outgoingMessage);
             } else {
+                this.unhideContact(this.S.current);
                 this.ensureContact(this.S.current);
                 this.initChat(this.S.current);
                 this.S.chats[this.S.current].push(outgoingMessage);
@@ -232,6 +233,7 @@ ZaliMixin(ZaliInterface, class {
             if (!this.S.serverChats[conversationKey]) this.S.serverChats[conversationKey] = [];
             this.S.serverChats[conversationKey].push(outgoingMessage);
         } else {
+            this.unhideContact(this.S.current);
             this.ensureContact(this.S.current);
             this.initChat(this.S.current);
             this.S.chats[this.S.current].push(outgoingMessage);
@@ -534,7 +536,7 @@ ZaliMixin(ZaliInterface, class {
 
     // Строка истории совпадает с уже расшифрованным сообщением кеша — см.
     // handleIncomingBrowserMessage. true — строка обработана без распаковки.
-    adoptCachedBrowserMessage(payload, scope) {
+    async adoptCachedBrowserMessage(payload, scope) {
         const id = String(payload?.id || '').trim();
         const archive = String(payload?.filename || '').trim();
         if (!id || !archive) return false;
@@ -542,7 +544,7 @@ ZaliMixin(ZaliInterface, class {
         if (!Array.isArray(store)) return false;
         const msg = store.find(m => String(m?.id || '').trim() === id);
         if (!msg || msg.placeholder || msg.archive !== archive) return false;
-        if (this.normalizeAttachments(msg.attachments).length) return false;
+        if (!(await this.adoptStoredAttachmentBytes(msg))) return false;
         const changed = this.adoptHistoryReactions(store, {
             msgId: id,
             reactions: payload?.reactions,
@@ -560,16 +562,40 @@ ZaliMixin(ZaliInterface, class {
         return true;
     }
 
+    // Все вложения сообщения кеша доступны без архива: ссылка уже есть или байты лежат
+    // в IndexedDB. Без этого PWA на каждом запуске качала и распаковывала все архивы с
+    // вложениями (сотни МБ), и iOS убивала страницу. Чего-то нет (вытеснено) — false,
+    // строка скачивается как раньше.
+    async adoptStoredAttachmentBytes(msg) {
+        const attachments = msg?.attachments || [];
+        const gen = this._browserAttachmentGen || 0;
+        for (let index = 0; index < attachments.length; index++) {
+            const att = attachments[index];
+            if (!att || att.dataUrl || att.data_url) continue;
+            const key = this.attachmentStorageKey(msg, att, index);
+            const blob = key ? await window.ZaliAttachmentStore?.get(key) : null;
+            if (!blob || (this._browserAttachmentGen || 0) !== gen) return false;
+            // restoreBrowserAttachmentBytes() мог успеть, пока мы читали.
+            if (att.dataUrl) continue;
+            const url = URL.createObjectURL(blob);
+            if (!this._browserAttachmentUrls) this._browserAttachmentUrls = new Set();
+            this._browserAttachmentUrls.add(url);
+            att.dataUrl = url;
+            this.scheduleRenderMessages();
+        }
+        return true;
+    }
+
     // Запомнить на сообщении, из какого архива оно расшифровано (переживает
-    // перезагрузку вместе с кешем сообщений). Только без вложений — см. выше.
-    markBrowserMessageArchive(payload, scope, attachmentCount = 0) {
+    // перезагрузку вместе с кешем сообщений).
+    markBrowserMessageArchive(payload, scope) {
         const id = String(payload?.id || '').trim();
         const archive = String(payload?.filename || '').trim();
         if (!id || !archive) return;
         const store = this.browserMessageStore(scope);
         const msg = Array.isArray(store) ? store.find(m => String(m?.id || '').trim() === id) : null;
         if (!msg) return;
-        const next = attachmentCount || msg.placeholder ? undefined : archive;
+        const next = msg.placeholder ? undefined : archive;
         if (msg.archive === next) return;
         if (next === undefined) delete msg.archive;
         else msg.archive = next;
@@ -611,9 +637,8 @@ ZaliMixin(ZaliInterface, class {
         // После перезагрузки страницы: сообщение уже лежит в сохранённом кеше и было
         // расшифровано из ЭТОГО ЖЕ архива (`archive` = имя файла строки; правка меняет
         // имя) — не скачивать и не расшифровывать заново, взять из строки только
-        // реакции. Вложения сюда не попадают: их blob:-ссылки после перезагрузки
-        // мертвы, и чинит их как раз повторная распаковка (см. выше).
-        if (this.adoptCachedBrowserMessage(payload, { peer, serverId, channelId })) {
+        // реакции. Байты вложений берутся из IndexedDB.
+        if (await this.adoptCachedBrowserMessage(payload, { peer, serverId, channelId })) {
             this._decodedBrowserMessageIds.add(id);
             return;
         }
@@ -712,13 +737,9 @@ ZaliMixin(ZaliInterface, class {
             }
             const unpacked = await this.unpackBrowserMessageWithCandidates(archiveBytes, candidates, id);
             const attachments = (unpacked.attachments || []).map((att, index) => {
-                // `new Uint8Array(...)` is load-bearing, not defensive tidiness:
-                // wasm-bindgen hands `bytes` back as a plain JS **Array** of numbers,
-                // and the Blob constructor stringifies any array-like that isn't an
-                // ArrayBuffer view. `new Blob([[137,80,78,71,...]])` therefore produced
-                // the ASCII text "137,80,78,71,..." instead of the bytes — every
-                // attachment received in the browser client came out corrupt and
-                // roughly 3x oversized (a 70-byte PNG became 198 bytes of digits).
+                // `new Uint8Array(...)` is load-bearing: an older cached wasm build hands
+                // `bytes` back as a plain JS Array of numbers, and `new Blob([array])`
+                // stringifies it into "137,80,78,..." — a corrupt, ~3x larger file.
                 const blob = att.bytes?.length
                     ? new Blob(
                         [att.bytes instanceof Uint8Array ? att.bytes : new Uint8Array(att.bytes)],
@@ -772,7 +793,7 @@ ZaliMixin(ZaliInterface, class {
                 serverId,
                 channelId,
             });
-            this.markBrowserMessageArchive(payload, { peer, serverId, channelId }, attachments.length);
+            this.markBrowserMessageArchive(payload, { peer, serverId, channelId });
             // Only after a delivery that actually succeeded: a message marked here
             // on a failed attempt would never be retried once its key arrives.
             this._decodedBrowserMessageIds.add(id);
@@ -1315,7 +1336,7 @@ ZaliMixin(ZaliInterface, class {
         const peer = sender === this.myName() ? receiver : sender;
         // Заблокированный пишет в пустоту: не контакт, не чат, не счётчик.
         if (sender !== this.myName() && this.isUserBlocked(sender)) return;
-        this.ensureContact(peer);
+        this.ensureContact(peer, timestamp);
         this.initChat(peer);
         const msgs = this.S.chats[peer];
         const incomingAttachments = this.normalizeAttachments(attachments);

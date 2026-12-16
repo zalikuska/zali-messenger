@@ -82,6 +82,9 @@ pub(crate) struct CoinDistributionResponse {
     /// эмиссия в статистике не сходилась бы на сумму взносов в аддоны.
     #[serde(rename = "addonTreasuries")]
     addon_treasuries: i64,
+    /// Остаток реферального фонда (referral.rs).
+    #[serde(rename = "referralPool")]
+    referral_pool: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -166,8 +169,10 @@ pub(crate) async fn get_coin_distribution(
 
     let addon_treasuries = crate::addons::total_addon_treasuries(&state.db).await;
 
-    match (rows, held, treasuries, addon_treasuries) {
-        (Ok(rows), Ok(held), Ok(treasuries), Ok(addon_treasuries)) => Json(CoinDistributionResponse {
+    let referral_pool = crate::referral::pool_balance(&state.db).await;
+
+    match (rows, held, treasuries, addon_treasuries.and_then(|a| Ok((a, referral_pool?)))) {
+        (Ok(rows), Ok(held), Ok(treasuries), Ok((addon_treasuries, referral_pool))) => Json(CoinDistributionResponse {
             total_supply: ZALICOIN_TOTAL_SUPPLY,
             holders: rows
                 .into_iter()
@@ -176,6 +181,7 @@ pub(crate) async fn get_coin_distribution(
             held,
             treasuries,
             addon_treasuries,
+            referral_pool,
         })
         .into_response(),
         (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {

@@ -130,6 +130,12 @@ ZaliMixin(ZaliInterface, class {
             return true;
         }
 
+        // Событие хаба: оператор опубликовал или снял, участники прислали своё.
+        if (type === 'hub_updated' || type === 'event_message' || type === 'event_state') {
+            this.handleHubEventRealtime(payload);
+            return true;
+        }
+
         if (type === 'titlebar_announcement') {
             this.showTitlebarAnnouncement(payload);
             return true;
@@ -243,6 +249,10 @@ ZaliMixin(ZaliInterface, class {
         // Казна сервера (server/src/treasury.rs): новый остаток и выплата вам с сервера.
         if (type === 'server_treasury_updated') {
             this.handleTreasuryRealtime(payload);
+            return true;
+        }
+        if (type === 'coin_referral_paid') {
+            this.handleReferralPaidRealtime(payload);
             return true;
         }
         if (type === 'coin_server_payout') {
@@ -378,6 +388,8 @@ ZaliMixin(ZaliInterface, class {
                     avaEl.innerHTML = this.renderAvatarHTML(this.myName(), 'avatar-img', this.myName());
                 }
                 set('chatHdrName', 'Добавьте контакт');
+                // Иначе в боковой колонке остаётся прежняя разметка (в т.ч. «Серверов пока нет»).
+                this.renderContacts();
             }
             if (this.S.current) {
                 this.ensureConversationCryptoKey({ peer: this.S.current, reason: 'setContacts' });
@@ -521,7 +533,7 @@ ZaliMixin(ZaliInterface, class {
                     touchedPeers.add(peer);
                     const peerAlreadyPrimed = peersPrimedBeforeThisCall.has(peer);
                     this._historyPrimedPeers.add(peer);
-                    this.ensureContact(peer);
+                    this.ensureContact(peer, msg.timestamp);
                     this.initChat(peer);
                     const arr = this.S.chats[peer];
                     const normalizedAttachments = this.normalizeAttachments(msg.attachments);

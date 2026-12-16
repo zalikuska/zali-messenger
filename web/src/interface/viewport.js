@@ -735,6 +735,19 @@ ZaliMixin(ZaliInterface, class {
             }
             state.gap = gapNow();
             this.syncJumpToBottom(box);
+            // Safari после закрытия клавиатуры оставляет scrollTop за новым максимумом (замер:
+            // 535 при максимуме 188) — под последним сообщением полэкрана пустоты. Запись того
+            // же «низа» он пропускает, поэтому сдвиг на пиксель и обратно.
+            if (delta < 0) {
+                requestAnimationFrame(() => {
+                    const max = Math.max(0, box.scrollHeight - box.clientHeight);
+                    if (box.scrollTop <= max + 1) return;
+                    this.markProgrammaticScroll();
+                    box.scrollTop = Math.max(0, max - 1);
+                    box.scrollTop = max;
+                    state.gap = gapNow();
+                });
+            }
         }).observe(box);
     }
 

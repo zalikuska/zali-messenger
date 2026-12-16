@@ -428,6 +428,7 @@ ZaliMixin(ZaliInterface, class {
             // DM) is rendered by renderServerToolbar; without refreshing it here it keeps
             // the fallback letter it drew before the avatar finished loading async.
             this.renderServerToolbar();
+            if (this.isZaliCoinViewActive()) this.renderZaliCoinView();
         };
         requestAnimationFrame(run);
         setTimeout(run, 250);
@@ -438,6 +439,7 @@ ZaliMixin(ZaliInterface, class {
         this.renderContacts();
         this.renderServerToolbar();
         this.scheduleRenderMessages();
+        if (this.isZaliCoinViewActive()) this.renderZaliCoinView();
     }
 
     refreshVisibleAvatars() {

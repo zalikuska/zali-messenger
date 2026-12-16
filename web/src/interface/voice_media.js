@@ -101,6 +101,29 @@ ZaliMixin(ZaliInterface, class {
         return error?.message ? `Микрофон недоступен: ${error.message}` : 'Микрофон недоступен.';
     }
 
+    describeCameraError(error) {
+        const name = String(error?.name || '').trim();
+        if (name === 'NotAllowedError' || name === 'SecurityError') {
+            return 'Доступ к камере запрещён. Разрешите его в настройках конфиденциальности системы.';
+        }
+        if (name === 'NotFoundError' || name === 'OverconstrainedError') {
+            return 'Камера не найдена. Проверьте, видит ли её система: подключение, шторка, драйвер.';
+        }
+        if (name === 'NotReadableError' || name === 'AbortError') {
+            return 'Камера занята другим приложением. Закройте его и включите камеру ещё раз.';
+        }
+        return error?.message ? `Камера недоступна: ${error.message}` : 'Камера недоступна.';
+    }
+
+    // Отказ виден и человеку, и в журнале оболочки: voiceTrace пишет только при
+    // включённой отладке, и «камера не включается» приходило без единой строки почему.
+    reportCameraFailure(error) {
+        const text = this.describeCameraError(error);
+        this.voiceDiag('camera-enable-failed', { name: error?.name || '', error: error?.message || String(error) }, 'WARN');
+        this.addLogEntry({ type: 'WARN', msg: text, ts: new Date().toLocaleTimeString() });
+        this.showToast({ title: 'Камера не включилась', text, tone: 'warning' });
+    }
+
     // Микрофон из оболочки (interface/native_media.js): обычный HAL/WASAPI-ввод и наша
     // обработка (AEC3 → DeepFilterNet3 → AGC2) вместо системного VoiceProcessingIO, который на
     // macOS глушит звук всей системы на каждый вход в звонок. null — пути нет или он
@@ -353,8 +376,7 @@ ZaliMixin(ZaliInterface, class {
                     await this.renegotiateAllVoicePeers();
                     if (this.voiceVideoViaSfu()) await this.publishVoiceSfu();
                 } catch (error) {
-                    this.voiceTrace('camera-enable-failed', { error: error?.message || String(error) }, 'WARN');
-                    this.addLogEntry({ type: 'WARN', msg: error?.message || 'Не удалось включить камеру', ts: new Date().toLocaleTimeString() });
+                    this.reportCameraFailure(error);
                 }
                 this.renderVoicePanel();
                 return;
@@ -383,8 +405,7 @@ ZaliMixin(ZaliInterface, class {
                 await this.renegotiateAllVoicePeers();
                 this.renderVoicePanel();
             } catch (error) {
-                this.voiceTrace('camera-enable-failed', { error: error?.message || String(error) }, 'WARN');
-                this.addLogEntry({ type: 'WARN', msg: error?.message || 'Не удалось включить камеру', ts: new Date().toLocaleTimeString() });
+                this.reportCameraFailure(error);
             }
         } finally {
             this.voice.cameraRequestInFlight = false;

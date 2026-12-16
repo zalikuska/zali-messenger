@@ -21,12 +21,6 @@ ZaliMixin(ZaliInterface, class {
             this.handleAddonAction(btn.getAttribute('data-addon-action'), id);
         });
         this.bindAddonDropZone(document.getElementById('hubAddons'));
-        // Быстрый запуск на главной хаба: управление аддонами живёт во вкладке «Аддоны».
-        document.getElementById('hubQuick')?.addEventListener('click', (e) => {
-            const btn = e.target.closest('[data-addon-open]');
-            if (!btn || btn.disabled) return;
-            void this.openAddonFromHub(btn.getAttribute('data-addon-open') || '');
-        });
         const input = document.getElementById('addonFileInput');
         input?.addEventListener('change', () => {
             const file = input.files?.[0];
@@ -207,41 +201,8 @@ ZaliMixin(ZaliInterface, class {
         }
     }
 
-    /** Главная хаба: по плашке на каждый установленный аддон — только быстрый запуск. */
-    renderHubQuick() {
-        const box = document.getElementById('hubQuick');
-        if (!box) return;
-        const items = this.addonsAvailable() && !this._addonsError ? (this._addonsList || []) : [];
-        box.hidden = !items.length;
-        if (!items.length) {
-            if (box.childElementCount) box.innerHTML = '';
-            return;
-        }
-        const chevron = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M9 5l7 7-7 7"/></svg>';
-        this.setHTMLIfChanged(box, items.map((meta) => {
-            const m = meta.manifest;
-            const running = this.addonInstances().has(meta.id);
-            const launching = !!this._addonLaunching?.has(meta.id);
-            return `
-            <button class="hub-action hub-action--addon${meta.backgroundDataUrl ? ' has-bg' : ''}" type="button" data-addon-open="${this.esc(meta.id)}"${launching ? ' disabled aria-busy="true"' : ''}>
-                ${this.addonIconHtml(meta)}
-                <span class="hub-action-text">
-                    <strong>${this.esc(m.name)}${running ? ' <span class="hub-addon-flag is-running">Работает</span>' : ''}</strong>
-                    <span>${this.esc(m.description || 'Мини-приложение')}</span>
-                </span>
-                <span class="hub-action-go" aria-hidden="true">${chevron}</span>
-            </button>`;
-        }).join(''));
-        for (const btn of box.querySelectorAll('[data-addon-open]')) {
-            const meta = items.find(item => item.id === btn.getAttribute('data-addon-open'));
-            const url = meta ? this.addonBackgroundUrl(meta) : '';
-            if (url) btn.style.setProperty('--addon-bg', `url("${url}")`);
-            else btn.style.removeProperty('--addon-bg');
-        }
-    }
-
     renderHubAddons() {
-        this.renderHubQuick();
+        this.renderHub?.();
         this.renderHubStore?.();
         const list = document.getElementById('hubAddonsList');
         const installBtn = document.getElementById('hubAddonsInstallBtn');
@@ -363,24 +324,7 @@ ZaliMixin(ZaliInterface, class {
         this.setAddonsStatus(existing ? `Обновляем «${m.name}»…` : `Устанавливаем «${m.name}»…`);
         try {
             if (this.addonInstances().has(m.id)) this.stopAddon(m.id);
-            const now = Date.now();
-            const meta = {
-                id: m.id,
-                manifest: m,
-                sha256: info.sha256,
-                size: info.size,
-                iconDataUrl: this.addonIconDataUrl(info),
-                backgroundDataUrl: await this.addonBackgroundDataUrl(info),
-                // Для списка и сведений: сам файл при запуске проверяется заново.
-                signature: {
-                    state: info.signature.state,
-                    kind: info.signature.kind || '',
-                    owner: info.signature.owner || '',
-                    fingerprint: info.signature.fingerprint || '',
-                },
-                installedAt: existing?.installedAt || now,
-                updatedAt: now,
-            };
+            const meta = await this.addonInstallMeta(info, existing);
             await this.addonStorePut(meta, info.bytes);
             this.addonReportEvent?.(m.id, existing ? 'update' : 'install', m.version, info.signature.state);
             if (info.signature.state === 'official') void this.addonRegisterOfficial?.(m.id);
@@ -394,6 +338,29 @@ ZaliMixin(ZaliInterface, class {
             this._addonInstallBusy = false;
             this.renderHubAddons();
         }
+    }
+
+    /** То, что хаб хранит об установленном аддоне рядом с файлом. */
+    async addonInstallMeta(info, existing = null) {
+        const m = info.manifest;
+        const now = Date.now();
+        return {
+            id: m.id,
+            manifest: m,
+            sha256: info.sha256,
+            size: info.size,
+            iconDataUrl: this.addonIconDataUrl(info),
+            backgroundDataUrl: await this.addonBackgroundDataUrl(info),
+            // Для списка и сведений: сам файл при запуске проверяется заново.
+            signature: {
+                state: info.signature.state,
+                kind: info.signature.kind || '',
+                owner: info.signature.owner || '',
+                fingerprint: info.signature.fingerprint || '',
+            },
+            installedAt: existing?.installedAt || now,
+            updatedAt: now,
+        };
     }
 
     addonIconDataUrl(info) {

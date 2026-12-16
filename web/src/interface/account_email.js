@@ -1436,6 +1436,11 @@ ZaliMixin(ZaliInterface, class {
     // Плавающий слой (§4 «Плавающие слои»): подложка и тень — только через --menu-*.
 
     showToast({ title = '', text = '', tone = '', timeoutMs = 6000 } = {}) {
+        // Где есть шапка окна — сообщение встаёт вместо «ZaliMessenger»; на телефоне
+        // шапки нет, и остаётся плашка снизу.
+        if (document.getElementById('titlebar')?.getClientRects().length && document.getElementById('tbToast')) {
+            return this.showTitlebarToast({ title, text, tone, timeoutMs });
+        }
         let stack = document.getElementById('zaliToasts');
         if (!stack) {
             stack = document.createElement('div');
@@ -1478,5 +1483,71 @@ ZaliMixin(ZaliInterface, class {
         while (stack.children.length > 3) stack.firstElementChild?.remove();
         if (timeoutMs > 0) setTimeout(dismiss, timeoutMs);
         return dismiss;
+    }
+
+    /** Очередь на одну строку шапки: следующее сообщение — после того, как ушло текущее. */
+    showTitlebarToast(item) {
+        const queue = this._tbToastQueue || (this._tbToastQueue = []);
+        const dismiss = () => {
+            if (this._tbToast === item) { this.hideTitlebarToast(); return; }
+            const index = queue.indexOf(item);
+            if (index >= 0) queue.splice(index, 1);
+        };
+        queue.push(item);
+        if (queue.length > 3) queue.shift();
+        if (!this._tbToast) this.nextTitlebarToast();
+        return dismiss;
+    }
+
+    nextTitlebarToast() {
+        const item = this._tbToastQueue?.shift();
+        const host = document.getElementById('tbToast');
+        const center = host?.parentElement;
+        if (!item || !host || !center) return;
+        this._tbToast = item;
+
+        const line = document.createElement('span');
+        line.className = 'tb-toast-line';
+        if (item.title) {
+            const strong = document.createElement('strong');
+            strong.textContent = item.title;
+            line.appendChild(strong);
+        }
+        if (item.text) line.append(item.title ? ` — ${item.text}` : item.text);
+        line.title = [item.title, item.text].filter(Boolean).join(' — ');
+        const close = document.createElement('button');
+        close.type = 'button';
+        close.className = 'tb-toast-close';
+        close.setAttribute('aria-label', 'Закрыть');
+        close.innerHTML = this.uiIcon('close');
+        close.addEventListener('click', () => this.hideTitlebarToast());
+
+        host.className = `tb-toast${item.tone ? ` is-${item.tone}` : ''}`;
+        host.replaceChildren(line, close);
+        host.hidden = false;
+        center.classList.add('has-toast');
+        // Боковые колонки шапки на это время ужимаются — тексту нужна вся ширина.
+        center.closest('.titlebar')?.classList.add('has-toast');
+        void host.offsetWidth; // исходное положение (справа за краем) до перехода
+        center.classList.add('is-toast-in');
+
+        clearTimeout(this._tbToastTimer);
+        if (item.timeoutMs > 0) this._tbToastTimer = setTimeout(() => this.hideTitlebarToast(), item.timeoutMs);
+    }
+
+    hideTitlebarToast() {
+        const host = document.getElementById('tbToast');
+        const center = host?.parentElement;
+        if (!this._tbToast || !host || !center) return;
+        clearTimeout(this._tbToastTimer);
+        center.classList.remove('is-toast-in');
+        this._tbToastTimer = setTimeout(() => {
+            host.hidden = true;
+            host.replaceChildren();
+            center.classList.remove('has-toast');
+            center.closest('.titlebar')?.classList.remove('has-toast');
+            this._tbToast = null;
+            this.nextTitlebarToast();
+        }, 320);
     }
 });

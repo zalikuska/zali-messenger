@@ -68,6 +68,7 @@ ZaliMixin(ZaliInterface, class {
                 const res = await this.apiFetch('/api/moderation/standing', { interactive: !silent });
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 st.standing = await res.json();
+                st.owner = this.myName();
                 st.error = '';
             } catch (e) {
                 // Старый сервер без модерации или нет связи: тихо, раздел просто пуст.
@@ -76,6 +77,7 @@ ZaliMixin(ZaliInterface, class {
                 st.loading = null;
             }
             this.renderHubSupport();
+            if (this.isHubViewActive()) this.renderHub();
             this.renderComposerModerationNote();
             this.maybeShowModerationNotice?.();
         })();

@@ -90,6 +90,9 @@ mod addon_cloud;
 mod addons;
 mod addon_store;
 mod raffles;
+mod referral;
+mod hub;
+mod event_live;
 mod fcm;
 pub(crate) use fcm::*;
 mod device_activity;
@@ -676,6 +679,8 @@ pub struct AppState {
     // holds user attachments and must stay behind per-message authorization.
     releases_dir: PathBuf,
     user_connections: DashMap<String, Vec<WsSender>>,
+    /// Участники идущих событий хаба (event_live.rs).
+    event_rooms: DashMap<String, event_live::EventRoom>,
     // Per-socket presence for the Web Push decision, keyed by connection id — see
     // push.rs::push_suppressed_for.
     push_presence: DashMap<u64, ConnectionPresence>,
@@ -2216,6 +2221,19 @@ async fn init_db(data_dir: &std::path::Path) -> SqlitePool {
     .execute(&pool)
     .await
     .expect("Ошибка создания таблицы addon_store_purchases");
+    // Счётчики событий хаба (event_live.rs): вклад человека в общий прогресс.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS event_counters (
+            event_id TEXT NOT NULL,
+            key      TEXT NOT NULL,
+            username TEXT NOT NULL,
+            value    INTEGER NOT NULL,
+            PRIMARY KEY (event_id, key, username)
+        )",
+    )
+    .execute(&pool)
+    .await
+    .expect("Ошибка создания таблицы event_counters");
     // Розыгрыши ZaliCoin (raffles.rs): сам розыгрыш, диапазоны призов и участники.
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS raffles (
@@ -2352,6 +2370,7 @@ async fn init_db(data_dir: &std::path::Path) -> SqlitePool {
     game_art::init_table(&pool).await;
     badges::init_table(&pool).await;
     antifraud::init_tables(&pool).await;
+    referral::init_tables(&pool).await;
 
     // Две зеркальные строки пришлось бы держать согласованными при каждом
     // удалении, а рассинхрон дал бы "друг у одного, не друг у другого".
@@ -2500,6 +2519,9 @@ pub async fn build_app_state(data_dir: PathBuf, config: Config) -> Arc<AppState>
     // still has to run on every boot.
     ensure_message_columns(&pool).await.ok();
     seed_zalicoin(&pool).await.ok();
+    if let Err(e) = referral::fund_referral_pool(&pool).await {
+        error!("Ошибка пополнения реферального фонда: {}", e);
+    }
     sqlx::query(
         "INSERT OR IGNORE INTO server_members (server_id, username, role, joined_at)
          SELECT id, owner, 'owner', created_at FROM servers",
@@ -2521,6 +2543,7 @@ pub async fn build_app_state(data_dir: PathBuf, config: Config) -> Arc<AppState>
         uploads_dir,
         releases_dir,
         user_connections: DashMap::new(),
+        event_rooms: DashMap::new(),
         push_presence: DashMap::new(),
         device_activity,
         focus_pending: DashMap::new(),
@@ -2890,6 +2913,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/raffles/mine", get(raffles::my_raffles))
         .route("/api/raffles/:id/join", post(raffles::join_raffle))
         .route("/api/raffles/:id/cancel", post(raffles::cancel_raffle))
+        .route("/api/referral", get(referral::get_referral))
+        .route("/api/referral/claim", post(referral::claim_referral))
         .route("/api/coins/treasuries/managed", get(get_managed_treasuries))
         .route("/api/coins/server-payouts", get(get_my_server_payouts))
         .route("/api/servers/:server_id/treasury", get(get_server_treasury))
@@ -2963,6 +2988,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/addons/:id/events", post(addons::record_event))
         .route("/api/version", get(get_latest_version).post(publish_version))
         .route("/api/announcement", post(publish_announcement))
+        // Плитки хаба (hub.rs): читают все, публикует оператор.
+        .route("/api/hub", get(hub::get_hub).put(hub::publish_hub))
+        .route("/api/hub/media", post(hub::upload_media))
+        .route(
+            "/api/hub/pack",
+            post(hub::upload_pack).layer(DefaultBodyLimit::max(hub::PACK_MAX_BYTES + 4096)),
+        )
+        .route("/api/hub/pack/:digest", get(hub::get_pack))
+        .route("/api/events/:id/join", post(event_live::join))
+        .route("/api/events/:id/state", get(event_live::state_of))
+        .route("/api/events/:id/add", post(event_live::add))
+        .route("/api/events/:id/send", post(event_live::send))
+        .route("/api/events/:id/signal", post(event_live::signal))
         .route("/health", get(health_check))
         .route("/api/time", get(server_time))
         .route("/uploads/:filename", get(download_upload_file))
@@ -2974,6 +3012,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Медиа патчноутов (updates.rs): картинки и видео экрана обновления. Тоже
         // публично — экран открывается и без входа. ServeDir отдаёт Range (без него
         // WebKit не играет mp4), тип по расширению и не выходит за каталог.
+        .nest_service(
+            "/hub-media",
+            tower_http::services::ServeDir::new(hub::media_dir(&state.data_dir))
+                .append_index_html_on_directories(false),
+        )
         .nest_service(
             "/release-notes",
             tower_http::services::ServeDir::new(updates::release_notes_dir(&state.releases_dir))
@@ -3150,6 +3193,18 @@ pub async fn run() {
             loop {
                 interval.tick().await;
                 raffles::sweep_due(&raffle_state).await;
+            }
+        });
+    }
+
+    // Реферальные выплаты: порог активности берётся молча, без запроса клиента.
+    {
+        let referral_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(300));
+            loop {
+                interval.tick().await;
+                referral::sweep(&referral_state).await;
             }
         });
     }

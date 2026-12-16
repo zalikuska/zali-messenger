@@ -46,6 +46,8 @@ def reproducible_env() -> dict:
     ]
     env = dict(os.environ)
     env["RUSTFLAGS"] = " ".join(filter(None, [env.get("RUSTFLAGS", ""), *flags]))
+    # И платформа сборки не должна: см. rustc_stable_metadata.py.
+    env["RUSTC_WRAPPER"] = os.path.join(ROOT, "scripts", "rustc_stable_metadata.py")
     return env
 
 
@@ -64,6 +66,8 @@ def main() -> int:
             # разные байты — по этим строкам видно, что именно разошлось).
             print(f"собрано: sha256={hashlib.sha256(data_of_build).hexdigest()} size={len(data_of_build)}", file=sys.stderr)
             print(f"закоммичено: {current.splitlines()[2] if len(current.splitlines()) > 2 else '—'}", file=sys.stderr)
+            rustc = subprocess.run(["rustc", "-V"], cwd=CRATE, capture_output=True, text=True).stdout.strip()
+            print(f"компилятор: {rustc} (нужен тот же, что закреплён в .github/workflows/ci.yml)", file=sys.stderr)
             print("pq_kdf_wasm.js устарел: python3 scripts/build_kdf_wasm.py", file=sys.stderr)
             return 1
         print("pq_kdf_wasm.js совпадает со сборкой")

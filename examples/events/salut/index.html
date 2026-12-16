@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Новогодний салют</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="sky" aria-label="Небо: нажмите, чтобы запустить залп"></canvas>
+<header>
+  <div class="total"><strong id="total">0</strong><span>залпов из <b id="goal">1000</b></span></div>
+  <div class="bar"><i id="fill"></i></div>
+  <p id="online">Подключаемся…</p>
+</header>
+<ol id="top" aria-label="Больше всех залпов"></ol>
+<p id="hint">Нажмите на небо — залп увидят все</p>
+<div id="start">
+  <h1>Новогодний салют</h1>
+  <p>Каждый залп видят и слышат все участники. Наберите вместе тысячу — будет финал.</p>
+  <button type="button" id="go">Начать</button>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -819,6 +819,11 @@ ZaliMixin(ZaliInterface, class {
                 if (cancelBtn) this.onCoinGiftCancelClick(cancelBtn.getAttribute('data-zc-gift-cancel'));
             });
         }
+        const zaliCoinView = document.getElementById('viewZaliCoin');
+        if (zaliCoinView) {
+            zaliCoinView.addEventListener('click', (e) => this.onZaliCoinPersonOpen(e));
+            zaliCoinView.addEventListener('keydown', (e) => this.onZaliCoinPersonOpen(e));
+        }
         const coinGiftClaimsField = document.getElementById('coinGiftClaimsField');
         if (coinGiftClaimsField) {
             coinGiftClaimsField.addEventListener('click', (e) => {
@@ -1913,28 +1918,7 @@ ZaliMixin(ZaliInterface, class {
         if (mobileZaliCoinBtn) {
             mobileZaliCoinBtn.addEventListener('click', () => switchSection('zalicoin', () => this.openZaliCoinView()));
         }
-        const hubGrid = document.getElementById('hubGrid');
-        if (hubGrid) {
-            hubGrid.addEventListener('click', (e) => {
-                const actionCard = e.target.closest('[data-hub-action]');
-                if (actionCard) {
-                    const action = actionCard.getAttribute('data-hub-action');
-                    if (action === 'update') {
-                        this.handleHubUpdateAction();
-                    } else if (action === 'addons') {
-                        this.setHubTab('addons');
-                    } else if (action === 'support') {
-                        this.setHubTab('support');
-                    } else if (action === 'bug-report') {
-                        this.openBugReportDialog();
-                    }
-                    return;
-                }
-                const card = e.target.closest('[data-hub-segment]');
-                if (!card) return;
-                this.selectHubSegment(card.getAttribute('data-hub-segment'));
-            });
-        }
+        this.bindHubEditing();
         if (networkConfigSaveBtn) {
             networkConfigSaveBtn.addEventListener('click', () => {
                 let iceServers = [];

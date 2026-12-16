@@ -562,4 +562,39 @@ section('cloud storage and external servers (addons_cloud.js, addonCsp)');
         && read('apps/macos/Sources/ZaliMessenger/Services/AddonElevated.swift').includes('"network.any"'));
 }
 
+section('hub event packs: installed without a dialog');
+{
+    let mixin = null;
+    const sandbox = { ZaliMixin: (_target, part) => { mixin = part; }, ZaliInterface: class {} };
+    vm.createContext(sandbox);
+    vm.runInContext(readFileSync('web/src/interface/hub_event.js', 'utf8'), sandbox, { filename: 'hub_event.js' });
+    const gate = mixin.prototype.hubPackGate;
+    const pack = { digest: 'd'.repeat(64), id: 'org.example.event', version: '1.0.0' };
+    const info = (signature = {}, manifestPatch = {}) => ({
+        signature: { state: 'official', digest: pack.digest, ...signature },
+        manifest: { id: pack.id, version: pack.version, permissions: ['event', 'network'], ...manifestPatch },
+    });
+    const refused = (value) => { try { gate(value, pack); return false; } catch { return true; } };
+    record('the announced official file passes', !refused(info()));
+    for (const state of ['none', 'self', 'unverified', 'invalid']) {
+        record(`a "${state}" signature is never installed silently`, refused(info({ state })));
+    }
+    record('another official file (different digest) is refused', refused(info({ digest: 'e'.repeat(64) })));
+    record('a different id or version is refused', refused(info({}, { id: 'org.example.other' })) && refused(info({}, { version: '2.0.0' })));
+    for (const permission of ['microphone', 'files', 'cloud', 'network.any', 'fs.read', 'fs.write', 'launch', 'process']) {
+        record(`an event may not ask for "${permission}"`, refused(info({}, { permissions: ['event', permission] })));
+    }
+    const client = readFileSync('web/src/interface/hub_event.js', 'utf8').match(/ZALI_HUB_PACK_PERMISSIONS = \[([^\]]*)\]/)[1];
+    const server = readFileSync('server/src/addon_store.rs', 'utf8').match(/const EVENT_PERMISSIONS: \[&str; \d+\] = \[([^\]]*)\]/)[1];
+    const words = (text) => text.match(/[a-z.]+/g).join(',');
+    record('server and client allow the same permissions', words(client) === words(server), `${words(client)} / ${words(server)}`);
+    const source = stripLineComments(read('web/src/interface/hub_event.js'));
+    record('the gate runs on the inspected file before it is stored',
+        /addonInspect\(bytes\)[\s\S]{0,120}?this\.hubPackGate\(info, pack\)[\s\S]{0,700}?addonStorePut\(meta, info\.bytes\)/.test(source));
+    record('a hand-installed addon is not overwritten by an event', /current && !current\.eventPack\) throw/.test(source));
+    const serverHub = read('server/src/hub.rs');
+    record('publishing a pack needs the operator token', /async fn upload_pack[\s\S]{0,400}?!operator_authorized\(&state, &headers\)/.test(serverHub));
+    record('the event frame gets no extra browser features', !/setAttribute\('allow'/.test(source));
+}
+
 finish('addons');

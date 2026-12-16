@@ -1518,6 +1518,7 @@ ZaliMixin(ZaliInterface, class {
             return;
         }
 
+        this.unhideContact(username);
         try {
             if (this.isWindowsNativeAuth()) {
                 const payload = await this.requestNativeAction({
@@ -1596,7 +1597,7 @@ ZaliMixin(ZaliInterface, class {
                     type: NativeMessageTypes.REMOVE_CONTACT_REQUEST,
                     username,
                 });
-                this.setContacts(Array.isArray(payload?.data?.contacts) ? payload.data.contacts : []);
+                this.dropContactLocally(username, payload?.data?.contacts);
                 return;
             }
             const res = await this.apiFetch(this.apiRoutes.contacts.byUsername(username), { method: 'DELETE', interactive: true });
@@ -1605,10 +1606,21 @@ ZaliMixin(ZaliInterface, class {
                 throw new Error(text || 'Не удалось удалить контакт');
             }
             const data = await res.json();
-            this.setContacts(Array.isArray(data?.contacts) ? data.contacts : []);
+            this.dropContactLocally(username, data?.contacts);
         } catch (e) {
             this.addLogEntry({ type: 'ERROR', msg: e.message || 'Не удалось удалить контакт', ts: new Date().toLocaleTimeString() });
         }
+    }
+
+    /** Убирает чат вместе с контактом: из списка, из открытого окна и из памяти «текущего». */
+    dropContactLocally(username, contacts) {
+        this.hideContact(username);
+        this.S.unread[username] = 0;
+        if (this.loadStoredCurrentContact() === username) this.saveStoredCurrentContact(null);
+        if (this.S.current === username) this.S.current = null;
+        this.setContacts(Array.isArray(contacts) ? contacts : []);
+        this.renderContacts();
+        this.scheduleRenderMessages();
     }
 
     // ── Экран ошибки входа ───────────────────────────────────────────────
@@ -1869,9 +1881,10 @@ ZaliMixin(ZaliInterface, class {
         if (!this.S.chats[name]) this.S.chats[name] = []; 
     }
 
-    ensureContact(name) {
+    ensureContact(name, timestamp = null) {
         if (!name || name === this.myName()) return;
-        if (!this.S.contacts.includes(name)) {
+        // Старая история удалённого чата складывается в S.chats, но в список не возвращает.
+        if (!this.S.contacts.includes(name) && !this.isContactHidden(name, timestamp)) {
             this.S.contacts = [name, ...this.S.contacts];
         }
         this.initChat(name);

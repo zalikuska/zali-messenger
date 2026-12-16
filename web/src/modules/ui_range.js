@@ -17,7 +17,9 @@
      *    на телефоне — короткий отклик вибрацией; двойной щелчок — вернуть по умолчанию;
      *  - точки шагов у ползунка с именованными остановками (`list`, потолок кеша);
      *  - значение, поставленное кодом или стрелками, доезжает за 160 мс, а под
-     *    пальцем ручка идёт без задержки.
+     *    пальцем ручка идёт без задержки;
+     *  - ручка под пальцем ходит свободно, а не по шагам: значение округляется до
+     *    `step`, картинка — нет; отпустили — ручка доезжает на своё значение.
      *
      * Подхватываются `input.settings-range` и `input.peer-context-menu-range`
      * (MutationObserver на документе); `data-native` — не трогать.
@@ -72,7 +74,13 @@
         if (!state) return;
         const { min, max, step } = bounds(input);
         const value = valueDescriptor ? valueDescriptor.get.call(input) : input.value;
-        state.root.style.setProperty('--pn', String(position(value, min, max)));
+        // Под пальцем ручку ведёт указатель (`follow`), а не округлённое значение.
+        // Прилипшее к умолчанию — исключение: там картинка обязана щёлкнуть на отметку.
+        if (state.pointer === null || state.lastSnap) {
+            state.root.style.setProperty('--pn', String(position(value, min, max)));
+        } else {
+            state.root.style.setProperty('--pn', String(state.pointer));
+        }
         const def = num(input.dataset.default, NaN);
         const hasDef = Number.isFinite(def) && def >= min && def <= max;
         state.mark.hidden = !hasDef;
@@ -93,6 +101,22 @@
                 }
             }
         }
+    }
+
+    /** Доля хода под указателем — по центру ручки, как у нативной. Чистая функция. */
+    function pointerPosition(x, left, width, thumb) {
+        const travel = width - thumb;
+        if (!(travel > 0)) return 0;
+        return Math.max(0, Math.min(1, (x - left - thumb / 2) / travel));
+    }
+
+    function follow(input, event) {
+        const state = states.get(input);
+        if (!state || !Number.isFinite(event.clientX)) return;
+        const rect = state.root.getBoundingClientRect();
+        const thumb = parseFloat(getComputedStyle(state.root).getPropertyValue('--zr-w')) || 0;
+        state.pointer = pointerPosition(event.clientX, rect.left, rect.width, thumb);
+        paint(input);
     }
 
     function buzz() {
@@ -140,7 +164,7 @@
         root.append(input, track, thumb);
         input.classList.add('zr-native');
 
-        const state = { root, mark, dots, bubble, dotsKey: null, observer: null, lastSnap: false };
+        const state = { root, mark, dots, bubble, dotsKey: null, observer: null, lastSnap: false, pointer: null };
         states.set(input, state);
 
         if (valueDescriptor) {
@@ -154,14 +178,20 @@
         state.observer.observe(input, { attributes: true, attributeFilter: ['disabled', 'min', 'max', 'step', 'data-default', 'data-unit'] });
 
         // Пока держат — без переезда: ручка точно под пальцем, подсказка видна.
+        const move = (event) => follow(input, event);
         const endDrag = () => {
             root.classList.remove('is-dragging');
+            window.removeEventListener('pointermove', move, true);
             window.removeEventListener('pointerup', endDrag, true);
             window.removeEventListener('pointercancel', endDrag, true);
+            state.pointer = null;
+            state.lastSnap = false;
+            paint(input);
         };
-        input.addEventListener('pointerdown', () => {
-            if (input.disabled) return;
+        input.addEventListener('pointerdown', (event) => {
+            if (input.disabled || event.button > 0) return;
             root.classList.add('is-dragging');
+            window.addEventListener('pointermove', move, true);
             window.addEventListener('pointerup', endDrag, true);
             window.addEventListener('pointercancel', endDrag, true);
         });
@@ -225,6 +255,7 @@
         // Для тестов (scripts/*_doctor): чистые функции без DOM.
         position,
         snapped,
+        pointerPosition,
     });
 
     if (typeof document !== 'undefined') {

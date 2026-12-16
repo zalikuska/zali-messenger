@@ -284,6 +284,20 @@ const DefaultApiRoutes = Object.freeze({
         managedTreasuries: apiRoute('/coins/treasuries/managed'),
         serverPayouts: apiRoute('/coins/server-payouts'),
     },
+    hub: {
+        tiles: apiRoute('/hub'),
+        pack: (digest) => apiRoute(`/hub/pack/${encodeURIComponent(digest)}`),
+    },
+    events: {
+        join: (id) => apiRoute(`/events/${encodeURIComponent(id)}/join`),
+        state: (id, top) => apiRoute(`/events/${encodeURIComponent(id)}/state${top ? `?top=${encodeURIComponent(top)}` : ''}`),
+        add: (id) => apiRoute(`/events/${encodeURIComponent(id)}/add`),
+        send: (id) => apiRoute(`/events/${encodeURIComponent(id)}/send`),
+    },
+    referral: {
+        overview: apiRoute('/referral'),
+        claim: apiRoute('/referral/claim'),
+    },
     raffles: {
         base: apiRoute('/raffles'),
         lookup: (ids) => apiRoute(`/raffles?ids=${ids.map(encodeURIComponent).join(',')}`),

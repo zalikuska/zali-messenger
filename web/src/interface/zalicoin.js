@@ -34,8 +34,9 @@ ZaliMixin(ZaliInterface, class {
     ensureZaliCoinAutoRefresh() {
         if (this._zaliCoinAutoRefresh) return;
         this._zaliCoinAutoRefresh = setInterval(() => {
-            if (document.visibilityState !== 'visible' || !this.isZaliCoinViewActive()) return;
-            void this.refreshZaliCoinView();
+            if (document.visibilityState !== 'visible') return;
+            if (this.isZaliCoinViewActive()) void this.refreshZaliCoinView();
+            else if (this.isHubViewActive()) void this.refreshHubWidgets();
         }, 20000);
     }
 
@@ -46,6 +47,7 @@ ZaliMixin(ZaliInterface, class {
             this.loadZaliCoinDistribution(),
             this.loadMyCoinGifts(),
             this.loadServerPayouts(),
+            this.loadReferral(),
         ]);
         this.renderZaliCoinView();
     }
@@ -57,6 +59,9 @@ ZaliMixin(ZaliInterface, class {
             const data = await res.json();
             this.S.zaliCoinBalance = Number(data.balance) || 0;
             this.S.zaliCoinHeld = Number(data.held) || 0;
+            // Плитка хаба показывает баланс только своему аккаунту: после смены входа
+            // прежняя цифра не должна мелькнуть у другого человека.
+            this.S.zaliCoinBalanceOwner = this.myName();
         } catch (e) {
             this.trace(`loadZaliCoinBalance error=${e}`);
         }
@@ -73,6 +78,7 @@ ZaliMixin(ZaliInterface, class {
             this.S.zaliCoinTreasuriesTotal = Number(data.treasuries) || 0;
             // Казны аддонов (server/src/addons.rs) — отдельный держатель монет.
             this.S.zaliCoinAddonTreasuriesTotal = Number(data.addonTreasuries) || 0;
+            this.S.zaliCoinReferralPool = Number(data.referralPool) || 0;
         } catch (e) {
             this.trace(`loadZaliCoinDistribution error=${e}`);
         }
@@ -100,9 +106,11 @@ ZaliMixin(ZaliInterface, class {
     // Карточку активировали/отменили — балансы и «На удержании» на открытом
     // экране ZaliCoin устарели. Схлопывается: пачка событий даёт один запрос.
     scheduleZaliCoinRefresh() {
-        if (!this.isZaliCoinViewActive()) return;
+        if (!this.isZaliCoinViewActive() && !this.isHubViewActive()) return;
         clearTimeout(this._zaliCoinRefreshTimer);
-        this._zaliCoinRefreshTimer = setTimeout(() => void this.refreshZaliCoinView(), 400);
+        this._zaliCoinRefreshTimer = setTimeout(() => void (this.isHubViewActive()
+            ? this.refreshHubWidgets()
+            : this.refreshZaliCoinView()), 400);
     }
 
     // Fixed categorical order (never reassigned by rank) — a holder keeps its
@@ -129,6 +137,7 @@ ZaliMixin(ZaliInterface, class {
         const heldTotal = Math.max(0, Number(this.S.zaliCoinHeldTotal) || 0);
         const treasuriesTotal = Math.max(0, Number(this.S.zaliCoinTreasuriesTotal) || 0);
         const addonTreasuriesTotal = Math.max(0, Number(this.S.zaliCoinAddonTreasuriesTotal) || 0);
+        const referralPool = Math.max(0, Number(this.S.zaliCoinReferralPool) || 0);
         const me = this.myName();
 
         const balanceValue = document.getElementById('zaliCoinBalanceValue');
@@ -170,7 +179,7 @@ ZaliMixin(ZaliInterface, class {
         const restTotal = rest.reduce((sum, h) => sum + (Number(h.balance) || 0), 0);
         // Удержанное — не чей-то баланс, но и не «ничьё»: без него эти монеты
         // попадали бы в «Не распределено», хотя у них есть хозяин и назначение.
-        const accounted = top.reduce((sum, h) => sum + (Number(h.balance) || 0), 0) + restTotal + heldTotal + treasuriesTotal + addonTreasuriesTotal;
+        const accounted = top.reduce((sum, h) => sum + (Number(h.balance) || 0), 0) + restTotal + heldTotal + treasuriesTotal + addonTreasuriesTotal + referralPool;
         const unassigned = Math.max(0, totalSupply - accounted);
 
         const segments = top.map((holder, index) => ({
@@ -178,7 +187,7 @@ ZaliMixin(ZaliInterface, class {
             value: Number(holder.balance) || 0,
             isMe: holder.username === me,
             color: this.zaliCoinSeriesVar(index),
-            sign: 'person',
+            user: holder.username,
         }));
         if (restTotal > 0) {
             segments.push({ label: `Остальные (${rest.length})`, value: restTotal, isMe: false, color: 'var(--zc-series-other)', sign: 'people' });
@@ -193,6 +202,9 @@ ZaliMixin(ZaliInterface, class {
         if (addonTreasuriesTotal > 0) {
             segments.push({ label: 'Казны аддонов', value: addonTreasuriesTotal, isMe: false, color: 'var(--zc-series-treasury)', sign: 'box' });
         }
+        if (referralPool > 0) {
+            segments.push({ label: 'Рефералы', value: referralPool, isMe: false, color: 'var(--zc-series-held)', sign: 'gift' });
+        }
         if (unassigned > 0) {
             segments.push({ label: 'Не распределено', value: unassigned, isMe: false, color: 'var(--zc-series-unassigned)', sign: 'unassigned' });
         }
@@ -203,7 +215,12 @@ ZaliMixin(ZaliInterface, class {
                 const pct = totalSupply > 0 ? (seg.value / totalSupply) * 100 : 0;
                 if (pct <= 0) return '';
                 const title = `${seg.label}: ${seg.value.toLocaleString('ru-RU')} ZC (${this.zaliCoinPctLabel(pct)}%)`;
-                return `<button type="button" class="zc-segment${seg.isMe ? ' zc-segment--me' : ''}" style="flex-grow:${Number(pct.toFixed(4))};background:${seg.color}" title="${this.esc(title)}" data-zc-label="${this.esc(seg.label)}" data-zc-value="${seg.value}" data-zc-pct="${pct.toFixed(2)}"></button>`;
+                // Ширина — по корню суммы: линейно один крупный держатель съедает полосу
+                // остальным на пиксели, логарифм уравнивает всех. Корень — середина: мелкие
+                // видны, крупные не режутся. Настоящие доли — в списке и подсказке.
+                const weight = Math.sqrt(seg.value);
+                const open = seg.user ? ` data-profile-open="${this.esc(seg.user)}"` : '';
+                return `<button type="button"${open} class="zc-segment${seg.isMe ? ' zc-segment--me' : ''}" style="flex-grow:${Number(weight.toFixed(4))};background:${seg.color}" title="${this.esc(title)}" data-zc-label="${this.esc(seg.label)}" data-zc-value="${seg.value}" data-zc-pct="${pct.toFixed(2)}"></button>`;
             }).join(''));
         }
 
@@ -214,8 +231,11 @@ ZaliMixin(ZaliInterface, class {
             // строка находится на полосе.
             this.setHTMLIfChanged(legend, segments.map(seg => {
                 const pct = totalSupply > 0 ? (seg.value / totalSupply) * 100 : 0;
-                return `<div class="zc-legend-item${seg.isMe ? ' is-me' : ''}">
-                    <span class="zc-tile-sign">${this.zaliSign(seg.sign)}</span>
+                // Человек — аватарка и вся строка ведёт в профиль; у служебных долей знак.
+                const open = seg.user ? `${this.profileOpenAttrs(seg.user)} role="button" tabindex="0"` : '';
+                const icon = seg.user ? this.zaliCoinPersonTileHTML(seg.user) : `<span class="zc-tile-sign">${this.zaliSign(seg.sign)}</span>`;
+                return `<div class="zc-legend-item${seg.isMe ? ' is-me' : ''}"${open}>
+                    ${icon}
                     <span class="zc-legend-label"><span class="zc-legend-swatch" style="background:${seg.color}"></span><span class="zc-legend-name">${this.esc(seg.label)}</span>${seg.isMe ? '<span class="zc-legend-me">вы</span>' : ''}</span>
                     <span class="zc-legend-value">${seg.value.toLocaleString('ru-RU')}<em>ZC</em><span class="zc-legend-pct">${this.zaliCoinPctLabel(pct)}%</span></span>
                 </div>`;
@@ -224,6 +244,21 @@ ZaliMixin(ZaliInterface, class {
 
         this.renderMyCoinGifts();
         this.renderServerPayouts();
+        this.renderReferralCard();
+    }
+
+    zaliCoinPersonTileHTML(username) {
+        return `<span class="zc-person-ava">${this.renderAvatarHTML(username, 'avatar-img', username)}</span>`;
+    }
+
+    /** Строки людей в кошельке (распределение, приглашения) → профиль. Мышью и с клавиатуры. */
+    onZaliCoinPersonOpen(event) {
+        if (event.type === 'keydown' && event.key !== 'Enter' && event.key !== ' ') return;
+        const name = event.target.closest?.('[data-profile-open]')?.getAttribute('data-profile-open');
+        if (!name) return;
+        event.preventDefault();
+        event.stopPropagation();
+        void this.openProfile(name);
     }
 
     renderMyCoinGifts() {
@@ -489,33 +524,43 @@ ZaliMixin(ZaliInterface, class {
         return Math.trunc(Number(raw));
     }
 
-    /**
-     * Шаг ползунка: круглые суммы вместо 437 и не больше ~250 положений на весь
-     * ход (1 250 ZC → шаг 10, 40 000 → 100). Точное число по-прежнему вписывается
-     * в поле у кнопки.
-     */
-    coinModalSliderStep(max) {
-        return max > 0 ? Math.max(1, 10 ** Math.floor(Math.log10(max / 50))) : 1;
-    }
+    /** Делений у ползунка: ручка идёт свободно, ступеней пальцем не чувствуется. */
+    static get COIN_SLIDER_POSITIONS() { return 1000; }
 
     /**
-     * Ползунок ходит в шагах (0…N), а не в монетах: у нативного range максимум,
-     * не кратный шагу, недостижим, а последний шаг здесь — ровно весь баланс.
-     * Ручка стоит по точной доле суммы, даже если число вписано руками.
+     * Положение → сумма. Шкала логарифмическая (50 ZC выставить так же легко, как
+     * 50 000), сумма округляется до двух значащих цифр. Край — ровно весь баланс.
+     * Точное число вписывается в поле у кнопки.
      */
+    coinSliderAmount(position, max) {
+        const positions = ZaliInterface.COIN_SLIDER_POSITIONS;
+        if (position <= 0 || max <= 0) return 0;
+        if (position >= positions) return max;
+        const raw = Math.exp(Math.log(max) * (position - 1) / (positions - 1));
+        const step = raw < 10 ? 1 : 10 ** (Math.floor(Math.log10(raw)) - 1);
+        return Math.min(max, Math.round(raw / step) * step);
+    }
+
+    coinSliderPosition(amount, max) {
+        const positions = ZaliInterface.COIN_SLIDER_POSITIONS;
+        if (amount <= 0 || max <= 0) return 0;
+        if (amount >= max) return positions;
+        return 1 + Math.round(Math.log(amount) / Math.log(max) * (positions - 1));
+    }
+
     syncCoinModalSlider(amount = 0) {
         const slider = document.getElementById('coinTransferSlider');
         if (!slider) return;
         const max = this.coinModalMaxAmount();
-        const step = this.coinModalSliderStep(max);
-        const steps = Math.ceil(max / step);
         const value = Math.max(0, Math.min(max, Math.trunc(Number(amount)) || 0));
-        slider.max = String(steps);
+        slider.max = String(ZaliInterface.COIN_SLIDER_POSITIONS);
         slider.disabled = max <= 0;
-        slider.value = String(value >= max ? steps : Math.round(value / step));
+        // Если ручка уже показывает эту сумму, её не двигаем: иначе под пальцем она
+        // прыгала бы к «точному» положению округлённого числа.
+        if (this.coinSliderAmount(Number(slider.value) || 0, max) !== value) {
+            slider.value = String(this.coinSliderPosition(value, max));
+        }
         slider.setAttribute('aria-valuetext', `${this.formatCoinAmount(value)} ZC`);
-        // Ручку и заливку рисуют соседние элементы .zc-range — им и нужна доля.
-        (slider.closest('.zc-range') || slider).style.setProperty('--pn', String(max > 0 ? value / max : 0));
     }
 
     /** Движение ползунка → поле суммы. */
@@ -523,10 +568,7 @@ ZaliMixin(ZaliInterface, class {
         const slider = document.getElementById('coinTransferSlider');
         const amountInput = document.getElementById('coinTransferAmountInput');
         if (!slider || !amountInput) return;
-        const max = this.coinModalMaxAmount();
-        const steps = Math.trunc(Number(slider.max)) || 0;
-        const index = Math.trunc(Number(slider.value)) || 0;
-        const value = index >= steps ? max : Math.min(max, index * this.coinModalSliderStep(max));
+        const value = this.coinSliderAmount(Number(slider.value) || 0, this.coinModalMaxAmount());
         amountInput.value = value > 0 ? String(value) : '';
         this.updateCoinModalSummary();
     }

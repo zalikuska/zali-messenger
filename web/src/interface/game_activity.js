@@ -326,6 +326,9 @@ ZaliMixin(ZaliInterface, class {
         this.readMarksOnConnected?.();
         // Удаления, пропущенные, пока устройство было офлайн (deleted_sync.js).
         this.deletedMessagesOnConnected?.();
+        // Событие хаба (hub_event.js): пакет скачивается заранее, после обрыва —
+        // настройка перечитывается заново.
+        this.hubEventOnConnected?.();
         // Галочки пользователей и серверов (badges.js).
         this.badgesOnConnected?.();
         // Состояние аккаунта (support_hub.js): ограничения видны до первой попытки отправить.

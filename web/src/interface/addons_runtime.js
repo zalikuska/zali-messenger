@@ -602,7 +602,7 @@ ZaliMixin(ZaliInterface, class {
                 },
             },
         };
-        Object.assign(methods, this.addonRpcExtraMethods?.() || {});
+        Object.assign(methods, this.addonRpcExtraMethods?.() || {}, this.addonRpcEventMethods?.() || {});
         this._addonRpcMethods = methods;
         return methods;
     }

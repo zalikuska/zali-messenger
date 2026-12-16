@@ -242,7 +242,15 @@ struct WasmAttachmentOut {
     archive_path: String,
     mime_type: String,
     kind: String,
+    // Uint8Array, а не Array чисел: тот занимает в разы больше самого файла и на
+    // крупных вложениях ронял страницу на iPhone.
+    #[serde(serialize_with = "serialize_as_bytes")]
     bytes: Vec<u8>,
+}
+
+#[cfg(feature = "wasm")]
+fn serialize_as_bytes<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bytes(bytes)
 }
 
 #[cfg(feature = "wasm")]

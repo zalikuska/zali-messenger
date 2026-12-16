@@ -298,6 +298,14 @@
                     return call('coins.withdraw', { amount: Number((options || {}).amount) });
                 },
             },
+            // Событие хаба (разрешение `event`): общие счётчики и участники друг
+            // другу. Приходят ещё события 'event-message' и 'event-state'.
+            event: {
+                join: function () { return call('event.join'); },
+                state: function (options) { return call('event.state', { top: String((options && options.top) || '') }); },
+                add: function (key, n) { return call('event.add', { key: String(key), n: n === undefined ? 1 : Number(n) }); },
+                send: function (data) { return call('event.send', { data: data === undefined ? null : data }); },
+            },
             backend: {
                 send: function (message) { return call('backend.send', { message: message }); },
                 restart: function () { return call('backend.restart'); },

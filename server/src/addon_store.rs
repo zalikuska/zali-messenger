@@ -277,31 +277,14 @@ fn text_of(value: &Value, key: &str) -> String {
     value.get(key).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
-/// Проверяет файл так, как это сделает приложение при установке, и заодно
-/// требует, чтобы подпись была официальной и выдана именно `publisher`.
-fn verify_build(files: &[(String, Vec<u8>)], publisher: &str) -> Result<Verified, (&'static str, String)> {
+/// Официальная подпись файла: вид, ключ, id/версия и отпечаток содержимого.
+/// Возвращает (автор, отпечаток). Тот же порядок проверок, что в приложении.
+fn verify_official(
+    files: &[(String, Vec<u8>)],
+    id: &str,
+    version: &str,
+) -> Result<(String, String), (&'static str, String)> {
     let bad = |code: &'static str, msg: &str| Err((code, msg.to_string()));
-
-    let Some(manifest_raw) = find(files, "manifest.json") else {
-        return bad("bad_file", "В файле нет manifest.json");
-    };
-    if manifest_raw.len() > MANIFEST_MAX {
-        return bad("bad_file", "manifest.json больше 64 КБ");
-    }
-    let manifest: Value = match serde_json::from_slice(manifest_raw) {
-        Ok(v) => v,
-        Err(_) => return bad("bad_file", "manifest.json — не JSON"),
-    };
-    let id = text_of(&manifest, "id");
-    let version = text_of(&manifest, "version");
-    let name = clean_line(&text_of(&manifest, "name"), 64);
-    if manifest.get("zaliAddon").and_then(Value::as_i64) != Some(1) {
-        return bad("bad_file", "В манифесте нужно \"zaliAddon\": 1");
-    }
-    if !valid_addon_id(&id) || !valid_version(&version) || name.is_empty() {
-        return bad("bad_file", "В манифесте неверные id, name или version");
-    }
-
     let Some(signature_raw) = find(files, SIGNATURE_PATH) else {
         return bad("not_official", "В магазин берутся только официально подписанные аддоны: в файле нет подписи");
     };
@@ -330,15 +313,80 @@ fn verify_build(files: &[(String, Vec<u8>)], publisher: &str) -> Result<Verified
     if text_of(&sig, "id") != id || text_of(&sig, "version") != version {
         return bad("bad_signature", "Подпись выдана на другой id или версию");
     }
-    let message = signature_message("official", &id, &version, &owner, &digest, signed_at);
+    let message = signature_message("official", id, version, &owner, &digest, signed_at);
     if !verify_es256(&official, message.as_bytes(), &raw_signature) {
         return bad("bad_signature", "Подпись не сходится");
     }
-    if owner != publisher {
-        return bad("forbidden", "Подпись выдана другому автору — публиковать может только он");
-    }
     if content_digest(files) != digest {
         return bad("bad_signature", "Содержимое файла изменено после подписи");
+    }
+
+    Ok((owner, digest))
+}
+
+/// Разрешения, с которыми событие хаба ставится без вопросов человеку: ничего
+/// повышенного, без микрофона, файлов и облака (о них предупреждает только
+/// диалог установки). Тот же список — `ZALI_HUB_PACK_PERMISSIONS` в hub_event.js.
+const EVENT_PERMISSIONS: [&str; 6] = ["cache", "notifications", "clipboard", "network", "coins", "event"];
+
+pub(crate) struct EventPack {
+    pub(crate) id: String,
+    pub(crate) version: String,
+    pub(crate) digest: String,
+}
+
+/// Пакет события (`hub.rs`): обычный `.zali` аддона с официальной подписью.
+pub(crate) fn verify_event_pack(bytes: &[u8]) -> Result<EventPack, String> {
+    let files = parse_container(bytes)?;
+    let (id, version, _name) = read_manifest(&files).map_err(|(_, message)| message)?;
+    let manifest: Value = find(&files, "manifest.json")
+        .and_then(|raw| serde_json::from_slice(raw).ok())
+        .ok_or("manifest.json не прочитан")?;
+    for item in manifest.get("permissions").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]) {
+        let permission = item.as_str().unwrap_or("?");
+        if !EVENT_PERMISSIONS.contains(&permission) {
+            return Err(format!(
+                "разрешение «{permission}» событию не выдаётся (можно: {})",
+                EVENT_PERMISSIONS.join(", ")
+            ));
+        }
+    }
+    let entry = manifest.get("entry").and_then(Value::as_str).unwrap_or("index.html");
+    if find(&files, entry).is_none() {
+        return Err(format!("нет файла «{entry}»"));
+    }
+    let (_owner, digest) = verify_official(&files, &id, &version).map_err(|(_, message)| message)?;
+    Ok(EventPack { id, version, digest })
+}
+
+/// Проверяет файл так, как это сделает приложение при установке, и заодно
+/// требует, чтобы подпись была официальной и выдана именно `publisher`.
+fn verify_build(files: &[(String, Vec<u8>)], publisher: &str) -> Result<Verified, (&'static str, String)> {
+    let bad = |code: &'static str, msg: &str| Err((code, msg.to_string()));
+
+    let Some(manifest_raw) = find(files, "manifest.json") else {
+        return bad("bad_file", "В файле нет manifest.json");
+    };
+    if manifest_raw.len() > MANIFEST_MAX {
+        return bad("bad_file", "manifest.json больше 64 КБ");
+    }
+    let manifest: Value = match serde_json::from_slice(manifest_raw) {
+        Ok(v) => v,
+        Err(_) => return bad("bad_file", "manifest.json — не JSON"),
+    };
+    let id = text_of(&manifest, "id");
+    let version = text_of(&manifest, "version");
+    let name = clean_line(&text_of(&manifest, "name"), 64);
+    if manifest.get("zaliAddon").and_then(Value::as_i64) != Some(1) {
+        return bad("bad_file", "В манифесте нужно \"zaliAddon\": 1");
+    }
+    if !valid_addon_id(&id) || !valid_version(&version) || name.is_empty() {
+        return bad("bad_file", "В манифесте неверные id, name или version");
+    }
+
+    let (owner, digest) = verify_official(files, &id, &version)?;
+    if owner != publisher {
+        return bad("forbidden", "Подпись выдана другому автору — публиковать может только он");
     }
 
     let description = clean_line(&text_of(&manifest, "description"), SUMMARY_MAX_CHARS);

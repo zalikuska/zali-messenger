@@ -38,7 +38,7 @@ CONTROL_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]")
 
 # Порядок — порядок каталога PERMISSIONS в addon_format.js.
 PERMISSIONS = [
-    "cache", "notifications", "clipboard", "files", "microphone", "network", "cloud", "coins",
+    "cache", "notifications", "clipboard", "files", "microphone", "network", "cloud", "coins", "event",
     "network.any", "fs.read", "fs.write", "launch", "process",
 ]
 ELEVATED = {"network.any", "fs.read", "fs.write", "launch", "process"}

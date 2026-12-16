@@ -12,6 +12,8 @@
        (system bars ∪ display cutout, in dp == CSS px at initial-scale=1) into
        these two variables instead. iOS/macOS/browsers keep the env() values. */
     --m-safe-top: env(safe-area-inset-top, 0px);
+    /* Тот же отступ без полосы «Соединение…» — от него считает сама полоса. */
+    --m-safe-top-raw: var(--m-safe-top);
     --m-safe-bottom: env(safe-area-inset-bottom, 0px);
     --lime: #cbff00;
     --lime-dim: rgba(203,255,0,.1);
@@ -123,6 +125,27 @@
     to   { opacity: 1; transform: none; }
 }
 
+/* ── Шрифты на Windows и экранах с низким PPI ──────────────────────────────
+   · «Zali Segoe»: у обычной Segoe UI нет веса 800, и браузер берёт Segoe UI Black —
+     буквы слипаются. Здесь всё жирнее 650 — это Bold. Вне Windows local() не находится
+     и семейство пропускается.
+   · на 1–1.25x Chromium ставит глифы по целым пикселям с жёстким хинтингом — текст
+     резкий, промежутки неровные. geometricPrecision даёт дробные позиции и мягкое
+     сглаживание; отрицательный трекинг (--track) там тоже выключен. Retina не меняется. */
+@font-face { font-family: "Zali Segoe"; font-weight: 100 350; src: local("Segoe UI Semilight"); }
+@font-face { font-family: "Zali Segoe"; font-weight: 100 350; font-style: italic; src: local("Segoe UI Semilight Italic"); }
+@font-face { font-family: "Zali Segoe"; font-weight: 351 500; src: local("Segoe UI"); }
+@font-face { font-family: "Zali Segoe"; font-weight: 351 500; font-style: italic; src: local("Segoe UI Italic"); }
+@font-face { font-family: "Zali Segoe"; font-weight: 501 650; src: local("Segoe UI Semibold"); }
+@font-face { font-family: "Zali Segoe"; font-weight: 501 650; font-style: italic; src: local("Segoe UI Semibold Italic"); }
+@font-face { font-family: "Zali Segoe"; font-weight: 651 950; src: local("Segoe UI Bold"); }
+@font-face { font-family: "Zali Segoe"; font-weight: 651 950; font-style: italic; src: local("Segoe UI Bold Italic"); }
+@media (max-resolution: 1.3dppx), (-webkit-max-device-pixel-ratio: 1.3) {
+    :root { --track: 0; }
+    /* Поля и кнопки text-rendering сами не наследуют. */
+    html, body, button, input, textarea, select { text-rendering: geometricPrecision; }
+}
+
 * {
     box-sizing: border-box;
 }
@@ -135,7 +158,7 @@ body {
     overflow: hidden;
     background: var(--bg);
     color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Zali Segoe", "Segoe UI", system-ui, sans-serif;
     font-size: 14px;
     letter-spacing: 0;
 }
@@ -1483,7 +1506,7 @@ body.is-mobile-layout .view.active {
     color: var(--on-accent);
     font-size: 24px;
     font-weight: 950;
-    letter-spacing: -.04em;
+    letter-spacing: calc(var(--track, 1) * -.04em);
     box-shadow: 0 24px 54px rgba(var(--accent-rgb),calc(.16 * var(--glow-k))), inset 0 1px 0 rgba(var(--hl-rgb),.44);
 }
 
@@ -3711,7 +3734,7 @@ html[data-appearance="light"] .theme-violet { --swatch: #803af0; }
     border-radius: 999px;
     background: var(--f-fill-strong, rgba(var(--ink-rgb), .11));
     pointer-events: none;
-    transition: background-color .15s var(--ease-out);
+    transition: background-color .15s var(--ease-out), height .24s var(--ease-out), margin-top .24s var(--ease-out);
 }
 .zr:hover .zr-track { background: rgba(var(--ink-rgb), .15); }
 .zr-fill {
@@ -3763,7 +3786,16 @@ html[data-appearance="light"] .theme-violet { --swatch: #803af0; }
     box-shadow: var(--zr-shadow);
     pointer-events: none;
 }
-.zr.is-dragging .zr-thumb { transform: scale(1.1); }
+.zr.is-dragging .zr-thumb {
+    transform: scale(1.28);
+    box-shadow: 0 0 0 .5px rgba(0, 0, 0, .06),
+        0 2px 6px rgba(0, 0, 0, calc(.16 * var(--shadow-k, 1))),
+        0 9px 20px rgba(0, 0, 0, calc(.22 * var(--shadow-k, 1)));
+}
+.zr.is-dragging .zr-track {
+    height: calc(var(--zr-track) + 3px);
+    margin-top: calc((var(--zr-track) + 3px) / -2);
+}
 .zr.is-disabled .zr-thumb { box-shadow: 0 0 0 .5px rgba(0, 0, 0, .06); }
 .zr > input:focus-visible:where([data-kbd-focus] *) ~ .zr-thumb {
     box-shadow: var(--zr-shadow), var(--f-ring, 0 0 0 3px rgba(var(--accent-rgb), .22));
@@ -3795,9 +3827,11 @@ html[data-appearance="light"] .theme-violet { --swatch: #803af0; }
 }
 /* Значение поставили кодом, стрелками или щелчком по полоске — ручка и заливка
    доезжают за 160 мс; пока держат — без задержки, ручка точно под пальцем. */
-.zr-thumb { transition: left .16s var(--ease-out), transform .2s var(--ease-spring, var(--ease-out)); }
+/* Взяли — ручка подрастает и приподнимается (тень глубже), полоска толстеет;
+   отпустили — пружиной обратно. */
+.zr-thumb { transition: left .16s var(--ease-out), transform .42s cubic-bezier(.34, 1.8, .5, 1), box-shadow .25s var(--ease-out); }
 .zr-fill { transition: width .16s var(--ease-out); }
-.zr.is-dragging .zr-thumb { transition: transform .2s var(--ease-spring, var(--ease-out)); }
+.zr.is-dragging .zr-thumb { transition: transform .22s cubic-bezier(.34, 1.56, .64, 1), box-shadow .2s var(--ease-out); }
 .zr.is-dragging .zr-fill { transition: none; }
 @media (max-width: 760px) {
     .zr { height: 44px; }
@@ -3805,7 +3839,7 @@ html[data-appearance="light"] .theme-violet { --swatch: #803af0; }
     .zr-compact { --zr-w: 29px; --zr-h: 20px; height: 32px; }
 }
 @media (prefers-reduced-motion: reduce) {
-    .zr-thumb, .zr-fill, .zr-bubble { transition: none; }
+    .zr-thumb, .zr-fill, .zr-track, .zr-bubble { transition: none; }
 }
 
 /* Тонкая настройка обработки голоса: параметр, недоступный при выключенной обработке. */
@@ -8515,11 +8549,12 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
 }
 
 .zc-gifts-card { order: 0; }
-.zc-payouts-card { order: 1; }
-.zc-facts-card { order: 2; }
+.zc-referral-card { order: 1; }
+.zc-payouts-card { order: 2; }
+.zc-facts-card { order: 3; }
 
 /* Пустой раздел не стоит над «как устроено»: он ничего не требует. */
-.zc-payouts-card.is-empty { order: 3; }
+.zc-payouts-card.is-empty { order: 4; }
 
 @container zc-view (max-width: 899px) {
     .zc-layout,
@@ -8534,8 +8569,9 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
     .zc-gifts-card { order: 1; }
     .zc-payouts-card { order: 2; }
     .zc-distribution-card { order: 3; }
-    .zc-facts-card { order: 4; }
-    .zc-payouts-card.is-empty { order: 5; }
+    .zc-referral-card { order: 4; }
+    .zc-facts-card { order: 5; }
+    .zc-payouts-card.is-empty { order: 6; }
 }
 
 /* Знак на плитке — общий для фактов, строк и пустых состояний. */
@@ -8632,7 +8668,7 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
     font-size: 52px;
     font-weight: 800;
     line-height: 1;
-    letter-spacing: -.025em;
+    letter-spacing: calc(var(--track, 1) * -.025em);
     font-variant-numeric: tabular-nums;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -8817,6 +8853,52 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
     font-variant-numeric: tabular-nums;
 }
 
+/* ── Приглашения ── */
+.zc-ref-form {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.zc-ref-form[hidden] {
+    display: none;
+}
+
+.zc-ref-form .zc-ref-input {
+    flex: 1;
+    min-width: 0;
+    height: 40px;
+    margin: 0;
+}
+
+.zc-ref-form .zc-card-btn.zc-gift-row-btn {
+    flex: none;
+}
+
+.zc-ref-note {
+    margin: 0;
+    padding: 0 2px;
+    color: var(--text2);
+    font-size: 12px;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+
+.zc-ref-progress {
+    display: block;
+    height: 4px;
+    margin-top: 4px;
+    overflow: hidden;
+    border-radius: 2px;
+    background: var(--zc-fill);
+}
+
+.zc-ref-progress > i {
+    display: block;
+    height: 100%;
+    background: rgb(var(--accent-rgb));
+}
+
 /* ── Строки-плитки ── */
 .zc-gift-row,
 .zc-payout-row,
@@ -8935,7 +9017,7 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
     margin: 2px 0 6px;
 }
 
-/* Доли делят ширину пропорционально (flex-grow в процентах из JS), а не
+/* Доли делят ширину по логарифму суммы (flex-grow из JS), а не
    жёсткой шириной: иначе мелкие доли с min-width и зазорами выталкивали
    последний сегмент за край полосы. У каждого сегмента свои скруглённые концы. */
 .zc-segment {
@@ -8986,6 +9068,33 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
 .zc-legend-item.is-me .zc-tile-sign {
     background: var(--zc-fill-strong);
     color: rgba(var(--accent-fg-rgb));
+}
+
+/* Человек в кошельке: аватарка на месте знака, строка ведёт в профиль. */
+.zc-person-ava {
+    width: 36px;
+    height: 36px;
+    flex: none;
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+    border-radius: 30%;
+    background: var(--f-fill-strong, rgba(var(--ink-rgb), .11));
+    font-weight: 700;
+}
+.zc-person-ava img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+.zc-legend-item[data-profile-open],
+.zc-person-row {
+    cursor: pointer;
+    border-radius: 12px;
+}
+.zc-legend-item[data-profile-open]:hover,
+.zc-person-row:hover {
+    background: var(--f-fill);
 }
 
 .zc-legend-label {
@@ -10120,13 +10229,11 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
     /* Desktop status pill is hidden; the mobile reconnect strip takes over. */
     .ws-pill { display: none; }
 
-    /* When the reconnect strip is up, push the sticky app-bars below it so it
-       never overlaps the title / chat header. */
-    body.ws-offline .sidebar-head,
-    body.ws-offline #viewChat .chat-hdr {
-        padding-top: calc(var(--m-safe-top) + var(--m-net-h) + 8px);
+    /* Полоса связи для всех экранов — просто более высокий верхний отступ: шапки,
+       настройки, хаб и кошелёк уже считают от него, и у каждого остаётся свой зазор. */
+    body.ws-offline {
+        --m-safe-top: calc(var(--m-safe-top-raw) + var(--m-net-h));
     }
-    body.ws-offline .search-wrap { top: calc(var(--m-safe-top) + var(--m-net-h) + 46px); }
 }
 
 /* The chat app-bar back chevron is mobile-only (the mobile media query
@@ -10147,7 +10254,7 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
         align-items: center;
         justify-content: center;
         gap: 8px;
-        padding: calc(var(--m-safe-top) + 5px) 12px 5px;
+        padding: calc(var(--m-safe-top-raw) + 5px) 12px 5px;
         font-size: 12px;
         font-weight: 700;
         color: var(--on-accent);
@@ -13232,7 +13339,7 @@ body[data-design-mode="focus"] .hub-hero h2 {
     font-size: 24px;
     font-weight: 700;
     line-height: 1.15;
-    letter-spacing: -.01em;
+    letter-spacing: calc(var(--track, 1) * -.01em);
 }
 
 body[data-design-mode="focus"] .hub-hero p {
@@ -14353,15 +14460,25 @@ body[data-design-mode="focus"] .voice-tile-mic {
 :root {
     --decor-zalicoin: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 400 260%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3Cg id=%22coin%22%3E%3Ccircle cx=%2232%22 cy=%2232%22 r=%2222%22/%3E%3Ccircle cx=%2232%22 cy=%2232%22 r=%2216.5%22/%3E%3Cpath d=%22M25.5 24.5h13l-13 15h13%22/%3E%3C/g%3E%3Cg id=%22coin3d%22%3E%3Cellipse cx=%2232%22 cy=%2225%22 rx=%2222%22 ry=%2210%22/%3E%3Cpath d=%22M10 25v9c0 5.5 9.85 10 22 10s22-4.5 22-10v-9%22/%3E%3Cpath d=%22M26.5 21.5h11l-11 7h11%22/%3E%3C/g%3E%3Cg id=%22dot%22%3E%3Ccircle class=%22f%22 cx=%2232%22 cy=%2232%22 r=%225%22/%3E%3C/g%3E%3Cg id=%22phone%22%3E%3Crect x=%2218%22 y=%226%22 width=%2228%22 height=%2252%22 rx=%226%22/%3E%3Cpath d=%22M28 11.5h8%22/%3E%3Ccircle cx=%2232%22 cy=%2231%22 r=%227%22/%3E%3Cpath d=%22M29 28.5h6l-6 5h6%22/%3E%3Cpath d=%22M24 46h16%22 opacity=%22.6%22/%3E%3C/g%3E%3Cg id=%22piggy%22%3E%3Cpath d=%22M12 34c0-9.6 9.4-16.5 21.5-16.5 7.5 0 13.5 2.6 16.9 7l5.1-1.2c1.4-.3 2.7.7 2.7 2.1v7.4c0 1.2-1 2.2-2.2 2.2h-4.2c-1.6 3.4-4.3 6.1-7.8 7.9l.9 5.6c.2 1.2-.7 2.3-1.9 2.3h-4.2c-.9 0-1.7-.6-1.9-1.5l-.7-3.5c-1.6.3-3.3.4-5 .4s-3.4-.1-5-.4l-.7 3.5c-.2.9-1 1.5-1.9 1.5h-4.2c-1.2 0-2.1-1.1-1.9-2.3l1-5.9C14.6 44.4 12 39.6 12 34z%22/%3E%3Cpath d=%22M42.5 19.2l1.6-6.3c.2-.9 1.3-1.2 2-.6l4.6 4.9%22/%3E%3Cpath d=%22M27 22.5h9%22/%3E%3Cpath d=%22M12.6 31.6c-3.3.3-5.4-1.6-4.9-3.7.4-1.6 2.4-2.1 3.4-.9%22/%3E%3Cpath d=%22M53.2 26.6v4.2%22/%3E%3Ccircle class=%22f%22 cx=%2246.6%22 cy=%2227.2%22 r=%221.7%22/%3E%3C/g%3E%3Cg id=%22plus%22%3E%3Cpath d=%22M32 22v20M22 32h20%22/%3E%3C/g%3E%3Cg id=%22ring%22%3E%3Ccircle cx=%2232%22 cy=%2232%22 r=%227%22/%3E%3C/g%3E%3Cg id=%22sparkle%22%3E%3Cpath class=%22f%22 d=%22M32 12c1.6 10.4 4.7 13.5 15 15-10.3 1.5-13.4 4.6-15 15-1.6-10.4-4.7-13.5-15-15 10.3-1.5 13.4-4.6 15-15z%22/%3E%3C/g%3E%3Cg id=%22stack%22%3E%3Cellipse cx=%2232%22 cy=%2218%22 rx=%2219%22 ry=%227%22/%3E%3Cpath d=%22M13 18v6c0 3.9 8.5 7 19 7s19-3.1 19-7v-6%22/%3E%3Cpath d=%22M13 24v7c0 3.9 8.5 7 19 7s19-3.1 19-7v-7%22/%3E%3Cpath d=%22M13 31v7c0 3.9 8.5 7 19 7s19-3.1 19-7v-7%22/%3E%3Cpath d=%22M13 38v7c0 3.9 8.5 7 19 7s19-3.1 19-7v-7%22/%3E%3C/g%3E%3Cg id=%22s-coin%22%3E%3Ccircle cx=%2232%22 cy=%2232%22 r=%2222%22/%3E%3C/g%3E%3Cg id=%22s-coin3d%22%3E%3Cpath d=%22M10 25c0-5.5 9.85-10 22-10s22 4.5 22 10v9c0 5.5-9.85 10-22 10S10 39.5 10 34z%22/%3E%3C/g%3E%3Cg id=%22s-phone%22%3E%3Crect x=%2218%22 y=%226%22 width=%2228%22 height=%2252%22 rx=%226%22/%3E%3C/g%3E%3Cg id=%22s-piggy%22%3E%3Cpath d=%22M12 34c0-9.6 9.4-16.5 21.5-16.5 7.5 0 13.5 2.6 16.9 7l5.1-1.2c1.4-.3 2.7.7 2.7 2.1v7.4c0 1.2-1 2.2-2.2 2.2h-4.2c-1.6 3.4-4.3 6.1-7.8 7.9l.9 5.6c.2 1.2-.7 2.3-1.9 2.3h-4.2c-.9 0-1.7-.6-1.9-1.5l-.7-3.5c-1.6.3-3.3.4-5 .4s-3.4-.1-5-.4l-.7 3.5c-.2.9-1 1.5-1.9 1.5h-4.2c-1.2 0-2.1-1.1-1.9-2.3l1-5.9C14.6 44.4 12 39.6 12 34z%22/%3E%3Cpath d=%22M42.5 19.2l1.6-6.3c.2-.9 1.3-1.2 2-.6l4.6 4.9z%22/%3E%3C/g%3E%3Cg id=%22s-stack%22%3E%3Cpath d=%22M13 18c0-3.9 8.5-7 19-7s19 3.1 19 7v27c0 3.9-8.5 7-19 7s-19-3.1-19-7z%22/%3E%3C/g%3E%3Cmask id=%22m0%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-phone%22 transform=%22translate(64 100) rotate(-14) scale(1.3) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin3d%22 transform=%22translate(176 44) rotate(-24) scale(0.78) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-stack%22 transform=%22translate(150 196) rotate(-6) scale(1.05) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-piggy%22 transform=%22translate(236 162) rotate(-7) scale(2.45) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin3d%22 transform=%22translate(231 124) rotate(83) scale(0.4) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(310 64) rotate(16) scale(1.18) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(340 198) rotate(-22) scale(0.62) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m1%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-phone%22 transform=%22translate(64 100) rotate(-14) scale(1.3) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin3d%22 transform=%22translate(176 44) rotate(-24) scale(0.78) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-stack%22 transform=%22translate(150 196) rotate(-6) scale(1.05) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-piggy%22 transform=%22translate(236 162) rotate(-7) scale(2.45) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin3d%22 transform=%22translate(231 124) rotate(83) scale(0.4) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(310 64) rotate(16) scale(1.18) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(340 198) rotate(-22) scale(0.62) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m2%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-phone%22 transform=%22translate(64 100) rotate(-14) scale(1.3) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin3d%22 transform=%22translate(176 44) rotate(-24) scale(0.78) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-stack%22 transform=%22translate(150 196) rotate(-6) scale(1.05) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-piggy%22 transform=%22translate(236 162) rotate(-7) scale(2.45) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin3d%22 transform=%22translate(231 124) rotate(83) scale(0.4) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(310 64) rotate(16) scale(1.18) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(340 198) rotate(-22) scale(0.62) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m3%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-coin3d%22 transform=%22translate(176 44) rotate(-24) scale(0.78) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-stack%22 transform=%22translate(150 196) rotate(-6) scale(1.05) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-piggy%22 transform=%22translate(236 162) rotate(-7) scale(2.45) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin3d%22 transform=%22translate(231 124) rotate(83) scale(0.4) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(310 64) rotate(16) scale(1.18) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(340 198) rotate(-22) scale(0.62) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m4%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-stack%22 transform=%22translate(150 196) rotate(-6) scale(1.05) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-piggy%22 transform=%22translate(236 162) rotate(-7) scale(2.45) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin3d%22 transform=%22translate(231 124) rotate(83) scale(0.4) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(310 64) rotate(16) scale(1.18) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(340 198) rotate(-22) scale(0.62) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m5%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-stack%22 transform=%22translate(150 196) rotate(-6) scale(1.05) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-piggy%22 transform=%22translate(236 162) rotate(-7) scale(2.45) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin3d%22 transform=%22translate(231 124) rotate(83) scale(0.4) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(310 64) rotate(16) scale(1.18) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(340 198) rotate(-22) scale(0.62) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m6%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-piggy%22 transform=%22translate(236 162) rotate(-7) scale(2.45) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin3d%22 transform=%22translate(231 124) rotate(83) scale(0.4) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(310 64) rotate(16) scale(1.18) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(340 198) rotate(-22) scale(0.62) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m7%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-coin3d%22 transform=%22translate(231 124) rotate(83) scale(0.4) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(310 64) rotate(16) scale(1.18) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(340 198) rotate(-22) scale(0.62) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m8%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(310 64) rotate(16) scale(1.18) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(340 198) rotate(-22) scale(0.62) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m9%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(340 198) rotate(-22) scale(0.62) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m10%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(340 198) rotate(-22) scale(0.62) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3C/defs%3E%3Cg mask=%22url(%23m0)%22%3E%3Cpath d=%22M295.6 240.5C268.1 248.7 213.7 235.0 179.5 228.1C145.2 221.1 109.6 213.2 89.9 198.6C70.3 184.0 61.2 160.3 61.7 140.5C62.2 120.7 70.8 95.7 92.9 79.7C114.9 63.7 160.5 45.0 194.2 44.4C227.9 43.7 266.3 63.2 295.1 75.8C324.0 88.4 358.9 102.9 367.2 120.1C375.4 137.3 356.5 158.7 344.6 178.8C332.6 198.9 323.1 232.3 295.6 240.5Z%22 fill=%22%23000%22 fill-opacity=%220.3%22 stroke=%22none%22/%3E%3C/g%3E%3Cg mask=%22url(%23m1)%22%3E%3Ccircle cx=%22318%22 cy=%2262%22 r=%2240%22 fill=%22%23000%22 fill-opacity=%22.18%22 stroke=%22none%22/%3E%3C/g%3E%3Cg mask=%22url(%23m2)%22%3E%3Cpath d=%22M84 70C120 6 236 -4 292 40C334 74 304 120 252 120%22 stroke-dasharray=%220.1 7%22 opacity=%220.8%22/%3E%3Cpath d=%22M-6 -5L0 0L-6 5%22 transform=%22translate(252 120) rotate(172)%22 opacity=%220.8%22/%3E%3C/g%3E%3Cg mask=%22url(%23m3)%22%3E%3Cuse href=%22%23s-phone%22 transform=%22translate(64 100) rotate(-14) scale(1.3) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.22%22 stroke=%22none%22/%3E%3Cuse href=%22%23phone%22 transform=%22translate(64 100) rotate(-14) scale(1.3) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m4)%22%3E%3Cuse href=%22%23s-coin3d%22 transform=%22translate(176 44) rotate(-24) scale(0.78) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.24%22 stroke=%22none%22/%3E%3Cuse href=%22%23coin3d%22 transform=%22translate(176 44) rotate(-24) scale(0.78) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m5)%22%3E%3Cpath d=%22M154.1 61.6L144.9 65.0 M152.0 56.0L137.9 61.1 M149.9 50.4L140.8 53.7%22 opacity=%220.5%22/%3E%3C/g%3E%3Cg mask=%22url(%23m6)%22%3E%3Cuse href=%22%23s-stack%22 transform=%22translate(150 196) rotate(-6) scale(1.05) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.2%22 stroke=%22none%22/%3E%3Cuse href=%22%23stack%22 transform=%22translate(150 196) rotate(-6) scale(1.05) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m7)%22%3E%3Cuse href=%22%23s-piggy%22 transform=%22translate(236 162) rotate(-7) scale(2.45) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.14%22 stroke=%22none%22/%3E%3Cuse href=%22%23piggy%22 transform=%22translate(236 162) rotate(-7) scale(2.45) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m8)%22%3E%3Cuse href=%22%23s-coin3d%22 transform=%22translate(231 124) rotate(83) scale(0.4) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.3%22 stroke=%22none%22/%3E%3Cuse href=%22%23coin3d%22 transform=%22translate(231 124) rotate(83) scale(0.4) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m9)%22%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(310 64) rotate(16) scale(1.18) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.24%22 stroke=%22none%22/%3E%3Cuse href=%22%23coin%22 transform=%22translate(310 64) rotate(16) scale(1.18) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m10)%22%3E%3Cpath d=%22M277.5 49.4L268.0 45.0 M280.0 44.0L265.5 37.2 M282.5 38.6L273.1 34.2%22 opacity=%220.5%22/%3E%3C/g%3E%3Cuse href=%22%23s-coin%22 transform=%22translate(340 198) rotate(-22) scale(0.62) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.24%22 stroke=%22none%22/%3E%3Cuse href=%22%23coin%22 transform=%22translate(340 198) rotate(-22) scale(0.62) translate(-32 -32)%22/%3E%3Cuse href=%22%23sparkle%22 transform=%22translate(40 34) rotate(0) scale(0.42) translate(-32 -32)%22 opacity=%220.8%22/%3E%3Cuse href=%22%23sparkle%22 transform=%22translate(376 112) rotate(0) scale(0.34) translate(-32 -32)%22 opacity=%220.7%22/%3E%3Cuse href=%22%23sparkle%22 transform=%22translate(200 236) rotate(0) scale(0.3) translate(-32 -32)%22 opacity=%220.7%22/%3E%3Cuse href=%22%23dot%22 transform=%22translate(262 18) rotate(0) scale(0.32) translate(-32 -32)%22 opacity=%220.6%22/%3E%3Cuse href=%22%23dot%22 transform=%22translate(22 160) rotate(0) scale(0.3) translate(-32 -32)%22 opacity=%220.6%22/%3E%3Cuse href=%22%23ring%22 transform=%22translate(104 150) rotate(0) scale(0.48) translate(-32 -32)%22 opacity=%220.55%22/%3E%3Cuse href=%22%23plus%22 transform=%22translate(372 240) rotate(0) scale(0.42) translate(-32 -32)%22 opacity=%220.5%22/%3E%3C/svg%3E");
     --decor-hub: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 400 260%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3Cg id=%22bell%22%3E%3Cpath d=%22M32 11.5a3.6 3.6 0 0 1 3.6 3.6v1.6c6.2 1.6 10.6 7.2 10.6 13.8v8.3l4.3 6.2h-37l4.3-6.2v-8.3c0-6.6 4.4-12.2 10.6-13.8v-1.6a3.6 3.6 0 0 1 3.6-3.6z%22/%3E%3Cpath d=%22M26.8 49.8a5.2 5.2 0 0 0 10.4 0%22/%3E%3C/g%3E%3Cg id=%22box%22%3E%3Cpath d=%22M32 9.5l21 10.2v24.6L32 54.5 11 44.3V19.7z%22/%3E%3Cpath d=%22M11 19.7l21 10.2 21-10.2M32 29.9v24.6M21.5 14.6l21 10.2%22/%3E%3C/g%3E%3Cg id=%22dot%22%3E%3Ccircle class=%22f%22 cx=%2232%22 cy=%2232%22 r=%225%22/%3E%3C/g%3E%3Cg id=%22planet%22%3E%3Ccircle cx=%2232%22 cy=%2232%22 r=%2212.5%22/%3E%3Cpath d=%22M43.3 26.2c7.4-3.2 12.6-3.8 13.5-1.9 1.4 3-9.2 10.2-23.7 16.1S9.7 49.6 8.3 46.6c-.9-1.9 2.8-5.6 9.5-9.8%22/%3E%3C/g%3E%3Cg id=%22plus%22%3E%3Cpath d=%22M32 22v20M22 32h20%22/%3E%3C/g%3E%3Cg id=%22puzzle%22%3E%3Cpath d=%22M14 20h9.5a4.5 4.5 0 1 1 9 0H42v9.5a4.5 4.5 0 1 1 0 9V48H32.5a4.5 4.5 0 1 0-9 0H14v-9.5a4.5 4.5 0 1 0 0-9z%22/%3E%3C/g%3E%3Cg id=%22ring%22%3E%3Ccircle cx=%2232%22 cy=%2232%22 r=%227%22/%3E%3C/g%3E%3Cg id=%22rocket%22%3E%3Cpath d=%22M32 7.5c8.4 6 12.6 15 12.6 25.3L40.4 45H23.6l-4.2-12.2C19.4 22.5 23.6 13.5 32 7.5z%22/%3E%3Ccircle cx=%2232%22 cy=%2225%22 r=%225%22/%3E%3Cpath d=%22M19.8 33.5l-6.5 8.8 8.2 2M44.2 33.5l6.5 8.8-8.2 2%22/%3E%3Cpath d=%22M27.5 49.5c0 4.8 4.5 8 4.5 8s4.5-3.2 4.5-8%22/%3E%3C/g%3E%3Cg id=%22sparkle%22%3E%3Cpath class=%22f%22 d=%22M32 12c1.6 10.4 4.7 13.5 15 15-10.3 1.5-13.4 4.6-15 15-1.6-10.4-4.7-13.5-15-15 10.3-1.5 13.4-4.6 15-15z%22/%3E%3C/g%3E%3Cg id=%22star%22%3E%3Cpath d=%22M32.00 13.00 L37.00 26.12 L51.02 26.82 L40.08 35.63 L43.76 49.18 L32.00 41.50 L20.24 49.18 L23.92 35.63 L12.98 26.82 L27.00 26.12Z%22/%3E%3C/g%3E%3Cg id=%22s-bell%22%3E%3Cpath d=%22M32 11.5a3.6 3.6 0 0 1 3.6 3.6v1.6c6.2 1.6 10.6 7.2 10.6 13.8v8.3l4.3 6.2h-37l4.3-6.2v-8.3c0-6.6 4.4-12.2 10.6-13.8v-1.6a3.6 3.6 0 0 1 3.6-3.6z%22/%3E%3C/g%3E%3Cg id=%22s-box%22%3E%3Cpath d=%22M32 9.5l21 10.2v24.6L32 54.5 11 44.3V19.7z%22/%3E%3C/g%3E%3Cg id=%22s-planet%22%3E%3Ccircle cx=%2232%22 cy=%2232%22 r=%2212.5%22/%3E%3C/g%3E%3Cg id=%22s-puzzle%22%3E%3Cpath d=%22M14 20h9.5a4.5 4.5 0 1 1 9 0H42v9.5a4.5 4.5 0 1 1 0 9V48H32.5a4.5 4.5 0 1 0-9 0H14v-9.5a4.5 4.5 0 1 0 0-9z%22/%3E%3C/g%3E%3Cg id=%22s-rocket%22%3E%3Cpath d=%22M32 7.5c8.4 6 12.6 15 12.6 25.3L40.4 45H23.6l-4.2-12.2C19.4 22.5 23.6 13.5 32 7.5z%22/%3E%3C/g%3E%3Cg id=%22s-star%22%3E%3Cpath d=%22M32.00 13.00 L37.00 26.12 L51.02 26.82 L40.08 35.63 L43.76 49.18 L32.00 41.50 L20.24 49.18 L23.92 35.63 L12.98 26.82 L27.00 26.12Z%22/%3E%3C/g%3E%3Cmask id=%22m0%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-planet%22 transform=%22translate(300 80) rotate(-18) scale(1.95) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-rocket%22 transform=%22translate(176 120) rotate(50) scale(1.75) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-puzzle%22 transform=%22translate(52 122) rotate(-22) scale(0.8) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-box%22 transform=%22translate(84 196) rotate(-10) scale(1.1) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-box%22 transform=%22translate(130 222) rotate(12) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-bell%22 transform=%22translate(334 198) rotate(16) scale(0.86) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-star%22 transform=%22translate(250 220) rotate(12) scale(0.6) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m1%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-rocket%22 transform=%22translate(176 120) rotate(50) scale(1.75) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-puzzle%22 transform=%22translate(52 122) rotate(-22) scale(0.8) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-box%22 transform=%22translate(84 196) rotate(-10) scale(1.1) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-box%22 transform=%22translate(130 222) rotate(12) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-bell%22 transform=%22translate(334 198) rotate(16) scale(0.86) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-star%22 transform=%22translate(250 220) rotate(12) scale(0.6) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m2%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-rocket%22 transform=%22translate(176 120) rotate(50) scale(1.75) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-puzzle%22 transform=%22translate(52 122) rotate(-22) scale(0.8) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-box%22 transform=%22translate(84 196) rotate(-10) scale(1.1) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-box%22 transform=%22translate(130 222) rotate(12) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-bell%22 transform=%22translate(334 198) rotate(16) scale(0.86) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-star%22 transform=%22translate(250 220) rotate(12) scale(0.6) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m3%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-rocket%22 transform=%22translate(176 120) rotate(50) scale(1.75) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-puzzle%22 transform=%22translate(52 122) rotate(-22) scale(0.8) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-box%22 transform=%22translate(84 196) rotate(-10) scale(1.1) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-box%22 transform=%22translate(130 222) rotate(12) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-bell%22 transform=%22translate(334 198) rotate(16) scale(0.86) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-star%22 transform=%22translate(250 220) rotate(12) scale(0.6) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m4%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-puzzle%22 transform=%22translate(52 122) rotate(-22) scale(0.8) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-box%22 transform=%22translate(84 196) rotate(-10) scale(1.1) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-box%22 transform=%22translate(130 222) rotate(12) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-bell%22 transform=%22translate(334 198) rotate(16) scale(0.86) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-star%22 transform=%22translate(250 220) rotate(12) scale(0.6) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m5%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-box%22 transform=%22translate(84 196) rotate(-10) scale(1.1) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-box%22 transform=%22translate(130 222) rotate(12) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-bell%22 transform=%22translate(334 198) rotate(16) scale(0.86) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-star%22 transform=%22translate(250 220) rotate(12) scale(0.6) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m6%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-box%22 transform=%22translate(130 222) rotate(12) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-bell%22 transform=%22translate(334 198) rotate(16) scale(0.86) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-star%22 transform=%22translate(250 220) rotate(12) scale(0.6) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m7%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-bell%22 transform=%22translate(334 198) rotate(16) scale(0.86) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-star%22 transform=%22translate(250 220) rotate(12) scale(0.6) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m8%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22440%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-star%22 transform=%22translate(250 220) rotate(12) scale(0.6) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3C/defs%3E%3Cg mask=%22url(%23m0)%22%3E%3Cpath d=%22M75.5 195.6C59.3 177.7 49.4 157.7 50.4 136.9C51.4 116.0 57.2 83.7 81.4 70.5C105.6 57.4 158.9 57.4 195.7 57.9C232.4 58.4 279.5 60.7 302.1 73.3C324.7 86.0 323.8 113.4 331.1 134.0C338.4 154.6 357.7 179.1 345.9 196.9C334.2 214.7 293.6 232.9 260.4 240.8C227.3 248.7 178.1 251.9 147.2 244.4C116.4 236.9 91.6 213.5 75.5 195.6Z%22 fill=%22%23000%22 fill-opacity=%220.3%22 stroke=%22none%22/%3E%3C/g%3E%3Cg mask=%22url(%23m1)%22%3E%3Cuse href=%22%23s-planet%22 transform=%22translate(300 80) rotate(-18) scale(1.95) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.16%22 stroke=%22none%22/%3E%3Cuse href=%22%23planet%22 transform=%22translate(300 80) rotate(-18) scale(1.95) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m2)%22%3E%3Cellipse cx=%22206%22 cy=%22146%22 rx=%22158%22 ry=%2254%22 transform=%22rotate(-20 206 146)%22 stroke-dasharray=%220.1 7%22 opacity=%22.7%22/%3E%3C/g%3E%3Cg mask=%22url(%23m3)%22%3E%3Ccircle cx=%22120%22 cy=%22180%22 r=%229%22 opacity=%22.45%22/%3E%3Ccircle cx=%22104%22 cy=%22166%22 r=%226%22 opacity=%22.4%22/%3E%3Ccircle cx=%22136%22 cy=%22190%22 r=%225%22 opacity=%22.35%22/%3E%3C/g%3E%3Cg mask=%22url(%23m4)%22%3E%3Cuse href=%22%23s-rocket%22 transform=%22translate(176 120) rotate(50) scale(1.75) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.2%22 stroke=%22none%22/%3E%3Cuse href=%22%23rocket%22 transform=%22translate(176 120) rotate(50) scale(1.75) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m5)%22%3E%3Cuse href=%22%23s-puzzle%22 transform=%22translate(52 122) rotate(-22) scale(0.8) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.2%22 stroke=%22none%22/%3E%3Cuse href=%22%23puzzle%22 transform=%22translate(52 122) rotate(-22) scale(0.8) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m6)%22%3E%3Cuse href=%22%23s-box%22 transform=%22translate(84 196) rotate(-10) scale(1.1) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.18%22 stroke=%22none%22/%3E%3Cuse href=%22%23box%22 transform=%22translate(84 196) rotate(-10) scale(1.1) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m7)%22%3E%3Cuse href=%22%23s-box%22 transform=%22translate(130 222) rotate(12) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.2%22 stroke=%22none%22/%3E%3Cuse href=%22%23box%22 transform=%22translate(130 222) rotate(12) scale(0.7) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m8)%22%3E%3Cuse href=%22%23s-bell%22 transform=%22translate(334 198) rotate(16) scale(0.86) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.18%22 stroke=%22none%22/%3E%3Cuse href=%22%23bell%22 transform=%22translate(334 198) rotate(16) scale(0.86) translate(-32 -32)%22/%3E%3C/g%3E%3Cuse href=%22%23s-star%22 transform=%22translate(250 220) rotate(12) scale(0.6) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.22%22 stroke=%22none%22/%3E%3Cuse href=%22%23star%22 transform=%22translate(250 220) rotate(12) scale(0.6) translate(-32 -32)%22/%3E%3Cuse href=%22%23sparkle%22 transform=%22translate(232 24) rotate(0) scale(0.44) translate(-32 -32)%22 opacity=%220.8%22/%3E%3Cuse href=%22%23sparkle%22 transform=%22translate(380 140) rotate(0) scale(0.32) translate(-32 -32)%22 opacity=%220.7%22/%3E%3Cuse href=%22%23sparkle%22 transform=%22translate(22 62) rotate(0) scale(0.3) translate(-32 -32)%22 opacity=%220.7%22/%3E%3Cuse href=%22%23dot%22 transform=%22translate(160 30) rotate(0) scale(0.3) translate(-32 -32)%22 opacity=%220.6%22/%3E%3Cuse href=%22%23ring%22 transform=%22translate(376 30) rotate(0) scale(0.46) translate(-32 -32)%22 opacity=%220.55%22/%3E%3Cuse href=%22%23plus%22 transform=%22translate(22 210) rotate(0) scale(0.42) translate(-32 -32)%22 opacity=%220.5%22/%3E%3C/svg%3E");
-    --decor-hub-settings: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 160 100%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3Cg id=%22gear%22%3E%3Cpath d=%22M47.81 25.74 L53.50 27.34 L53.50 36.66 L47.81 38.26 L47.60 38.75 L50.50 43.90 L43.90 50.50 L38.75 47.60 L38.26 47.81 L36.66 53.50 L27.34 53.50 L25.74 47.81 L25.25 47.60 L20.10 50.50 L13.50 43.90 L16.40 38.75 L16.19 38.26 L10.50 36.66 L10.50 27.34 L16.19 25.74 L16.40 25.25 L13.50 20.10 L20.10 13.50 L25.25 16.40 L25.74 16.19 L27.34 10.50 L36.66 10.50 L38.26 16.19 L38.75 16.40 L43.90 13.50 L50.50 20.10 L47.60 25.25Z%22/%3E%3Ccircle cx=%2232%22 cy=%2232%22 r=%227%22/%3E%3C/g%3E%3Cg id=%22gear6%22%3E%3Cpath d=%22M46.46 24.05 L53.11 25.82 L53.11 38.18 L46.46 39.95 L46.11 40.55 L47.91 47.19 L37.20 53.38 L32.35 48.50 L31.65 48.50 L26.80 53.38 L16.09 47.19 L17.89 40.55 L17.54 39.95 L10.89 38.18 L10.89 25.82 L17.54 24.05 L17.89 23.45 L16.09 16.81 L26.80 10.62 L31.65 15.50 L32.35 15.50 L37.20 10.62 L47.91 16.81 L46.11 23.45Z%22/%3E%3Ccircle cx=%2232%22 cy=%2232%22 r=%226.5%22/%3E%3C/g%3E%3Cg id=%22sparkle%22%3E%3Cpath class=%22f%22 d=%22M32 12c1.6 10.4 4.7 13.5 15 15-10.3 1.5-13.4 4.6-15 15-1.6-10.4-4.7-13.5-15-15 10.3-1.5 13.4-4.6 15-15z%22/%3E%3C/g%3E%3Cg id=%22s-gear%22%3E%3Cpath fill-rule=%22evenodd%22 d=%22M47.81 25.74 L53.50 27.34 L53.50 36.66 L47.81 38.26 L47.60 38.75 L50.50 43.90 L43.90 50.50 L38.75 47.60 L38.26 47.81 L36.66 53.50 L27.34 53.50 L25.74 47.81 L25.25 47.60 L20.10 50.50 L13.50 43.90 L16.40 38.75 L16.19 38.26 L10.50 36.66 L10.50 27.34 L16.19 25.74 L16.40 25.25 L13.50 20.10 L20.10 13.50 L25.25 16.40 L25.74 16.19 L27.34 10.50 L36.66 10.50 L38.26 16.19 L38.75 16.40 L43.90 13.50 L50.50 20.10 L47.60 25.25Z%22/%3E%3C/g%3E%3Cg id=%22s-gear6%22%3E%3Cpath d=%22M46.46 24.05 L53.11 25.82 L53.11 38.18 L46.46 39.95 L46.11 40.55 L47.91 47.19 L37.20 53.38 L32.35 48.50 L31.65 48.50 L26.80 53.38 L16.09 47.19 L17.89 40.55 L17.54 39.95 L10.89 38.18 L10.89 25.82 L17.54 24.05 L17.89 23.45 L16.09 16.81 L26.80 10.62 L31.65 15.50 L32.35 15.50 L37.20 10.62 L47.91 16.81 L46.11 23.45Z%22/%3E%3C/g%3E%3Cmask id=%22m0%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22200%22 height=%22140%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22200%22 height=%22140%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-gear6%22 transform=%22translate(108 66) rotate(-8) scale(0.78) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3C/defs%3E%3Cg mask=%22url(%23m0)%22%3E%3Cuse href=%22%23s-gear%22 transform=%22translate(60 50) rotate(8) scale(1.22) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.14%22 stroke=%22none%22/%3E%3Cuse href=%22%23gear%22 transform=%22translate(60 50) rotate(8) scale(1.22) translate(-32 -32)%22/%3E%3C/g%3E%3Cuse href=%22%23s-gear6%22 transform=%22translate(108 66) rotate(-8) scale(0.78) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.18%22 stroke=%22none%22/%3E%3Cuse href=%22%23gear6%22 transform=%22translate(108 66) rotate(-8) scale(0.78) translate(-32 -32)%22/%3E%3Cuse href=%22%23sparkle%22 transform=%22translate(140 20) rotate(0) scale(0.26) translate(-32 -32)%22 opacity=%220.7%22/%3E%3C/svg%3E");
-    --decor-hub-addons: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 160 100%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3Cg id=%22box%22%3E%3Cpath d=%22M32 9.5l21 10.2v24.6L32 54.5 11 44.3V19.7z%22/%3E%3Cpath d=%22M11 19.7l21 10.2 21-10.2M32 29.9v24.6M21.5 14.6l21 10.2%22/%3E%3C/g%3E%3Cg id=%22sparkle%22%3E%3Cpath class=%22f%22 d=%22M32 12c1.6 10.4 4.7 13.5 15 15-10.3 1.5-13.4 4.6-15 15-1.6-10.4-4.7-13.5-15-15 10.3-1.5 13.4-4.6 15-15z%22/%3E%3C/g%3E%3Cg id=%22s-box%22%3E%3Cpath d=%22M32 9.5l21 10.2v24.6L32 54.5 11 44.3V19.7z%22/%3E%3C/g%3E%3C/defs%3E%3Cuse href=%22%23s-box%22 transform=%22translate(80 50) rotate(6) scale(1.5) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.16%22 stroke=%22none%22/%3E%3Cuse href=%22%23box%22 transform=%22translate(80 50) rotate(6) scale(1.5) translate(-32 -32)%22/%3E%3Cuse href=%22%23sparkle%22 transform=%22translate(134 18) rotate(0) scale(0.26) translate(-32 -32)%22 opacity=%220.7%22/%3E%3C/svg%3E");
     --decor-hub-coins: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 160 100%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3Cg id=%22sparkle%22%3E%3Cpath class=%22f%22 d=%22M32 12c1.6 10.4 4.7 13.5 15 15-10.3 1.5-13.4 4.6-15 15-1.6-10.4-4.7-13.5-15-15 10.3-1.5 13.4-4.6 15-15z%22/%3E%3C/g%3E%3Cg id=%22wallet%22%3E%3Cpath d=%22M11 21.5h37a5 5 0 0 1 5 5v19a5 5 0 0 1-5 5H16a5 5 0 0 1-5-5z%22/%3E%3Cpath d=%22M11 21.5l27.2-8.4c2.1-.6 4.3.9 4.3 3.1v5.3%22/%3E%3Cpath d=%22M53 30.5H42.5a5 5 0 0 0 0 10H53%22/%3E%3Ccircle class=%22f%22 cx=%2243.5%22 cy=%2235.5%22 r=%221.9%22/%3E%3C/g%3E%3C/defs%3E%3Cuse href=%22%23wallet%22 transform=%22translate(80 52) rotate(-6) scale(1.4) translate(-32 -32)%22/%3E%3Cuse href=%22%23sparkle%22 transform=%22translate(134 20) rotate(0) scale(0.26) translate(-32 -32)%22 opacity=%220.7%22/%3E%3C/svg%3E");
     --decor-hub-support: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 160 100%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3Cg id=%22bubble%22%3E%3Cpath d=%22M14 14h36a5 5 0 0 1 5 5v20a5 5 0 0 1-5 5H28l-10.5 8.5V44H14a5 5 0 0 1-5-5V19a5 5 0 0 1 5-5z%22/%3E%3Ccircle class=%22f%22 cx=%2222.5%22 cy=%2229%22 r=%222.6%22/%3E%3Ccircle class=%22f%22 cx=%2232%22 cy=%2229%22 r=%222.6%22/%3E%3Ccircle class=%22f%22 cx=%2241.5%22 cy=%2229%22 r=%222.6%22/%3E%3C/g%3E%3Cg id=%22shield%22%3E%3Cpath d=%22M32 9.5l19 6.5v14.2c0 12.1-8.1 20.3-19 24.3-10.9-4-19-12.2-19-24.3V16z%22/%3E%3Cpath d=%22M23.5 31.5l6 6 11.5-12%22/%3E%3C/g%3E%3Cg id=%22sparkle%22%3E%3Cpath class=%22f%22 d=%22M32 12c1.6 10.4 4.7 13.5 15 15-10.3 1.5-13.4 4.6-15 15-1.6-10.4-4.7-13.5-15-15 10.3-1.5 13.4-4.6 15-15z%22/%3E%3C/g%3E%3Cg id=%22s-bubble%22%3E%3Cpath d=%22M14 14h36a5 5 0 0 1 5 5v20a5 5 0 0 1-5 5H28l-10.5 8.5V44H14a5 5 0 0 1-5-5V19a5 5 0 0 1 5-5z%22/%3E%3C/g%3E%3Cg id=%22s-shield%22%3E%3Cpath d=%22M32 9.5l19 6.5v14.2c0 12.1-8.1 20.3-19 24.3-10.9-4-19-12.2-19-24.3V16z%22/%3E%3C/g%3E%3Cmask id=%22m0%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22200%22 height=%22140%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22200%22 height=%22140%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-shield%22 transform=%22translate(70 54) rotate(-6) scale(1.32) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3C/defs%3E%3Cg mask=%22url(%23m0)%22%3E%3Cuse href=%22%23s-bubble%22 transform=%22translate(110 40) rotate(8) scale(0.78) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.18%22 stroke=%22none%22/%3E%3Cuse href=%22%23bubble%22 transform=%22translate(110 40) rotate(8) scale(0.78) translate(-32 -32)%22/%3E%3C/g%3E%3Cuse href=%22%23s-shield%22 transform=%22translate(70 54) rotate(-6) scale(1.32) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.16%22 stroke=%22none%22/%3E%3Cuse href=%22%23shield%22 transform=%22translate(70 54) rotate(-6) scale(1.32) translate(-32 -32)%22/%3E%3Cuse href=%22%23sparkle%22 transform=%22translate(140 76) rotate(0) scale(0.24) translate(-32 -32)%22 opacity=%220.7%22/%3E%3C/svg%3E");
-    --decor-hub-bug: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 160 100%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3Cg id=%22bubble%22%3E%3Cpath d=%22M14 14h36a5 5 0 0 1 5 5v20a5 5 0 0 1-5 5H28l-10.5 8.5V44H14a5 5 0 0 1-5-5V19a5 5 0 0 1 5-5z%22/%3E%3Ccircle class=%22f%22 cx=%2222.5%22 cy=%2229%22 r=%222.6%22/%3E%3Ccircle class=%22f%22 cx=%2232%22 cy=%2229%22 r=%222.6%22/%3E%3Ccircle class=%22f%22 cx=%2241.5%22 cy=%2229%22 r=%222.6%22/%3E%3C/g%3E%3Cg id=%22bug%22%3E%3Cpath d=%22M25 22.5v-1a7 7 0 0 1 14 0v1%22/%3E%3Crect x=%2218%22 y=%2222.5%22 width=%2228%22 height=%2231%22 rx=%2214%22/%3E%3Cpath d=%22M32 27v26.5M18 34H8.5M46 34h9.5M19.5 24.5l-8-6M44.5 24.5l8-6M19.5 48l-8 6M44.5 48l8 6%22/%3E%3C/g%3E%3Cg id=%22sparkle%22%3E%3Cpath class=%22f%22 d=%22M32 12c1.6 10.4 4.7 13.5 15 15-10.3 1.5-13.4 4.6-15 15-1.6-10.4-4.7-13.5-15-15 10.3-1.5 13.4-4.6 15-15z%22/%3E%3C/g%3E%3Cg id=%22s-bubble%22%3E%3Cpath d=%22M14 14h36a5 5 0 0 1 5 5v20a5 5 0 0 1-5 5H28l-10.5 8.5V44H14a5 5 0 0 1-5-5V19a5 5 0 0 1 5-5z%22/%3E%3C/g%3E%3Cg id=%22s-bug%22%3E%3Crect x=%2218%22 y=%2222.5%22 width=%2228%22 height=%2231%22 rx=%2214%22/%3E%3C/g%3E%3Cmask id=%22m0%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22200%22 height=%22140%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22200%22 height=%22140%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-bug%22 transform=%22translate(70 54) rotate(-8) scale(1.3) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3C/defs%3E%3Cg mask=%22url(%23m0)%22%3E%3Cuse href=%22%23s-bubble%22 transform=%22translate(112 38) rotate(8) scale(0.78) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.18%22 stroke=%22none%22/%3E%3Cuse href=%22%23bubble%22 transform=%22translate(112 38) rotate(8) scale(0.78) translate(-32 -32)%22/%3E%3C/g%3E%3Cuse href=%22%23s-bug%22 transform=%22translate(70 54) rotate(-8) scale(1.3) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.16%22 stroke=%22none%22/%3E%3Cuse href=%22%23bug%22 transform=%22translate(70 54) rotate(-8) scale(1.3) translate(-32 -32)%22/%3E%3Cuse href=%22%23sparkle%22 transform=%22translate(140 76) rotate(0) scale(0.24) translate(-32 -32)%22 opacity=%220.7%22/%3E%3C/svg%3E");
     --decor-chat: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 360 210%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3Cg id=%22bubble%22%3E%3Cpath d=%22M14 14h36a5 5 0 0 1 5 5v20a5 5 0 0 1-5 5H28l-10.5 8.5V44H14a5 5 0 0 1-5-5V19a5 5 0 0 1 5-5z%22/%3E%3Ccircle class=%22f%22 cx=%2222.5%22 cy=%2229%22 r=%222.6%22/%3E%3Ccircle class=%22f%22 cx=%2232%22 cy=%2229%22 r=%222.6%22/%3E%3Ccircle class=%22f%22 cx=%2241.5%22 cy=%2229%22 r=%222.6%22/%3E%3C/g%3E%3Cg id=%22bubble2%22%3E%3Cpath d=%22M32 12c12.2 0 22 8.3 22 18.5S44.2 49 32 49c-2.7 0-5.3-.4-7.7-1.2L13 53l3.3-9.6C12.4 40.2 10 35.6 10 30.5 10 20.3 19.8 12 32 12z%22/%3E%3C/g%3E%3Cg id=%22dot%22%3E%3Ccircle class=%22f%22 cx=%2232%22 cy=%2232%22 r=%225%22/%3E%3C/g%3E%3Cg id=%22heart%22%3E%3Cpath d=%22M32 51S11.5 39.2 11.5 24.8c0-6.9 5.1-11.3 10.6-11.3 4.4 0 7.9 2.4 9.9 6.2 2-3.8 5.5-6.2 9.9-6.2 5.5 0 10.6 4.4 10.6 11.3C52.5 39.2 32 51 32 51z%22/%3E%3C/g%3E%3Cg id=%22lock%22%3E%3Crect x=%2214%22 y=%2228%22 width=%2236%22 height=%2225%22 rx=%225%22/%3E%3Cpath d=%22M21 28v-6.5a11 11 0 0 1 22 0V28%22/%3E%3Ccircle cx=%2232%22 cy=%2239%22 r=%223.2%22/%3E%3Cpath d=%22M32 42.2v4.3%22/%3E%3C/g%3E%3Cg id=%22person%22%3E%3Ccircle cx=%2232%22 cy=%2221%22 r=%2210%22/%3E%3Cpath d=%22M13 53c0-10.6 8.5-18 19-18s19 7.4 19 18%22/%3E%3C/g%3E%3Cg id=%22plane%22%3E%3Cpath d=%22M8.5 30.5L55 11.5 45 52 31.5 41l-7.5 9V37z%22/%3E%3Cpath d=%22M24 37l31-25.5M31.5 41l-7.5-4%22/%3E%3C/g%3E%3Cg id=%22ring%22%3E%3Ccircle cx=%2232%22 cy=%2232%22 r=%227%22/%3E%3C/g%3E%3Cg id=%22sparkle%22%3E%3Cpath class=%22f%22 d=%22M32 12c1.6 10.4 4.7 13.5 15 15-10.3 1.5-13.4 4.6-15 15-1.6-10.4-4.7-13.5-15-15 10.3-1.5 13.4-4.6 15-15z%22/%3E%3C/g%3E%3Cg id=%22s-bubble%22%3E%3Cpath d=%22M14 14h36a5 5 0 0 1 5 5v20a5 5 0 0 1-5 5H28l-10.5 8.5V44H14a5 5 0 0 1-5-5V19a5 5 0 0 1 5-5z%22/%3E%3C/g%3E%3Cg id=%22s-bubble2%22%3E%3Cpath d=%22M32 12c12.2 0 22 8.3 22 18.5S44.2 49 32 49c-2.7 0-5.3-.4-7.7-1.2L13 53l3.3-9.6C12.4 40.2 10 35.6 10 30.5 10 20.3 19.8 12 32 12z%22/%3E%3C/g%3E%3Cg id=%22s-heart%22%3E%3Cpath d=%22M32 51S11.5 39.2 11.5 24.8c0-6.9 5.1-11.3 10.6-11.3 4.4 0 7.9 2.4 9.9 6.2 2-3.8 5.5-6.2 9.9-6.2 5.5 0 10.6 4.4 10.6 11.3C52.5 39.2 32 51 32 51z%22/%3E%3C/g%3E%3Cg id=%22s-lock%22%3E%3Crect x=%2214%22 y=%2228%22 width=%2236%22 height=%2225%22 rx=%225%22/%3E%3C/g%3E%3Cg id=%22s-person%22%3E%3Ccircle cx=%2232%22 cy=%2221%22 r=%2210%22/%3E%3Cpath d=%22M13 53c0-10.6 8.5-18 19-18s19 7.4 19 18z%22/%3E%3C/g%3E%3Cg id=%22s-plane%22%3E%3Cpath d=%22M8.5 30.5L55 11.5 45 52 31.5 41l-7.5 9V37z%22/%3E%3C/g%3E%3Cmask id=%22m0%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22250%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22250%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-person%22 transform=%22translate(48 66) rotate(-6) scale(0.78) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-bubble%22 transform=%22translate(132 98) rotate(-8) scale(1.9) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-bubble2%22 transform=%22translate(244 124) rotate(8) scale(1.6) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-heart%22 transform=%22translate(244 122) rotate(0) scale(0.5) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-lock%22 transform=%22translate(86 150) rotate(-10) scale(0.64) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-plane%22 transform=%22translate(306 58) rotate(-18) scale(0.92) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-person%22 transform=%22translate(322 176) rotate(6) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m1%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22250%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22250%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-person%22 transform=%22translate(48 66) rotate(-6) scale(0.78) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-bubble%22 transform=%22translate(132 98) rotate(-8) scale(1.9) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-bubble2%22 transform=%22translate(244 124) rotate(8) scale(1.6) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-heart%22 transform=%22translate(244 122) rotate(0) scale(0.5) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-lock%22 transform=%22translate(86 150) rotate(-10) scale(0.64) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-plane%22 transform=%22translate(306 58) rotate(-18) scale(0.92) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-person%22 transform=%22translate(322 176) rotate(6) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m2%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22250%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22250%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-bubble%22 transform=%22translate(132 98) rotate(-8) scale(1.9) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-bubble2%22 transform=%22translate(244 124) rotate(8) scale(1.6) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-heart%22 transform=%22translate(244 122) rotate(0) scale(0.5) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-lock%22 transform=%22translate(86 150) rotate(-10) scale(0.64) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-plane%22 transform=%22translate(306 58) rotate(-18) scale(0.92) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-person%22 transform=%22translate(322 176) rotate(6) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m3%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22250%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22250%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-bubble2%22 transform=%22translate(244 124) rotate(8) scale(1.6) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-heart%22 transform=%22translate(244 122) rotate(0) scale(0.5) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-lock%22 transform=%22translate(86 150) rotate(-10) scale(0.64) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-plane%22 transform=%22translate(306 58) rotate(-18) scale(0.92) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-person%22 transform=%22translate(322 176) rotate(6) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m4%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22250%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22250%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-heart%22 transform=%22translate(244 122) rotate(0) scale(0.5) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-lock%22 transform=%22translate(86 150) rotate(-10) scale(0.64) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-plane%22 transform=%22translate(306 58) rotate(-18) scale(0.92) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-person%22 transform=%22translate(322 176) rotate(6) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m5%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22250%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22250%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-lock%22 transform=%22translate(86 150) rotate(-10) scale(0.64) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-plane%22 transform=%22translate(306 58) rotate(-18) scale(0.92) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-person%22 transform=%22translate(322 176) rotate(6) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m6%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22250%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22250%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-plane%22 transform=%22translate(306 58) rotate(-18) scale(0.92) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-person%22 transform=%22translate(322 176) rotate(6) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m7%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22250%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22250%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-person%22 transform=%22translate(322 176) rotate(6) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3C/defs%3E%3Cg mask=%22url(%23m0)%22%3E%3Cpath d=%22M100.1 46.4C124.5 34.3 164.7 18.6 192.7 20.8C220.7 23.0 247.0 45.9 268.1 59.5C289.2 73.2 313.8 86.3 319.3 102.5C324.7 118.8 316.3 141.3 300.9 156.8C285.5 172.3 256.5 189.6 227.1 195.6C197.7 201.7 150.1 201.7 124.6 193.2C99.2 184.6 87.3 161.1 74.3 144.5C61.3 127.8 42.4 109.5 46.7 93.1C51.0 76.8 75.8 58.4 100.1 46.4Z%22 fill=%22%23000%22 fill-opacity=%220.3%22 stroke=%22none%22/%3E%3C/g%3E%3Cg mask=%22url(%23m1)%22%3E%3Cpath d=%22M152 30C176 -2 222 0 224 26C226 50 192 52 196 30C200 8 252 4 290 44%22 stroke-dasharray=%220.1 7%22 opacity=%220.8%22/%3E%3Cpath d=%22M-6 -5L0 0L-6 5%22 transform=%22translate(290 44) rotate(48)%22 opacity=%220.8%22/%3E%3C/g%3E%3Cg mask=%22url(%23m2)%22%3E%3Cuse href=%22%23s-person%22 transform=%22translate(48 66) rotate(-6) scale(0.78) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.18%22 stroke=%22none%22/%3E%3Cuse href=%22%23person%22 transform=%22translate(48 66) rotate(-6) scale(0.78) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m3)%22%3E%3Cuse href=%22%23s-bubble%22 transform=%22translate(132 98) rotate(-8) scale(1.9) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.16%22 stroke=%22none%22/%3E%3Cuse href=%22%23bubble%22 transform=%22translate(132 98) rotate(-8) scale(1.9) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m4)%22%3E%3Cuse href=%22%23s-bubble2%22 transform=%22translate(244 124) rotate(8) scale(1.6) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.22%22 stroke=%22none%22/%3E%3Cuse href=%22%23bubble2%22 transform=%22translate(244 124) rotate(8) scale(1.6) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m5)%22%3E%3Cuse href=%22%23s-heart%22 transform=%22translate(244 122) rotate(0) scale(0.5) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.3%22 stroke=%22none%22/%3E%3Cuse href=%22%23heart%22 transform=%22translate(244 122) rotate(0) scale(0.5) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m6)%22%3E%3Cuse href=%22%23s-lock%22 transform=%22translate(86 150) rotate(-10) scale(0.64) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.24%22 stroke=%22none%22/%3E%3Cuse href=%22%23lock%22 transform=%22translate(86 150) rotate(-10) scale(0.64) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m7)%22%3E%3Cuse href=%22%23s-plane%22 transform=%22translate(306 58) rotate(-18) scale(0.92) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.22%22 stroke=%22none%22/%3E%3Cuse href=%22%23plane%22 transform=%22translate(306 58) rotate(-18) scale(0.92) translate(-32 -32)%22/%3E%3C/g%3E%3Cuse href=%22%23s-person%22 transform=%22translate(322 176) rotate(6) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.18%22 stroke=%22none%22/%3E%3Cuse href=%22%23person%22 transform=%22translate(322 176) rotate(6) scale(0.7) translate(-32 -32)%22/%3E%3Cuse href=%22%23sparkle%22 transform=%22translate(30 150) rotate(0) scale(0.4) translate(-32 -32)%22 opacity=%220.8%22/%3E%3Cuse href=%22%23sparkle%22 transform=%22translate(186 196) rotate(0) scale(0.3) translate(-32 -32)%22 opacity=%220.7%22/%3E%3Cuse href=%22%23dot%22 transform=%22translate(344 110) rotate(0) scale(0.3) translate(-32 -32)%22 opacity=%220.6%22/%3E%3Cuse href=%22%23ring%22 transform=%22translate(76 22) rotate(0) scale(0.42) translate(-32 -32)%22 opacity=%220.55%22/%3E%3C/svg%3E");
     --decor-contacts: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 260 150%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3Cg id=%22badge-plus%22%3E%3Ccircle cx=%2232%22 cy=%2232%22 r=%2216%22/%3E%3Cpath d=%22M32 24.5v15M24.5 32h15%22/%3E%3C/g%3E%3Cg id=%22bubble%22%3E%3Cpath d=%22M14 14h36a5 5 0 0 1 5 5v20a5 5 0 0 1-5 5H28l-10.5 8.5V44H14a5 5 0 0 1-5-5V19a5 5 0 0 1 5-5z%22/%3E%3Ccircle class=%22f%22 cx=%2222.5%22 cy=%2229%22 r=%222.6%22/%3E%3Ccircle class=%22f%22 cx=%2232%22 cy=%2229%22 r=%222.6%22/%3E%3Ccircle class=%22f%22 cx=%2241.5%22 cy=%2229%22 r=%222.6%22/%3E%3C/g%3E%3Cg id=%22card%22%3E%3Crect x=%226%22 y=%2214%22 width=%2252%22 height=%2236%22 rx=%226%22/%3E%3Ccircle cx=%2220%22 cy=%2228%22 r=%225.5%22/%3E%3Cpath d=%22M11.5 42c1.4-3.8 4.6-5.8 8.5-5.8s7.1 2 8.5 5.8M35 27h15M35 34h10%22/%3E%3C/g%3E%3Cg id=%22dot%22%3E%3Ccircle class=%22f%22 cx=%2232%22 cy=%2232%22 r=%225%22/%3E%3C/g%3E%3Cg id=%22search%22%3E%3Ccircle cx=%2227%22 cy=%2227%22 r=%2214%22/%3E%3Cpath d=%22M37.5 37.5L52 52%22/%3E%3Cpath d=%22M20 22a8 8 0 0 1 6-5%22 opacity=%22.6%22/%3E%3C/g%3E%3Cg id=%22sparkle%22%3E%3Cpath class=%22f%22 d=%22M32 12c1.6 10.4 4.7 13.5 15 15-10.3 1.5-13.4 4.6-15 15-1.6-10.4-4.7-13.5-15-15 10.3-1.5 13.4-4.6 15-15z%22/%3E%3C/g%3E%3Cg id=%22s-badge-plus%22%3E%3Ccircle cx=%2232%22 cy=%2232%22 r=%2216%22/%3E%3C/g%3E%3Cg id=%22s-bubble%22%3E%3Cpath d=%22M14 14h36a5 5 0 0 1 5 5v20a5 5 0 0 1-5 5H28l-10.5 8.5V44H14a5 5 0 0 1-5-5V19a5 5 0 0 1 5-5z%22/%3E%3C/g%3E%3Cg id=%22s-card%22%3E%3Crect x=%226%22 y=%2214%22 width=%2252%22 height=%2236%22 rx=%226%22/%3E%3C/g%3E%3Cg id=%22s-search%22%3E%3Ccircle cx=%2227%22 cy=%2227%22 r=%2214%22/%3E%3C/g%3E%3Cmask id=%22m0%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22300%22 height=%22190%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22300%22 height=%22190%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-card%22 transform=%22translate(118 84) rotate(-6) scale(1.65) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-badge-plus%22 transform=%22translate(66 38) rotate(0) scale(0.9) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-search%22 transform=%22translate(196 54) rotate(8) scale(1.05) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-bubble%22 transform=%22translate(210 120) rotate(8) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m1%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22300%22 height=%22190%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22300%22 height=%22190%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-badge-plus%22 transform=%22translate(66 38) rotate(0) scale(0.9) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-search%22 transform=%22translate(196 54) rotate(8) scale(1.05) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-bubble%22 transform=%22translate(210 120) rotate(8) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m2%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22300%22 height=%22190%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22300%22 height=%22190%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-search%22 transform=%22translate(196 54) rotate(8) scale(1.05) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-bubble%22 transform=%22translate(210 120) rotate(8) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m3%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22300%22 height=%22190%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22300%22 height=%22190%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-bubble%22 transform=%22translate(210 120) rotate(8) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3C/defs%3E%3Cg mask=%22url(%23m0)%22%3E%3Cpath d=%22M100.3 135.8C81.1 131.6 70.6 116.7 57.3 106.4C44.0 96.1 20.4 84.9 20.5 73.8C20.6 62.7 41.1 49.2 58.0 39.8C74.9 30.5 100.3 18.3 121.9 17.8C143.6 17.4 171.1 28.9 187.8 37.1C204.6 45.4 216.2 56.3 222.3 67.6C228.5 78.9 233.1 94.2 224.8 104.9C216.6 115.6 193.5 126.5 172.7 131.6C151.9 136.8 119.5 140.0 100.3 135.8Z%22 fill=%22%23000%22 fill-opacity=%220.3%22 stroke=%22none%22/%3E%3C/g%3E%3Cg mask=%22url(%23m1)%22%3E%3Cuse href=%22%23s-card%22 transform=%22translate(118 84) rotate(-6) scale(1.65) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.14%22 stroke=%22none%22/%3E%3Cuse href=%22%23card%22 transform=%22translate(118 84) rotate(-6) scale(1.65) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m2)%22%3E%3Cuse href=%22%23s-badge-plus%22 transform=%22translate(66 38) rotate(0) scale(0.9) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.24%22 stroke=%22none%22/%3E%3Cuse href=%22%23badge-plus%22 transform=%22translate(66 38) rotate(0) scale(0.9) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m3)%22%3E%3Cuse href=%22%23s-search%22 transform=%22translate(196 54) rotate(8) scale(1.05) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.16%22 stroke=%22none%22/%3E%3Cuse href=%22%23search%22 transform=%22translate(196 54) rotate(8) scale(1.05) translate(-32 -32)%22/%3E%3C/g%3E%3Cuse href=%22%23s-bubble%22 transform=%22translate(210 120) rotate(8) scale(0.7) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.2%22 stroke=%22none%22/%3E%3Cuse href=%22%23bubble%22 transform=%22translate(210 120) rotate(8) scale(0.7) translate(-32 -32)%22/%3E%3Cuse href=%22%23sparkle%22 transform=%22translate(26 110) rotate(0) scale(0.34) translate(-32 -32)%22 opacity=%220.8%22/%3E%3Cuse href=%22%23dot%22 transform=%22translate(150 18) rotate(0) scale(0.28) translate(-32 -32)%22 opacity=%220.6%22/%3E%3Cuse href=%22%23sparkle%22 transform=%22translate(244 28) rotate(0) scale(0.28) translate(-32 -32)%22 opacity=%220.7%22/%3E%3C/svg%3E");
     --decor-voice-empty: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 360 210%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3Cmask id=%22floorcut%22 maskUnits=%22userSpaceOnUse%22 x=%220%22 y=%220%22 width=%22360%22 height=%22210%22%3E%3Crect width=%22360%22 height=%22210%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22none%22%3E%3Cellipse cx=%22180%22 cy=%22164%22 rx=%2234%22 ry=%2210%22/%3E%3Crect x=%22174%22 y=%22118%22 width=%2212%22 height=%2246%22/%3E%3Ccircle cx=%2285.0%22 cy=%22124.3%22 r=%2215.4%22/%3E%3Cellipse cx=%2285.0%22 cy=%22139.9%22 rx=%2213.7%22 ry=%224.6%22/%3E%3Ccircle cx=%22275.0%22 cy=%22124.3%22 r=%2215.4%22/%3E%3Cellipse cx=%22275.0%22 cy=%22139.9%22 rx=%2213.7%22 ry=%224.6%22/%3E%3Ccircle cx=%2244.9%22 cy=%22148.1%22 r=%2218.7%22/%3E%3Cellipse cx=%2244.9%22 cy=%22168.3%22 rx=%2217.7%22 ry=%225.9%22/%3E%3Ccircle cx=%22315.1%22 cy=%22148.1%22 r=%2218.7%22/%3E%3Cellipse cx=%22315.1%22 cy=%22168.3%22 rx=%2217.7%22 ry=%225.9%22/%3E%3C/g%3E%3C/mask%3E%3C/defs%3E%3Cg mask=%22url(%23floorcut)%22%3E%3Cellipse cx=%22180%22 cy=%22164%22 rx=%2258%22 ry=%2211%22 opacity=%220.55%22/%3E%3Cellipse cx=%22180%22 cy=%22164%22 rx=%2296%22 ry=%2218.5%22 opacity=%220.38%22 stroke-dasharray=%220.1 6%22/%3E%3Cellipse cx=%22180%22 cy=%22164%22 rx=%22142%22 ry=%2227%22 opacity=%220.22%22 stroke-dasharray=%220.1 6%22/%3E%3Cellipse cx=%22180%22 cy=%22164%22 rx=%22176%22 ry=%2236%22 opacity=%220.1%22 stroke-dasharray=%220.1 7%22/%3E%3C/g%3E%3Cpath class=%22f%22 d=%22M44 44l1.6 4.4 4.4 1.6-4.4 1.6L44 56l-1.6-4.4-4.4-1.6 4.4-1.6z%22 opacity=%22.5%22/%3E%3Ccircle class=%22f%22 cx=%22318%22 cy=%2238%22 r=%222.2%22 opacity=%22.4%22/%3E%3Ccircle cx=%22292%22 cy=%2270%22 r=%223.6%22 opacity=%22.3%22/%3E%3Cg opacity=%220.65%22%3E%3Cellipse cx=%2285.0%22 cy=%22139.9%22 rx=%2212.0%22 ry=%223.2%22 class=%22f%22 fill-opacity=%220.1%22/%3E%3CclipPath id=%22seat84%22%3E%3Ccircle cx=%2285.0%22 cy=%22124.3%22 r=%2210.4%22/%3E%3C/clipPath%3E%3Cg clip-path=%22url(%23seat84)%22 class=%22f%22 fill-opacity=%22.16%22%3E%3Ccircle cx=%2285.0%22 cy=%22122.0%22 r=%223.9%22/%3E%3Cellipse cx=%2285.0%22 cy=%22133.2%22 rx=%227.1%22 ry=%225.7%22/%3E%3C/g%3E%3Ccircle cx=%2285.0%22 cy=%22124.3%22 r=%2211.4%22 stroke-dasharray=%220.1 5.2%22 stroke-width=%222.2%22/%3E%3C/g%3E%3Cg opacity=%220.65%22%3E%3Cellipse cx=%22275.0%22 cy=%22139.9%22 rx=%2212.0%22 ry=%223.2%22 class=%22f%22 fill-opacity=%220.1%22/%3E%3CclipPath id=%22seat275%22%3E%3Ccircle cx=%22275.0%22 cy=%22124.3%22 r=%2210.4%22/%3E%3C/clipPath%3E%3Cg clip-path=%22url(%23seat275)%22 class=%22f%22 fill-opacity=%22.16%22%3E%3Ccircle cx=%22275.0%22 cy=%22122.0%22 r=%223.9%22/%3E%3Cellipse cx=%22275.0%22 cy=%22133.2%22 rx=%227.1%22 ry=%225.7%22/%3E%3C/g%3E%3Ccircle cx=%22275.0%22 cy=%22124.3%22 r=%2211.4%22 stroke-dasharray=%220.1 5.2%22 stroke-width=%222.2%22/%3E%3C/g%3E%3Cpath d=%22M145.4 80.0A40 40 0 0 1 145.4 40.0%22 opacity=%220.75%22/%3E%3Cpath d=%22M214.6 40.0A40 40 0 0 1 214.6 80.0%22 opacity=%220.75%22/%3E%3Cpath d=%22M131.9 84.5A54 54 0 0 1 131.9 35.5%22 opacity=%220.48%22/%3E%3Cpath d=%22M228.1 35.5A54 54 0 0 1 228.1 84.5%22 opacity=%220.48%22/%3E%3Cpath d=%22M117.9 87.7A68 68 0 0 1 117.9 32.3%22 opacity=%220.26%22/%3E%3Cpath d=%22M242.1 32.3A68 68 0 0 1 242.1 87.7%22 opacity=%220.26%22/%3E%3Cpath d=%22M151 72v20a29 29 0 0 0 58 0V72%22 stroke-width=%222.2%22/%3E%3Cpath d=%22M151 72h5M204 72h5%22 stroke-width=%222.2%22/%3E%3CclipPath id=%22grille%22%3E%3Cpath d=%22M159 84V54a21 21 0 0 1 42 0v30z%22/%3E%3C/clipPath%3E%3Cpath d=%22M159 84V54a21 21 0 0 1 42 0v30z%22 fill=%22%23000%22 fill-opacity=%22.12%22/%3E%3Cg clip-path=%22url(%23grille)%22 stroke-width=%221%22 opacity=%22.42%22%3E%3Cpath d=%22M122 24l40 70M162 24l-40 70%22/%3E%3Cpath d=%22M129 24l40 70M169 24l-40 70%22/%3E%3Cpath d=%22M136 24l40 70M176 24l-40 70%22/%3E%3Cpath d=%22M143 24l40 70M183 24l-40 70%22/%3E%3Cpath d=%22M150 24l40 70M190 24l-40 70%22/%3E%3Cpath d=%22M157 24l40 70M197 24l-40 70%22/%3E%3Cpath d=%22M164 24l40 70M204 24l-40 70%22/%3E%3Cpath d=%22M171 24l40 70M211 24l-40 70%22/%3E%3Cpath d=%22M178 24l40 70M218 24l-40 70%22/%3E%3Cpath d=%22M185 24l40 70M225 24l-40 70%22/%3E%3Cpath d=%22M192 24l40 70M232 24l-40 70%22/%3E%3Cpath d=%22M199 24l40 70M239 24l-40 70%22/%3E%3Cpath d=%22M206 24l40 70M246 24l-40 70%22/%3E%3Cpath d=%22M213 24l40 70M253 24l-40 70%22/%3E%3C/g%3E%3Cpath d=%22M165 62V55a15 15 0 0 1 5-11%22 clip-path=%22url(%23grille)%22 stroke-width=%222.6%22 opacity=%22.55%22/%3E%3Cpath d=%22M159 84V54a21 21 0 0 1 42 0v30z%22 stroke-width=%222.2%22/%3E%3Crect x=%22156%22 y=%2284%22 width=%2248%22 height=%229%22 rx=%223%22 fill=%22%23000%22 fill-opacity=%22.45%22 stroke-width=%222.2%22/%3E%3Cpath d=%22M160 93h40v12a12 12 0 0 1-12 12h-16a12 12 0 0 1-12-12z%22 fill=%22%23000%22 fill-opacity=%22.26%22 stroke-width=%222.2%22/%3E%3Cpath d=%22M167 100h26M167 106h26%22 opacity=%22.45%22/%3E%3Ccircle cx=%22154%22 cy=%2272%22 r=%223.2%22 class=%22f%22/%3E%3Ccircle cx=%22206%22 cy=%2272%22 r=%223.2%22 class=%22f%22/%3E%3Cpath d=%22M180 121v37%22 stroke-width=%222.4%22/%3E%3Ccircle cx=%22180%22 cy=%22124%22 r=%223.4%22 fill=%22%23000%22 fill-opacity=%22.45%22 stroke-width=%221.8%22/%3E%3Cellipse cx=%22180%22 cy=%22164%22 rx=%2227%22 ry=%226.5%22 fill=%22%23000%22 fill-opacity=%22.32%22 stroke-width=%222.2%22/%3E%3Cpath d=%22M153 164v3a27 6.5 0 0 0 54 0v-3%22 stroke-width=%222.2%22/%3E%3Cg opacity=%220.78%22%3E%3Cellipse cx=%2244.9%22 cy=%22168.3%22 rx=%2215.5%22 ry=%224.1%22 class=%22f%22 fill-opacity=%220.1%22/%3E%3CclipPath id=%22seat44%22%3E%3Ccircle cx=%2244.9%22 cy=%22148.1%22 r=%2213.7%22/%3E%3C/clipPath%3E%3Cg clip-path=%22url(%23seat44)%22 class=%22f%22 fill-opacity=%22.16%22%3E%3Ccircle cx=%2244.9%22 cy=%22145.1%22 r=%225.0%22/%3E%3Cellipse cx=%2244.9%22 cy=%22159.6%22 rx=%229.1%22 ry=%227.4%22/%3E%3C/g%3E%3Ccircle cx=%2244.9%22 cy=%22148.1%22 r=%2214.7%22 stroke-dasharray=%220.1 5.2%22 stroke-width=%222.2%22/%3E%3C/g%3E%3Cg opacity=%221.00%22%3E%3Cellipse cx=%22315.1%22 cy=%22168.3%22 rx=%2215.5%22 ry=%224.1%22 class=%22f%22 fill-opacity=%220.18%22/%3E%3Ccircle cx=%22315.1%22 cy=%22148.1%22 r=%2214.7%22 fill=%22%23000%22 fill-opacity=%22.2%22/%3E%3Cpath d=%22M308.9 148.1h12.4M315.1 141.9v12.4%22 stroke-width=%222.4%22/%3E%3C/g%3E%3C/svg%3E");
     --decor-settings: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 360 260%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3Cg id=%22dot%22%3E%3Ccircle class=%22f%22 cx=%2232%22 cy=%2232%22 r=%225%22/%3E%3C/g%3E%3Cg id=%22gear%22%3E%3Cpath d=%22M47.81 25.74 L53.50 27.34 L53.50 36.66 L47.81 38.26 L47.60 38.75 L50.50 43.90 L43.90 50.50 L38.75 47.60 L38.26 47.81 L36.66 53.50 L27.34 53.50 L25.74 47.81 L25.25 47.60 L20.10 50.50 L13.50 43.90 L16.40 38.75 L16.19 38.26 L10.50 36.66 L10.50 27.34 L16.19 25.74 L16.40 25.25 L13.50 20.10 L20.10 13.50 L25.25 16.40 L25.74 16.19 L27.34 10.50 L36.66 10.50 L38.26 16.19 L38.75 16.40 L43.90 13.50 L50.50 20.10 L47.60 25.25Z%22/%3E%3Ccircle cx=%2232%22 cy=%2232%22 r=%227%22/%3E%3C/g%3E%3Cg id=%22gear6%22%3E%3Cpath d=%22M46.46 24.05 L53.11 25.82 L53.11 38.18 L46.46 39.95 L46.11 40.55 L47.91 47.19 L37.20 53.38 L32.35 48.50 L31.65 48.50 L26.80 53.38 L16.09 47.19 L17.89 40.55 L17.54 39.95 L10.89 38.18 L10.89 25.82 L17.54 24.05 L17.89 23.45 L16.09 16.81 L26.80 10.62 L31.65 15.50 L32.35 15.50 L37.20 10.62 L47.91 16.81 L46.11 23.45Z%22/%3E%3Ccircle cx=%2232%22 cy=%2232%22 r=%226.5%22/%3E%3C/g%3E%3Cg id=%22palette%22%3E%3Cpath d=%22M32 10.5c-12.4 0-22 9.1-22 20.9C10 43 18.4 53 29 53c2.7 0 4-1.7 4-3.7 0-2.6-2.1-3.4-2.1-5.7 0-2.6 2.1-4.2 4.7-4.2H41c7.1 0 12-4.4 12-10.6 0-10.6-9.4-18.3-21-18.3z%22/%3E%3Ccircle class=%22f%22 cx=%2221.5%22 cy=%2231%22 r=%222.8%22/%3E%3Ccircle class=%22f%22 cx=%2226%22 cy=%2221.5%22 r=%222.8%22/%3E%3Ccircle class=%22f%22 cx=%2236.5%22 cy=%2219.5%22 r=%222.8%22/%3E%3Ccircle class=%22f%22 cx=%2244.5%22 cy=%2226.5%22 r=%222.8%22/%3E%3C/g%3E%3Cg id=%22ring%22%3E%3Ccircle cx=%2232%22 cy=%2232%22 r=%227%22/%3E%3C/g%3E%3Cg id=%22sliders%22%3E%3Cpath d=%22M18 11v42M32 11v42M46 11v42%22/%3E%3Crect x=%2213%22 y=%2217%22 width=%2210%22 height=%227%22 rx=%223.5%22/%3E%3Crect x=%2227%22 y=%2236%22 width=%2210%22 height=%227%22 rx=%223.5%22/%3E%3Crect x=%2241%22 y=%2225%22 width=%2210%22 height=%227%22 rx=%223.5%22/%3E%3C/g%3E%3Cg id=%22sparkle%22%3E%3Cpath class=%22f%22 d=%22M32 12c1.6 10.4 4.7 13.5 15 15-10.3 1.5-13.4 4.6-15 15-1.6-10.4-4.7-13.5-15-15 10.3-1.5 13.4-4.6 15-15z%22/%3E%3C/g%3E%3Cg id=%22toggle%22%3E%3Crect x=%228%22 y=%2222%22 width=%2248%22 height=%2220%22 rx=%2210%22/%3E%3Ccircle class=%22f%22 cx=%2246%22 cy=%2232%22 r=%226%22/%3E%3C/g%3E%3Cg id=%22window%22%3E%3Crect x=%226%22 y=%2212%22 width=%2252%22 height=%2240%22 rx=%225%22/%3E%3Cpath d=%22M6 20h52%22/%3E%3Ccircle class=%22f%22 cx=%2211%22 cy=%2216%22 r=%221.3%22/%3E%3Ccircle class=%22f%22 cx=%2215.5%22 cy=%2216%22 r=%221.3%22/%3E%3Ccircle class=%22f%22 cx=%2220%22 cy=%2216%22 r=%221.3%22/%3E%3Cpath d=%22M13 28h24M13 34h32M13 40h18%22 opacity=%22.7%22/%3E%3Crect x=%2236%22 y=%2239%22 width=%2215%22 height=%227%22 rx=%223.5%22 opacity=%22.7%22/%3E%3C/g%3E%3Cg id=%22s-gear%22%3E%3Cpath fill-rule=%22evenodd%22 d=%22M47.81 25.74 L53.50 27.34 L53.50 36.66 L47.81 38.26 L47.60 38.75 L50.50 43.90 L43.90 50.50 L38.75 47.60 L38.26 47.81 L36.66 53.50 L27.34 53.50 L25.74 47.81 L25.25 47.60 L20.10 50.50 L13.50 43.90 L16.40 38.75 L16.19 38.26 L10.50 36.66 L10.50 27.34 L16.19 25.74 L16.40 25.25 L13.50 20.10 L20.10 13.50 L25.25 16.40 L25.74 16.19 L27.34 10.50 L36.66 10.50 L38.26 16.19 L38.75 16.40 L43.90 13.50 L50.50 20.10 L47.60 25.25Z%22/%3E%3C/g%3E%3Cg id=%22s-gear6%22%3E%3Cpath d=%22M46.46 24.05 L53.11 25.82 L53.11 38.18 L46.46 39.95 L46.11 40.55 L47.91 47.19 L37.20 53.38 L32.35 48.50 L31.65 48.50 L26.80 53.38 L16.09 47.19 L17.89 40.55 L17.54 39.95 L10.89 38.18 L10.89 25.82 L17.54 24.05 L17.89 23.45 L16.09 16.81 L26.80 10.62 L31.65 15.50 L32.35 15.50 L37.20 10.62 L47.91 16.81 L46.11 23.45Z%22/%3E%3C/g%3E%3Cg id=%22s-palette%22%3E%3Cpath d=%22M32 10.5c-12.4 0-22 9.1-22 20.9C10 43 18.4 53 29 53c2.7 0 4-1.7 4-3.7 0-2.6-2.1-3.4-2.1-5.7 0-2.6 2.1-4.2 4.7-4.2H41c7.1 0 12-4.4 12-10.6 0-10.6-9.4-18.3-21-18.3z%22/%3E%3C/g%3E%3Cg id=%22s-toggle%22%3E%3Crect x=%228%22 y=%2222%22 width=%2248%22 height=%2220%22 rx=%2210%22/%3E%3C/g%3E%3Cg id=%22s-window%22%3E%3Crect x=%226%22 y=%2212%22 width=%2252%22 height=%2240%22 rx=%225%22/%3E%3C/g%3E%3Cmask id=%22m0%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-gear%22 transform=%22translate(262 86) rotate(12) scale(2.2) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-window%22 transform=%22translate(150 140) rotate(-6) scale(2.5) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-gear6%22 transform=%22translate(318 156) rotate(-10) scale(1.0) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-palette%22 transform=%22translate(66 202) rotate(-14) scale(1.1) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-toggle%22 transform=%22translate(66 72) rotate(-10) scale(0.9) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m1%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-window%22 transform=%22translate(150 140) rotate(-6) scale(2.5) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-gear6%22 transform=%22translate(318 156) rotate(-10) scale(1.0) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-palette%22 transform=%22translate(66 202) rotate(-14) scale(1.1) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-toggle%22 transform=%22translate(66 72) rotate(-10) scale(0.9) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m2%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-gear6%22 transform=%22translate(318 156) rotate(-10) scale(1.0) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-palette%22 transform=%22translate(66 202) rotate(-14) scale(1.1) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-toggle%22 transform=%22translate(66 72) rotate(-10) scale(0.9) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m3%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-palette%22 transform=%22translate(66 202) rotate(-14) scale(1.1) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-toggle%22 transform=%22translate(66 72) rotate(-10) scale(0.9) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m4%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-palette%22 transform=%22translate(66 202) rotate(-14) scale(1.1) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3Cuse href=%22%23s-toggle%22 transform=%22translate(66 72) rotate(-10) scale(0.9) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3Cmask id=%22m5%22 maskUnits=%22userSpaceOnUse%22 x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22300%22%3E%3Crect x=%22-20%22 y=%22-20%22 width=%22400%22 height=%22300%22 fill=%22%23fff%22 stroke=%22none%22/%3E%3Cg fill=%22%23000%22 stroke=%22%23000%22%3E%3Cuse href=%22%23s-toggle%22 transform=%22translate(66 72) rotate(-10) scale(0.9) translate(-32 -32)%22 fill=%22%23000%22 stroke=%22%23000%22 stroke-width=%227%22/%3E%3C/g%3E%3C/mask%3E%3C/defs%3E%3Cg mask=%22url(%23m0)%22%3E%3Cpath d=%22M198.4 44.0C231.2 46.9 272.1 56.5 291.1 71.5C310.1 86.4 307.7 111.6 312.3 133.5C316.9 155.5 333.8 185.9 318.7 203.0C303.6 220.0 255.7 230.4 221.7 235.8C187.6 241.2 141.2 245.0 114.3 235.1C87.3 225.3 70.7 196.8 59.8 176.8C49.0 156.9 43.6 135.9 49.4 115.5C55.1 95.0 69.4 66.3 94.2 54.4C119.1 42.5 165.6 41.2 198.4 44.0Z%22 fill=%22%23000%22 fill-opacity=%220.3%22 stroke=%22none%22/%3E%3C/g%3E%3Cg mask=%22url(%23m1)%22%3E%3Cuse href=%22%23s-gear%22 transform=%22translate(262 86) rotate(12) scale(2.2) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.14%22 stroke=%22none%22/%3E%3Cuse href=%22%23gear%22 transform=%22translate(262 86) rotate(12) scale(2.2) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m2)%22%3E%3Cuse href=%22%23s-window%22 transform=%22translate(150 140) rotate(-6) scale(2.5) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.14%22 stroke=%22none%22/%3E%3Cuse href=%22%23window%22 transform=%22translate(150 140) rotate(-6) scale(2.5) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m3)%22%3E%3Cuse href=%22%23s-gear6%22 transform=%22translate(318 156) rotate(-10) scale(1.0) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.18%22 stroke=%22none%22/%3E%3Cuse href=%22%23gear6%22 transform=%22translate(318 156) rotate(-10) scale(1.0) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m4)%22%3E%3Cuse href=%22%23sliders%22 transform=%22translate(296 214) rotate(8) scale(0.95) translate(-32 -32)%22/%3E%3C/g%3E%3Cg mask=%22url(%23m5)%22%3E%3Cuse href=%22%23s-palette%22 transform=%22translate(66 202) rotate(-14) scale(1.1) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.2%22 stroke=%22none%22/%3E%3Cuse href=%22%23palette%22 transform=%22translate(66 202) rotate(-14) scale(1.1) translate(-32 -32)%22/%3E%3C/g%3E%3Cuse href=%22%23s-toggle%22 transform=%22translate(66 72) rotate(-10) scale(0.9) translate(-32 -32)%22 fill=%22%23000%22 fill-opacity=%220.2%22 stroke=%22none%22/%3E%3Cuse href=%22%23toggle%22 transform=%22translate(66 72) rotate(-10) scale(0.9) translate(-32 -32)%22/%3E%3Cuse href=%22%23sparkle%22 transform=%22translate(34 128) rotate(0) scale(0.38) translate(-32 -32)%22 opacity=%220.8%22/%3E%3Cuse href=%22%23sparkle%22 transform=%22translate(200 22) rotate(0) scale(0.32) translate(-32 -32)%22 opacity=%220.7%22/%3E%3Cuse href=%22%23dot%22 transform=%22translate(340 32) rotate(0) scale(0.3) translate(-32 -32)%22 opacity=%220.6%22/%3E%3Cuse href=%22%23ring%22 transform=%22translate(200 240) rotate(0) scale(0.44) translate(-32 -32)%22 opacity=%220.55%22/%3E%3C/svg%3E");
+    --decor-tile-settings: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3C/defs%3E%3Cg stroke-width=%223%22 transform=%22translate(50.25 50.25) rotate(15) scale(1) translate(-50 -50)%22%3E%3Cpath fill=%22%23000%22 fill-opacity=%22.18%22 d=%22M42.36 21.51L43.56 11.53A39 39 0 0 1 56.44 11.53L57.64 21.51A29.5 29.5 0 0 1 64.75 24.45L72.65 18.25A39 39 0 0 1 81.75 27.35L75.55 35.25A29.5 29.5 0 0 1 78.49 42.36L88.47 43.56A39 39 0 0 1 88.47 56.44L78.49 57.64A29.5 29.5 0 0 1 75.55 64.75L81.75 72.65A39 39 0 0 1 72.65 81.75L64.75 75.55A29.5 29.5 0 0 1 57.64 78.49L56.44 88.47A39 39 0 0 1 43.56 88.47L42.36 78.49A29.5 29.5 0 0 1 35.25 75.55L27.35 81.75A39 39 0 0 1 18.25 72.65L24.45 64.75A29.5 29.5 0 0 1 21.51 57.64L11.53 56.44A39 39 0 0 1 11.53 43.56L21.51 42.36A29.5 29.5 0 0 1 24.45 35.25L18.25 27.35A39 39 0 0 1 27.35 18.25L35.25 24.45A29.5 29.5 0 0 1 42.36 21.51Z%22/%3E%3Ccircle cx=%2250%22 cy=%2250%22 r=%2212.5%22/%3E%3C/g%3E%3C/svg%3E");
+    --decor-tile-support: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3C/defs%3E%3Cg stroke-width=%223%22 transform=%22translate(52.75 50.25) rotate(-12) scale(0.96) translate(-50 -50)%22%3E%3Cpath fill=%22%23000%22 fill-opacity=%22.18%22 d=%22M50 11L82 22.5V47C82 68 69 81.5 50 89C31 81.5 18 68 18 47V22.5Z%22/%3E%3Cpath d=%22M36 50L46 60L65 40%22/%3E%3C/g%3E%3C/svg%3E");
+    --decor-tile-bug: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3C/defs%3E%3Cg stroke-width=%223%22 transform=%22translate(54.5 48.75) rotate(24) scale(0.94) translate(-50 -50)%22%3E%3Cellipse fill=%22%23000%22 fill-opacity=%22.18%22 cx=%2250%22 cy=%2261%22 rx=%2220%22 ry=%2226%22/%3E%3Cpath fill=%22%23000%22 fill-opacity=%22.18%22 d=%22M35 31C35 22 41.5 16.5 50 16.5S65 22 65 31Z%22/%3E%3Cpath d=%22M50 35V87M41 19.5L35 11M59 19.5L65 11M32.5 49L18 40M30 62H14M33.5 76L20 86M67.5 49L82 40M70 62H86M66.5 76L80 86%22/%3E%3C/g%3E%3C/svg%3E");
+    --decor-tile-addons: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3C/defs%3E%3Cg stroke-width=%223%22 transform=%22translate(50.25 46) rotate(-16) scale(0.92) translate(-50 -50)%22%3E%3Cpath fill=%22%23000%22 fill-opacity=%22.18%22 d=%22M16 38Q16 32 22 32H36C38 29.5 33 28 33 23.5C33 18.5 37 15 42 15S51 18.5 51 23.5C51 28 46 29.5 48 32H62Q68 32 68 38V52C70.5 54 72 49 76.5 49C81.5 49 85 53 85 58S81.5 67 76.5 67C72 67 70.5 62 68 64V78Q68 84 62 84H48C46 81.5 51 80 51 75.5C51 70.5 47 67 42 67S33 70.5 33 75.5C33 80 38 81.5 36 84H22Q16 84 16 78Z%22/%3E%3C/g%3E%3C/svg%3E");
+    --decor-tile-coins: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3C/defs%3E%3Cg stroke-width=%223%22 transform=%22translate(50.25 50.25) rotate(-18) scale(1) translate(-50 -50)%22%3E%3Ccircle fill=%22%23000%22 fill-opacity=%22.18%22 cx=%2250%22 cy=%2250%22 r=%2239%22/%3E%3Ccircle cx=%2250%22 cy=%2250%22 r=%2229%22/%3E%3Cpath d=%22M40 37H60L40 63H60M43 50H57%22/%3E%3C/g%3E%3C/svg%3E");
+    --decor-tile-gift: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3C/defs%3E%3Cg stroke-width=%223%22 transform=%22translate(51.75 48) rotate(-11) scale(0.92) translate(-50 -50)%22%3E%3Cpath fill=%22%23000%22 fill-opacity=%22.18%22 d=%22M22 45H78V81Q78 87 72 87H28Q22 87 22 81Z%22/%3E%3Crect fill=%22%23000%22 fill-opacity=%22.18%22 x=%2215%22 y=%2231%22 width=%2270%22 height=%2214%22 rx=%224%22/%3E%3Cpath d=%22M50 31V87M50 31C40 31 32 27.5 33 21C34 15 42 14 46 19C49 23 50 27 50 31C50 27 51 23 54 19C58 14 66 15 67 21C68 27.5 60 31 50 31%22/%3E%3C/g%3E%3C/svg%3E");
+    --decor-tile-star: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3C/defs%3E%3Cg stroke-width=%223%22 transform=%22translate(48 48) rotate(14) scale(0.96) translate(-50 -50)%22%3E%3Cpath fill=%22%23000%22 fill-opacity=%22.18%22 d=%22M50.00 12.50L61.17 38.13L88.99 40.83L68.07 59.37L74.10 86.67L50.00 72.50L25.90 86.67L31.93 59.37L11.01 40.83L38.83 38.13Z%22/%3E%3C/g%3E%3C/svg%3E");
+    --decor-tile-bell: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3C/defs%3E%3Cg stroke-width=%223%22 transform=%22translate(55.5 49.75) rotate(17) scale(0.93) translate(-50 -50)%22%3E%3Cpath fill=%22%23000%22 fill-opacity=%22.18%22 d=%22M20 73C25 69 27 64 27 58V45C27 31.5 37 21 50 21S73 31.5 73 45V58C73 64 75 69 80 73Z%22/%3E%3Cpath d=%22M43.5 21.5C43.5 10.5 56.5 10.5 56.5 21.5M41 81C43 86 46 88 50 88S57 86 59 81%22/%3E%3C/g%3E%3C/svg%3E");
+    --decor-tile-megaphone: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3C/defs%3E%3Cg stroke-width=%223%22 transform=%22translate(51.25 50) rotate(-15) scale(0.94) translate(-50 -50)%22%3E%3Cpath fill=%22%23000%22 fill-opacity=%22.18%22 d=%22M14 40H31L67 20V72L31 56H14Q11 56 11 52V44Q11 40 14 40Z%22/%3E%3Cpath d=%22M20 56L26 79H37L32 56M75 36C80 40 80 52 75 56M82 28C91 37 91 55 82 64%22/%3E%3C/g%3E%3C/svg%3E");
+    --decor-tile-heart: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3C/defs%3E%3Cg stroke-width=%223%22 transform=%22translate(52.75 52) rotate(-13) scale(0.96) translate(-50 -50)%22%3E%3Cpath fill=%22%23000%22 fill-opacity=%22.18%22 d=%22M50 83C24 66 13 52 13 38C13 26 22 18 33 18C41 18 47 23 50 29C53 23 59 18 67 18C78 18 87 26 87 38C87 52 76 66 50 83Z%22/%3E%3C/g%3E%3C/svg%3E");
+    --decor-tile-clock: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3C/defs%3E%3Cg stroke-width=%223%22 transform=%22translate(50 50) rotate(-14) scale(0.97) translate(-50 -50)%22%3E%3Ccircle fill=%22%23000%22 fill-opacity=%22.18%22 cx=%2250%22 cy=%2250%22 r=%2239%22/%3E%3Cpath d=%22M50 27V50L66 60%22/%3E%3C/g%3E%3C/svg%3E");
+    --decor-tile-chats: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3C/defs%3E%3Cg stroke-width=%223%22 transform=%22translate(50 50) rotate(12) scale(0.95) translate(-50 -50)%22%3E%3Cpath fill=%22%23000%22 fill-opacity=%22.18%22 d=%22M20 21H80Q88 21 88 29V61Q88 69 80 69H46L28 84V69H20Q12 69 12 61V29Q12 21 20 21Z%22/%3E%3Cpath stroke-width=%228%22 d=%22M33 45h.1M50 45h.1M67 45h.1%22/%3E%3C/g%3E%3C/svg%3E");
+    --decor-tile-rocket: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%222%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cstyle%3E%2A%7Bvector-effect:non-scaling-stroke%7D.f%7Bfill:%23000%3Bstroke:none%7D%3C/style%3E%3Cdefs%3E%3C/defs%3E%3Cg stroke-width=%223%22 transform=%22translate(57 47.25) rotate(36) scale(0.94) translate(-50 -50)%22%3E%3Cpath fill=%22%23000%22 fill-opacity=%22.18%22 d=%22M50 11C62 21 66 35 66 49V67H34V49C34 35 38 21 50 11Z%22/%3E%3Ccircle cx=%2250%22 cy=%2240%22 r=%228.5%22/%3E%3Cpath d=%22M34 49L21 64V76L34 67M66 49L79 64V76L66 67M42 75C42 82 46 86 50 90C54 86 58 82 58 75%22/%3E%3C/g%3E%3C/svg%3E");
 }
 /* @generated decor:end */
 
@@ -14550,7 +14667,7 @@ body[data-design-mode="focus"] .auth-showcase-brand {
     font-size: clamp(30px, 3.2vw, 44px);
     font-weight: 800;
     line-height: 1;
-    letter-spacing: -.035em;
+    letter-spacing: calc(var(--track, 1) * -.035em);
 }
 
 body[data-design-mode="focus"] .auth-art {
@@ -14691,7 +14808,7 @@ body[data-design-mode="focus"] .auth-card h1 {
     font-size: clamp(34px, 3.3vw, 48px);
     font-weight: 800;
     line-height: 1.05;
-    letter-spacing: -.03em;
+    letter-spacing: calc(var(--track, 1) * -.03em);
 }
 
 body[data-design-mode="focus"] .auth-card p {
@@ -16854,7 +16971,7 @@ body[data-design-mode] .addon-dialog .btn-flat {
     font-size: 18px;
     font-weight: 700;
     line-height: 1.2;
-    letter-spacing: -.01em;
+    letter-spacing: calc(var(--track, 1) * -.01em);
     overflow-wrap: anywhere;
 }
 
@@ -17180,7 +17297,7 @@ body[data-design-mode] .addon-dialog .btn-flat {
     color: var(--text);
     font-size: 20px;
     font-weight: 800;
-    letter-spacing: -.01em;
+    letter-spacing: calc(var(--track, 1) * -.01em);
     line-height: 1.2;
 }
 
@@ -17875,7 +17992,7 @@ body[data-design-mode="focus"] .zc-card-title {
 
 body[data-design-mode="focus"] .zc-card-value {
     font-weight: 700;
-    letter-spacing: -.02em;
+    letter-spacing: calc(var(--track, 1) * -.02em);
 }
 
 body[data-design-mode="focus"] .zc-card-unit {
@@ -20076,7 +20193,7 @@ body .voice-panel.has-stage .voice-call-expanded-grid .voice-tiles {
 .voice-picker-title {
     font-size: 17px;
     font-weight: 700;
-    letter-spacing: -.005em;
+    letter-spacing: calc(var(--track, 1) * -.005em);
 }
 
 .voice-picker-close {
@@ -20854,7 +20971,7 @@ body[data-design-mode="focus"] .auth-fail-server {
 .hub-action-text strong {
     font-size: 19px;
     font-weight: 800;
-    letter-spacing: -.01em;
+    letter-spacing: calc(var(--track, 1) * -.01em);
     line-height: 1.15;
 }
 
@@ -20887,32 +21004,6 @@ body[data-design-mode="focus"] .auth-fail-server {
     color: rgba(var(--accent-fg-rgb));
     opacity: 1;
     transform: translateX(3px);
-}
-
-body[data-design-mode="focus"] .hub-action-art {
-    display: block;
-    flex: none;
-    width: 128px;
-    height: 80px;
-    margin-right: -14px;
-    background: rgb(var(--ink-rgb));
-    opacity: .3;
-    -webkit-mask: var(--decor) center / contain no-repeat;
-    mask: var(--decor) center / contain no-repeat;
-    transition: opacity .15s var(--ease-out);
-}
-
-body[data-design-mode="focus"] .hub-action:hover .hub-action-art,
-body[data-design-mode="focus"] .hub-action:focus-visible:where([data-kbd-focus] *) .hub-action-art {
-    opacity: .5;
-}
-
-.hub-action-art--settings { --decor: var(--decor-hub-settings); }
-.hub-action-art--addons { --decor: var(--decor-hub-addons); }
-.hub-action-art--coins { --decor: var(--decor-hub-coins); }
-
-body[data-decor-art="off"] .hub-action-art {
-    display: none !important;
 }
 
 .hub-update {
@@ -20975,11 +21066,6 @@ body[data-decor-art="off"] .hub-action-art {
         padding: 0 14px 0 20px;
     }
 
-    body[data-design-mode="focus"] .hub-action-art {
-        width: 104px;
-        height: 65px;
-    }
-
     .hub-action-text strong {
         font-size: 18px;
     }
@@ -20989,11 +21075,6 @@ body[data-decor-art="off"] .hub-action-art {
     .hub-action {
         gap: 8px;
         padding: 0 14px 0 18px;
-    }
-
-    body[data-design-mode="focus"] .hub-action-art {
-        width: 76px;
-        height: 48px;
     }
 
     .hub-action-go {
@@ -21006,60 +21087,9 @@ body[data-decor-art="off"] .hub-action-art {
 }
 
 @media (prefers-reduced-motion: reduce) {
-    body[data-design-mode="focus"] .hub-action-art,
     .hub-action-go {
         transition: none;
     }
-}
-
-/* ── Быстрый запуск аддонов на главной хаба (#hubQuick) ────────────────────
-   Те же плашки, что у разделов; автор аддона может задать фон —
-   manifest.background, картинка от левого до правого края плашки. Затемнение
-   слева держит читаемым текст на любой картинке. */
-.hub-actions[hidden] {
-    display: none;
-}
-
-.hub-actions--addons {
-    margin-top: 12px;
-}
-
-.hub-action--addon {
-    position: relative;
-    isolation: isolate;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-}
-
-.hub-action--addon:disabled {
-    cursor: progress;
-    opacity: .7;
-}
-
-.hub-action--addon.has-bg::before {
-    content: "";
-    position: absolute;
-    inset: 0;
-    z-index: -1;
-    background:
-        linear-gradient(90deg, rgba(var(--deep-rgb),.88) 0%, rgba(var(--deep-rgb),.58) 52%, rgba(var(--deep-rgb),.18) 100%),
-        var(--addon-bg) center / cover no-repeat;
-    transition: filter .15s var(--ease-out);
-}
-
-.hub-action--addon.has-bg:hover::before,
-.hub-action--addon.has-bg:focus-visible:where([data-kbd-focus] *)::before {
-    filter: brightness(1.15);
-}
-
-.hub-action--addon.has-bg .hub-action-text span {
-    opacity: .82;
-}
-
-.hub-action--addon .hub-action-text strong {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px;
 }
 
 /* Описание аддона пишет разработчик — длинное не должно ни слипаться с краем плашки
@@ -21074,6 +21104,741 @@ body[data-decor-art="off"] .hub-action-art {
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 2;
     overflow: hidden;
+}
+
+/* ════════════════════════════════════════════════════════════════════════
+   ХАБ: плитки-виджеты (#hubGrid → .hub-bento > .hub-tile).
+   Ячейка квадратная (сторона = ширина колонки), плитки занимают 1×1, 1×2,
+   2×1 или 2×2 и в сумме всегда дают прямоугольник: порядок и
+   размеры выбирает человек, дыры закрывает hubPack() в hub_tiles.js. Скругление одно на все
+   размеры (слой «ФОРМА И ПОВЕРХНОСТЬ КНОПОК»). Что видно на плитке, решает
+   её собственный размер (container query):
+     • обе стороны ≤ 260 px — только картинка и фон;
+     • хотя бы одна длиннее — ещё название и живая строка;
+     • шире 260 px — ещё описание.
+   ════════════════════════════════════════════════════════════════════════ */
+
+.hub-widgets {
+    position: relative; /* здесь доигрывают уходящие плитки */
+    container-type: inline-size;
+}
+
+/* Шапка и сетка — одной ширины; на широком окне плитки не разрастаются. */
+#viewHub .hub-view > :is(.hub-hero, .hub-pane[data-hub-pane="overview"]) {
+    width: 100%;
+    max-width: 760px;
+    margin-inline: auto;
+}
+
+.hub-bento {
+    --hb-cols: 2;
+    --hb-gap: 12px;
+    --hb-cell: calc((100cqw - (var(--hb-cols) - 1) * var(--hb-gap)) / var(--hb-cols));
+    display: grid;
+    grid-template-columns: repeat(var(--hb-cols), minmax(0, 1fr));
+    grid-auto-rows: var(--hb-cell);
+    gap: var(--hb-gap);
+}
+
+.hub-update + .hub-tools,
+.hub-bento + .hub-bento {
+    margin-top: 12px;
+}
+
+/* Событие — большой квадрат на всю ширину; нет события — нет и ряда. */
+.hub-bento--event {
+    grid-auto-rows: calc(var(--hb-cell) * 2 + var(--hb-gap));
+}
+
+.hub-bento--event > .hub-tile {
+    grid-column: 1 / -1;
+}
+
+.hub-bento--main {
+    position: relative;
+}
+
+/* Число колонок (--hb-cols) ставит renderHub — оно же нужно раскладчику. */
+@container (min-width: 480px) {
+    .hub-bento--event { grid-auto-rows: calc(var(--hb-cell) * 1.5); }
+}
+
+.hub-tile {
+    position: relative;
+    isolation: isolate;
+    min-width: 0;
+    min-height: 0;
+    padding: 0;
+    overflow: hidden;
+    border: 0;
+    background: var(--f-fill, rgba(var(--ink-rgb),.065));
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: background .15s var(--ease-out), transform .12s var(--ease-out);
+}
+
+.hub-tile:hover {
+    background: var(--f-fill-hover, rgba(var(--ink-rgb),.095));
+}
+
+.hub-tile:active:not(:disabled) {
+    transform: scale(.985);
+}
+
+.hub-tile:disabled {
+    cursor: progress;
+    opacity: .7;
+}
+
+.hub-tile:focus-visible:where([data-kbd-focus] *) {
+    outline: 0;
+    box-shadow: 0 0 0 3px rgba(var(--accent-rgb),calc(.22 * var(--glow-k)));
+}
+
+.hub-tile-in {
+    position: absolute;
+    inset: 0;
+    display: block;
+    container-type: size;
+}
+
+.hub-tile-art,
+.hub-tile-pic {
+    position: absolute;
+    inset: 12%;
+}
+
+.hub-tile-art {
+    background: rgb(var(--ink-rgb));
+    opacity: .46;
+    -webkit-mask: var(--decor) center / contain no-repeat;
+    mask: var(--decor) center / contain no-repeat;
+    transition: opacity .15s var(--ease-out);
+}
+
+.hub-tile-art[data-icon="settings"] { --decor: var(--decor-tile-settings); }
+.hub-tile-art[data-icon="addons"] { --decor: var(--decor-tile-addons); }
+.hub-tile-art[data-icon="coins"] { --decor: var(--decor-tile-coins); }
+.hub-tile-art[data-icon="support"] { --decor: var(--decor-tile-support); }
+.hub-tile-art[data-icon="bug"] { --decor: var(--decor-tile-bug); }
+.hub-tile-art[data-icon="gift"] { --decor: var(--decor-tile-gift); }
+.hub-tile-art[data-icon="star"] { --decor: var(--decor-tile-star); }
+.hub-tile-art[data-icon="bell"] { --decor: var(--decor-tile-bell); }
+.hub-tile-art[data-icon="megaphone"] { --decor: var(--decor-tile-megaphone); }
+.hub-tile-art[data-icon="heart"] { --decor: var(--decor-tile-heart); }
+.hub-tile-art[data-icon="rocket"] { --decor: var(--decor-tile-rocket); }
+.hub-tile-art[data-icon="clock"] { --decor: var(--decor-tile-clock); }
+.hub-tile-art[data-icon="chats"] { --decor: var(--decor-tile-chats); }
+
+/* Своя картинка с сервера: размеры по боксу, а не по натуральной величине. */
+.hub-tile-pic {
+    width: auto;
+    height: auto;
+    max-width: none;
+    object-fit: contain;
+}
+
+button.hub-tile:hover .hub-tile-art {
+    opacity: .66;
+}
+
+div.hub-tile {
+    cursor: default;
+}
+
+div.hub-tile:hover {
+    background: var(--f-fill, rgba(var(--ink-rgb),.065));
+}
+
+div.hub-tile:active {
+    transform: none;
+}
+
+.hub-tile-value,
+.hub-tile-text {
+    position: absolute;
+    display: none;
+}
+
+.hub-tile-value {
+    top: 16px;
+    left: 20px;
+    right: 16px;
+    overflow: hidden;
+    font-size: clamp(24px, 11cqw, 40px);
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: calc(var(--track, 1) * -.02em);
+    line-height: 1.15;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.hub-tile-text {
+    left: 18px;
+    right: 14px;
+    bottom: 16px;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.hub-tile-text strong {
+    font-size: clamp(14px, 12.5cqw, 19px);
+    font-weight: 800;
+    letter-spacing: calc(var(--track, 1) * -.01em);
+    line-height: 1.18;
+    overflow-wrap: anywhere;
+}
+
+.hub-tile-text em {
+    font-size: 12.5px;
+    font-style: normal;
+    font-weight: 600;
+    line-height: 1.35;
+    opacity: .72;
+}
+
+.hub-tile-text em.is-warn {
+    color: var(--warn-fg);
+    opacity: 1;
+}
+
+.hub-tile-text span {
+    display: none;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    font-size: 13px;
+    line-height: 1.4;
+    opacity: .62;
+}
+
+/* Баланс виден на любом размере: на малой плитке — под значком. */
+.hub-tile.has-value .hub-tile-art,
+.hub-tile.has-value .hub-tile-pic {
+    inset: 8% 14% 28%;
+}
+
+.hub-tile.has-value .hub-tile-value {
+    display: block;
+    top: auto;
+    right: 10px;
+    bottom: 12%;
+    left: 10px;
+    font-size: clamp(17px, 13cqw, 30px);
+    text-align: center;
+}
+
+/* Название и живые данные — когда хоть одна сторона длиннее ячейки. */
+@container (min-width: 261px) or (min-height: 261px) {
+    .hub-tile-text { display: flex; }
+    .hub-tile-art,
+    .hub-tile-pic,
+    .hub-tile.has-value .hub-tile-art,
+    .hub-tile.has-value .hub-tile-pic { inset: 14px 8% 38%; }
+    .hub-tile.has-value .hub-tile-value {
+        display: block;
+        top: 16px;
+        bottom: auto;
+        left: 20px;
+        text-align: left;
+    }
+}
+
+@container (min-width: 261px) {
+    .hub-tile-text span { display: -webkit-box; }
+}
+
+/* Высокая узкая: значок во всю ширину, под ним название, состояние и описание —
+   вдвое большей плитке есть что сказать, иначе посередине пусто. */
+@container (max-width: 260.98px) and (min-height: 261px) {
+    .hub-tile-art,
+    .hub-tile-pic,
+    .hub-tile.has-value .hub-tile-art,
+    .hub-tile.has-value .hub-tile-pic { inset: 0 0 36%; }
+    .hub-tile-text strong { font-size: clamp(16px, 12cqw, 22px); }
+    .hub-tile-text em { font-size: 14px; }
+    .hub-tile-text span {
+        display: -webkit-box;
+        -webkit-line-clamp: 4;
+        font-size: 14px;
+    }
+}
+
+@container (max-width: 260.98px) and (min-height: 261px) {
+    .hub-tile.has-value .hub-tile-art,
+    .hub-tile.has-value .hub-tile-pic { inset: 56px 0 36%; }
+}
+
+@container (max-width: 159.98px) and (min-height: 261px) {
+    .hub-tile-text span { -webkit-line-clamp: 3; font-size: 13px; }
+}
+
+/* Широкая низкая: картинка справа, текст слева. */
+@container (min-width: 261px) and (max-height: 260.98px) {
+    .hub-tile-art,
+    .hub-tile-pic,
+    .hub-tile.has-value .hub-tile-art,
+    .hub-tile.has-value .hub-tile-pic { inset: 12px 10px 12px 52%; }
+    .hub-tile-text,
+    .hub-tile.has-value .hub-tile-value { right: 46%; }
+}
+
+/* Большая. */
+@container (min-width: 261px) and (min-height: 261px) {
+    .hub-tile-art,
+    .hub-tile-pic,
+    .hub-tile.has-value .hub-tile-art,
+    .hub-tile.has-value .hub-tile-pic { inset: 8% 10% 32%; }
+    .hub-tile.has-value .hub-tile-art,
+    .hub-tile.has-value .hub-tile-pic { inset: 64px 10% 32%; }
+    .hub-tile-text { left: 22px; bottom: 20px; }
+    .hub-tile-text strong { font-size: 24px; }
+}
+
+/* Сплошной акцент — только у события без своей обложки. */
+.hub-tile--event:not(.has-bg),
+.hub-tile--event:not(.has-bg):hover {
+    background: var(--lime);
+    box-shadow: inset 0 0 0 1px var(--accent-edge, transparent);
+    color: var(--on-accent);
+}
+
+button.hub-tile--event:not(.has-bg):hover {
+    filter: brightness(1.05);
+}
+
+.hub-tile--event:not(.has-bg) .hub-tile-art,
+button.hub-tile--event:not(.has-bg):hover .hub-tile-art {
+    background: var(--on-accent);
+    opacity: .7;
+}
+
+.hub-tile--event em {
+    opacity: .85;
+}
+
+/* Обложка: картинка сервера или manifest.background аддона (--tile-bg). */
+.hub-tile.has-bg .hub-tile-in::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: var(--tile-bg) center / cover no-repeat;
+    transition: filter .15s var(--ease-out);
+}
+
+button.hub-tile.has-bg:hover .hub-tile-in::before {
+    filter: brightness(1.12);
+}
+
+@container (min-width: 261px) or (min-height: 261px) {
+    .hub-tile.has-bg .hub-tile-in::before {
+        background:
+            linear-gradient(0deg, rgba(var(--deep-rgb),.9) 0%, rgba(var(--deep-rgb),.6) 45%, rgba(var(--deep-rgb),.08) 100%),
+            var(--tile-bg) center / cover no-repeat;
+    }
+}
+
+/* На обложке встроенный значок не нужен — картинкой служит сама обложка. */
+.hub-tile.has-bg .hub-tile-art {
+    display: none;
+}
+
+/* Значок аддона и аватар — такая же «картинка» плитки, как рисованный значок:
+   растут вместе с ней, чтобы высокая и широкая не пустовали. */
+#viewHub .hub-tile :is(.hub-addon-icon, .hub-tile-avatar) {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 46cqmin;
+    height: 46cqmin;
+    border: 0;
+    border-radius: 28%;
+    font-size: 19cqmin;
+    transform: translate(-50%, -50%);
+}
+
+#viewHub .hub-tile .hub-addon-icon {
+    background: var(--f-fill-strong, rgba(var(--ink-rgb),.11));
+}
+
+@container (max-width: 260.98px) and (min-height: 261px) {
+    #viewHub .hub-tile :is(.hub-addon-icon, .hub-tile-avatar) {
+        top: 32%;
+        width: 66cqw;
+        height: 66cqw;
+        font-size: 27cqw;
+    }
+}
+
+@container (min-width: 261px) and (max-height: 260.98px) {
+    #viewHub .hub-tile :is(.hub-addon-icon, .hub-tile-avatar) {
+        left: 75%;
+        width: 66cqh;
+        height: 66cqh;
+        font-size: 27cqh;
+    }
+}
+
+@container (min-width: 261px) and (min-height: 261px) {
+    #viewHub .hub-tile :is(.hub-addon-icon, .hub-tile-avatar) {
+        top: 34%;
+        width: 46cqmin;
+        height: 46cqmin;
+        font-size: 19cqmin;
+    }
+}
+
+/* Есть обложка — картинкой служит она, значок уходит в угол. */
+@container (min-width: 261px) or (min-height: 261px) {
+    #viewHub .hub-tile.has-bg .hub-addon-icon {
+        top: 18px;
+        left: 18px;
+        width: 56px;
+        height: 56px;
+        font-size: 24px;
+        transform: none;
+    }
+}
+
+.hub-tile-running {
+    position: absolute;
+    top: 14px;
+    right: 14px;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--lime);
+    box-shadow: 0 0 0 1px var(--accent-edge, transparent);
+}
+
+/* Тумблер «Иллюстрации» выключен — малая плитка без картинки подписана. */
+body[data-decor-art="off"] .hub-tile-art {
+    display: none;
+}
+
+body[data-decor-art="off"] .hub-tile-text {
+    display: flex;
+}
+
+/* Без картинок название занимает низ — баланс уходит наверх. */
+body[data-decor-art="off"] .hub-tile.has-value .hub-tile-value {
+    top: 16px;
+    bottom: auto;
+    left: 20px;
+    text-align: left;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .hub-tile,
+    .hub-tile-art,
+    .hub-tile.has-bg .hub-tile-in::before {
+        transition: none;
+    }
+
+    .hub-tile:active:not(:disabled) {
+        transform: none;
+    }
+}
+
+/* ---- Правка панели: перенос, размер, убрать, добавить ---- */
+
+.hub-tools {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+
+.hub-tools-note {
+    flex: 1;
+    min-width: 0;
+    font-size: 12.5px;
+    line-height: 1.35;
+    opacity: .6;
+}
+
+.hub-tool {
+    flex: none;
+    height: 36px;
+    padding: 0 16px;
+    border: 0;
+    border-radius: 12px;
+    background: var(--f-fill, rgba(var(--ink-rgb),.065));
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+}
+
+.hub-tool:hover {
+    background: var(--f-fill-hover, rgba(var(--ink-rgb),.095));
+}
+
+.hub-tool.is-primary {
+    background: var(--lime);
+    box-shadow: inset 0 0 0 1px var(--accent-edge, transparent);
+    color: var(--on-accent);
+}
+
+.hub-tool.is-primary:hover {
+    filter: brightness(1.05);
+}
+
+.hub-bento.is-editing .hub-tile {
+    cursor: grab;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+/* Поднятая плитка — непрозрачная: под ней ездят соседи. */
+.hub-bento.is-editing .hub-tile:is(.is-dragging, .is-resizing) {
+    z-index: 5;
+    background: rgb(var(--surface-rgb));
+    box-shadow: inset 0 0 0 999px rgba(var(--ink-rgb),.1), 0 14px 34px rgba(var(--deep-rgb),.45);
+    cursor: grabbing;
+    transition: none;
+}
+
+
+/* В правке у всех размеров одна компоновка: значок, имя, уголок. */
+.hub-bento.is-editing .hub-tile .hub-tile-art,
+.hub-bento.is-editing .hub-tile .hub-tile-pic {
+    inset: 42px 12% 58px;
+}
+
+.hub-bento.is-editing .hub-tile .hub-tile-value,
+.hub-bento.is-editing .hub-tile .hub-tile-running,
+.hub-bento.is-editing .hub-tile .hub-tile-text :is(em, span) {
+    display: none;
+}
+
+.hub-bento.is-editing .hub-tile .hub-tile-text {
+    display: flex;
+    right: 8px;
+    bottom: 34px;
+    left: 8px;
+    text-align: center;
+}
+
+.hub-bento.is-editing .hub-tile .hub-tile-text strong {
+    overflow: hidden;
+    font-size: 13.5px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+#viewHub .hub-bento.is-editing .hub-tile.hub-tile :is(.hub-addon-icon, .hub-tile-avatar) {
+    top: calc(50% - 12px);
+    left: 50%;
+    width: 36cqmin;
+    height: 36cqmin;
+    font-size: 16cqmin;
+    transform: translate(-50%, -50%);
+}
+
+.hub-edit-remove,
+.hub-edit-grip {
+    position: absolute;
+    top: 10px;
+    z-index: 2;
+    width: 30px;
+    height: 30px;
+    border-radius: 10px;
+    background: var(--f-fill-strong, rgba(var(--ink-rgb),.11));
+}
+
+.hub-edit-remove {
+    right: 10px;
+    padding: 0;
+    border: 0;
+    color: var(--text);
+    cursor: pointer;
+}
+
+.hub-edit-remove::before,
+.hub-edit-remove::after {
+    content: "";
+    position: absolute;
+    top: 14px;
+    left: 9px;
+    width: 12px;
+    height: 2px;
+    border-radius: 1px;
+    background: currentColor;
+    transform: rotate(45deg);
+}
+
+.hub-edit-remove::after {
+    transform: rotate(-45deg);
+}
+
+.hub-edit-remove:hover {
+    background: rgba(var(--ink-rgb),.2);
+}
+
+/* Ручка переноса: пальцем тащить за неё, мышью — за любое место плитки. */
+.hub-edit-grip {
+    left: 10px;
+    touch-action: none;
+}
+
+.hub-edit-grip::before {
+    content: "";
+    position: absolute;
+    top: 9px;
+    left: 9px;
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: currentColor;
+    box-shadow: 8px 0 0 currentColor, 0 8px 0 currentColor, 8px 8px 0 currentColor;
+    opacity: .6;
+}
+
+/* Уголок: за него меняют размер. Дуга повторяет скругление плитки. */
+.hub-edit-resize {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    z-index: 2;
+    width: 44px;
+    height: 44px;
+    cursor: nwse-resize;
+    touch-action: none;
+}
+
+.hub-edit-resize::before {
+    content: "";
+    position: absolute;
+    right: 9px;
+    bottom: 9px;
+    width: 18px;
+    height: 18px;
+    border: solid currentColor;
+    border-width: 0 4px 4px 0;
+    border-bottom-right-radius: 16px;
+    opacity: .55;
+    transition: opacity .15s var(--ease-out);
+}
+
+.hub-edit-resize:hover::before,
+.hub-tile.is-resizing .hub-edit-resize::before {
+    opacity: 1;
+}
+
+.hub-tile.is-mirrored .hub-edit-resize {
+    right: auto;
+    left: 0;
+    cursor: nesw-resize;
+}
+
+.hub-tile.is-mirrored .hub-edit-resize::before {
+    right: auto;
+    left: 9px;
+    border-width: 0 0 4px 4px;
+    border-bottom-right-radius: 0;
+    border-bottom-left-radius: 16px;
+}
+
+.hub-gallery {
+    margin-top: 20px;
+}
+
+.hub-gallery h3 {
+    margin: 0 0 10px;
+    font-size: 13px;
+    font-weight: 700;
+    opacity: .6;
+}
+
+.hub-gallery-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 8px;
+}
+
+.hub-add {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    height: 52px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 16px;
+    background: var(--f-fill, rgba(var(--ink-rgb),.065));
+    color: var(--text);
+    font: inherit;
+    font-size: 13.5px;
+    font-weight: 700;
+    text-align: left;
+    cursor: pointer;
+}
+
+.hub-add:hover {
+    background: var(--f-fill-hover, rgba(var(--ink-rgb),.095));
+}
+
+.hub-add > span:last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.hub-add-art {
+    position: relative;
+    flex: none;
+    width: 30px;
+    height: 30px;
+}
+
+.hub-add-art .hub-tile-art {
+    inset: 0;
+    opacity: .75;
+}
+
+#viewHub .hub-add-art :is(.hub-addon-icon, .hub-tile-avatar) {
+    position: static;
+    width: 30px;
+    height: 30px;
+    font-size: 13px;
+}
+
+.hub-ghost {
+    position: absolute !important;
+    z-index: 1;
+    grid-area: auto !important;
+    margin: 0 !important;
+    pointer-events: none;
+}
+
+/* Аватар на плитке «Мой профиль». */
+.hub-tile-avatar {
+    display: block;
+    overflow: hidden;
+    border-radius: 28%;
+}
+
+.hub-tile-avatar > * {
+    display: grid;
+    place-items: center;
+    width: 100%;
+    height: 100%;
+    border-radius: inherit;
+    object-fit: cover;
+}
+
+/* Буква растёт с плиткой и читается на ровной заливке в обеих темах. */
+#viewHub .hub-tile-avatar > .avatar-fallback {
+    background: var(--f-fill-strong, rgba(var(--ink-rgb),.11));
+    color: var(--text);
+    font-size: inherit;
+    font-weight: 800;
 }
 
 /* Хаб без переключателя вкладок: из «Аддонов» и «Подписи» назад — «Назад в хаб». */
@@ -21545,7 +22310,7 @@ body[data-decor-art="off"] .hub-action-art {
     margin: 2px 0 6px;
     font-size: 24px;
     font-weight: 800;
-    letter-spacing: -.015em;
+    letter-spacing: calc(var(--track, 1) * -.015em);
     line-height: 1.15;
 }
 
@@ -22636,7 +23401,8 @@ body[data-design-mode="focus"] .voice-btn .call-ctrl-icon,
    далеко от последней строки. Прижимаем к низу пузыря; для широкого (на всю
    ширину колонки) в поле справа не помещается — тогда время уходит под пузырь. */
 @media (min-width: 761px) {
-    .msg-time { top: auto; bottom: 4px; transform: none; }
+    /* 11px — базовая линия цифр совпадает с последней строкой пузыря (замер). */
+    .msg-time { top: auto; bottom: 11px; transform: none; }
 }
 
 /* Десктоп: нативная полоса ленты скрыта, вместо неё .chat-scroll-thumb
@@ -22960,6 +23726,11 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
     html body .sidebar {
         bottom: var(--kbd-inset, 0px);
     }
+    /* Припаркованный список уведён вниз на 115% СВОЕЙ высоты: с клавиатурой высота меньше экрана,
+       и сдвига не хватает — список торчал под полем ввода, за клавиатурой и в зазорах над ней. */
+    html body.kbd-open .sidebar.is-parked {
+        visibility: hidden;
+    }
 
     /* Клавиатура на экране: нижний безопасный отступ (жестовая полоска) закрыт
        ею и превращается в пустую полосу под полем ввода. */
@@ -23044,9 +23815,6 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
         padding: calc(var(--m-safe-top) + 6px) 8px 6px;
         gap: 6px;
         min-height: calc(var(--m-safe-top) + 56px);
-    }
-    html body.ws-offline[data-design-mode] #viewChat .chat-hdr {
-        padding-top: calc(var(--m-safe-top) + var(--m-net-h) + 6px);
     }
     html body[data-design-mode] .chat-back-btn,
     html body[data-design-mode] #viewChat .chat-hdr-actions .server-settings-btn,
@@ -23253,8 +24021,9 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
     html body[data-design-mode="focus"] #viewChat .send-btn {
         box-shadow: none;
     }
+    /* 4px ставит цифры на базовую линию последней строки текста (замер). */
     html body[data-design-mode] #viewChat .bubble > .msg-time {
-        margin-top: 6px;
+        margin-top: 4px;
     }
 }
 
@@ -23725,7 +24494,7 @@ html body[data-design-mode] #viewChat .discord-media-shell.discord-media-shell-i
     overflow: hidden;
     font-size: 40px;
     font-weight: 800;
-    letter-spacing: -.02em;
+    letter-spacing: calc(var(--track, 1) * -.02em);
     line-height: 1;
     font-variant-numeric: tabular-nums;
     text-overflow: ellipsis;
@@ -24381,15 +25150,11 @@ body[data-decor-art="off"] .tr-hero-art {
        список и так разделены отступом. Высота шапки зафиксирована: «липкий»
        поиск стоит на `top: safe-top + 46px` (слой MOBILE REDESIGN), и шапка
        ниже этой отметки пускала поиск поверх следующего блока (фильтра).
-       Верхний отступ не трогаем — его двигает полоса «Соединение…». */
+       Полоса «Соединение…» уже входит в --m-safe-top. */
     html body[data-design-mode] .sidebar-head {
         min-height: calc(var(--m-safe-top, 0px) + 46px);
         box-sizing: border-box;
         border-bottom: 0;
-    }
-
-    html body.ws-offline[data-design-mode] .sidebar-head {
-        min-height: calc(var(--m-safe-top, 0px) + var(--m-net-h, 0px) + 46px);
     }
 
     html body[data-design-mode] .search-wrap {
@@ -25371,6 +26136,9 @@ html body #viewChat .msg.sticker-only .media-only,
     box-shadow: none;
 }
 
+/* То же у фото и видео без подписи: отдельная строка под картинкой читалась как оторванная. */
+html body #viewChat .msg .media-only:has(.discord-media-shell) > .msg-time,
+.msg .media-only:has(.discord-media-shell) > .msg-time,
 html body #viewChat .msg.sticker-only .msg-time,
 .msg.sticker-only .msg-time {
     /* На телефоне время — строка внутри пузыря (#viewChat .msg-time, position:
@@ -25393,9 +26161,18 @@ html body #viewChat .msg.sticker-only .msg-time,
     transform: none;
 }
 
+html body #viewChat .msg.time-visible .media-only:has(.discord-media-shell) > .msg-time,
+.msg.time-visible .media-only:has(.discord-media-shell) > .msg-time,
 html body #viewChat .msg.sticker-only.time-visible .msg-time,
 .msg.sticker-only.time-visible .msg-time {
     opacity: 1;
+}
+
+/* Внизу у видео — его управление, время уезжает наверх. */
+html body #viewChat .msg .media-only:has(video) > .msg-time,
+.msg .media-only:has(video) > .msg-time {
+    top: 6px;
+    bottom: auto;
 }
 
 
@@ -26702,9 +27479,6 @@ html[data-appearance="light"] .auth-art .aa-hole { fill: rgba(var(--ink-rgb),.7)
    Рецепты §4: плитка-значение (казна), плитки-переходы (хаб), список-плитки,
    плитки-факты, итоги, группы. Тон тяжести — только у глифа, шкалы и полосы
    срока: «цвет без пятна» — знак цветом на нейтральной плитке. */
-.hub-action-art--support { --decor: var(--decor-hub-support); }
-.hub-action-art--bug { --decor: var(--decor-hub-bug); }
-
 #viewHub [data-hub-pane="support"],
 #viewHub [data-hub-pane="violation"] {
     gap: 24px;
@@ -26821,7 +27595,7 @@ html[data-appearance="light"] .auth-art .aa-hole { fill: rgba(var(--ink-rgb),.7)
     color: var(--text);
     font-size: 19px;
     font-weight: 800;
-    letter-spacing: -.01em;
+    letter-spacing: calc(var(--track, 1) * -.01em);
     line-height: 1.2;
 }
 
@@ -26967,7 +27741,7 @@ body[data-decor-art="off"] .sup-hero-art {
 .sup-card-text strong {
     font-size: 19px;
     font-weight: 800;
-    letter-spacing: -.01em;
+    letter-spacing: calc(var(--track, 1) * -.01em);
     line-height: 1.15;
 }
 
@@ -27402,7 +28176,7 @@ html[data-appearance="light"] #hubViolationBody {
     overflow: hidden;
     font-size: 32px;
     font-weight: 800;
-    letter-spacing: -.02em;
+    letter-spacing: calc(var(--track, 1) * -.02em);
     line-height: 1.05;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -28356,7 +29130,7 @@ html[data-appearance="light"] #hubViolationBody {
     font-size: 28px;
     font-weight: 700;
     line-height: 1.15;
-    letter-spacing: -.01em;
+    letter-spacing: calc(var(--track, 1) * -.01em);
 }
 .wt-title--hero { font-size: 32px; }
 .wt-name { color: var(--accent-fg); }
@@ -29544,6 +30318,53 @@ body[data-design-mode="focus"] .auth-overlay.is-flow[data-flow-kind="reset"] .au
 
 .email-dialog-done-mark svg { width: 28px; height: 28px; }
 
+/* ── Уведомление в шапке окна: имя уезжает влево, сообщение приезжает справа ── */
+.tb-c-main { display: block; min-width: 0; transition: transform .32s var(--ease-out), opacity .24s var(--ease-out); }
+.tb-toast {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-width: 0;
+    color: var(--text2);
+    font-size: 12px;
+    transform: translateX(105%);
+    opacity: 0;
+    transition: transform .32s var(--ease-out), opacity .24s var(--ease-out);
+}
+.tb-toast[hidden] { display: none; }
+.tb-c.has-toast { display: grid; align-items: center; overflow: hidden; }
+.tb-c.has-toast > * { grid-area: 1 / 1; }
+.tb-c.is-toast-in > .tb-c-main { transform: translateX(-105%); opacity: 0; pointer-events: none; }
+.tb-c.is-toast-in > .tb-toast { transform: none; opacity: 1; }
+.tb-toast-line { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.titlebar.has-toast .tb-l,
+.titlebar.has-toast .tb-r { min-width: 0; }
+.tb-toast strong { color: var(--text); font-weight: 700; }
+.tb-toast.is-success strong { color: var(--accent-fg); }
+.tb-toast.is-warning strong { color: var(--warn-fg); }
+.tb-toast.is-error strong { color: var(--danger-fg, var(--red)); }
+.tb-toast-close {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    /* Кнопка выше строки текста — поля гасят разницу, иначе центр шапки растёт и имя прыгает. */
+    margin: -3px 0;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: none;
+    color: var(--text2);
+    cursor: pointer;
+}
+.tb-toast-close svg { width: 12px; height: 12px; }
+.tb-toast-close:hover { background: rgba(var(--ink-rgb), .08); color: var(--text); }
+@media (prefers-reduced-motion: reduce) {
+    .tb-c-main, .tb-toast { transition: none; }
+}
+
 /* ── Всплывающие уведомления (плавающий слой: только --menu-*) ─────────── */
 
 .zali-toasts {
@@ -29735,125 +30556,20 @@ body.is-mobile-layout #viewHub .hub-pane.hub-push-enter {
 .zc-slider-field {
     gap: 8px;
 }
-/* Ползунок собран из своих элементов: невидимый нативный <input type=range>
-   лежит поверх и отвечает за касания, клавиатуру и доступность, а полоску,
-   заливку и ручку рисуют соседние span'ы. Нативные ::-webkit-slider-thumb
-   рисуют градиенты мыльно и по-разному в WebKit (Mac) и Chromium — здесь вид
-   одинаковый во всех оболочках и пиксель в пиксель.
-   Положение — --pn (0…1) на .zc-range из
-   syncCoinModalSlider; ширина невидимой нативной ручки = ширине видимой, поэтому
-   палец и картинка совпадают на всём ходе. */
-.zc-send .zc-range {
-    --pn: 0;
-    --zc-w: 18px;
-    --zc-h: 32px;
-    --zc-track: 6px;
-    /* Цвет зазора вокруг ручки = фон окна («Фокус» красит его --menu-bg;
-       в тёмной теме он светлее --surface-rgb, и зазор читался рамкой). */
-    --zc-gap: var(--menu-bg, rgb(var(--surface-rgb)));
-    position: relative;
-    height: 44px;
-    touch-action: pan-y;
-}
-body[data-design-mode] .zc-send .coin-transfer-field .zc-range input.zc-slider,
-body[data-design-mode] .zc-send .coin-transfer-field .zc-range input.zc-slider:focus {
-    -webkit-appearance: none;
-    appearance: none;
-    position: absolute;
-    inset: 0;
-    z-index: 2;
-    display: block;
-    width: 100%;
+/* Ползунок — общий «Фокуса» (.zr, modules/ui_range.js). Здесь только отменяются
+   правила полей окна (высота, отступы, заливка): иначе невидимый input разъезжается
+   с нарисованной ручкой. Подсказку прячем: значение input — номер шага, а не монеты,
+   сумма и так видна в поле рядом с кнопкой. */
+body[data-design-mode] .zc-send .coin-transfer-field .zr input.zr-native,
+body[data-design-mode] .zc-send .coin-transfer-field .zr input.zr-native:focus {
     height: 100%;
-    margin: 0;
     padding: 0;
     border: 0;
     border-radius: 0;
     background: transparent;
     box-shadow: none;
-    outline: none;
-    opacity: 0;
-    cursor: grab;
-    touch-action: pan-y;
 }
-body[data-design-mode] .zc-send .coin-transfer-field .zc-range input.zc-slider:active { cursor: grabbing; }
-body[data-design-mode] .zc-send .coin-transfer-field .zc-range input.zc-slider:disabled { cursor: default; }
-.zc-range .zc-slider::-webkit-slider-runnable-track { height: 100%; background: transparent; }
-.zc-range .zc-slider::-webkit-slider-thumb {
-    -webkit-appearance: none;
-    width: var(--zc-w);
-    height: 100%;
-    border: 0;
-    background: transparent;
-}
-.zc-range .zc-slider::-moz-range-track { height: 100%; background: transparent; }
-.zc-range .zc-slider::-moz-range-thumb {
-    width: var(--zc-w);
-    height: 100%;
-    border: 0;
-    border-radius: 0;
-    background: transparent;
-}
-
-/* Вид — по docs/UI_GUIDELINES.md: только токены, без литералов чёрного/белого,
-   без градиентов и без смены формы от наведения/нажатия.
-   · полоска — нейтральная `--f-fill-strong`, пилюля 6 px;
-   · пройденная часть — сплошной акцент (`--lime`): это «моя» сумма;
-   · ручка — вытянутый вверх прямоугольник 18×32 r6 цветом основного текста
-     (графит на светлой бумаге, светлая на тёмной) с тремя рёбрами-хватом цветом
-     поверхности окна; от полоски её отделяет кольцо-зазор тем же цветом
-     поверхности — как выбор у аватарок, без обводки и тени;
-   · фокус с клавиатуры — `--f-ring` снаружи зазора. */
-.zc-range-track {
-    position: absolute;
-    left: 0;
-    right: 0;
-    top: 50%;
-    height: var(--zc-track);
-    margin-top: calc(var(--zc-track) / -2);
-    border-radius: 999px;
-    background: var(--f-fill-strong, rgba(var(--ink-rgb), .11));
-    overflow: hidden;
-    pointer-events: none;
-}
-.zc-range-fill {
-    position: absolute;
-    left: 0;
-    top: 0;
-    bottom: 0;
-    width: calc(var(--zc-w) / 2 + (100% - var(--zc-w)) * var(--pn));
-    background: var(--lime);
-}
-.zc-range-thumb {
-    position: absolute;
-    top: 50%;
-    left: calc((100% - var(--zc-w)) * var(--pn));
-    width: var(--zc-w);
-    height: var(--zc-h);
-    margin-top: calc(var(--zc-h) / -2);
-    border-radius: 6px;
-    background: var(--text);
-    box-shadow: 0 0 0 3px var(--zc-gap);
-    pointer-events: none;
-}
-/* Хват: три ребра по 2 px с шагом 5 px — целые пиксели, линии не мылятся. */
-.zc-range-thumb::before {
-    content: "";
-    position: absolute;
-    left: 5px;
-    right: 5px;
-    top: 50%;
-    height: 12px;
-    margin-top: -6px;
-    background: repeating-linear-gradient(to bottom,
-        rgba(var(--surface-rgb), .7) 0 2px,
-        transparent 2px 5px);
-}
-.zc-range input:focus-visible:where([data-kbd-focus] *) ~ .zc-range-thumb {
-    box-shadow: 0 0 0 3px var(--zc-gap), 0 0 0 6px rgba(var(--accent-rgb), .35);
-}
-.zc-range input:disabled ~ .zc-range-track,
-.zc-range input:disabled ~ .zc-range-thumb { opacity: .45; }
+.zc-send .zr-bubble { display: none; }
 
 /* Строка остатка в окне перевода — всегда одна строка одной высоты
    (updateCoinModalSummary держит её и при пустой сумме, и при нехватке):
@@ -29871,17 +30587,6 @@ body[data-design-mode] .zc-send .coin-transfer-field .zc-range input.zc-slider:d
 }
 .zc-send .coin-gift-summary.is-transfer.is-error .zc-sum-row > span:last-child {
     font-weight: 700;
-}
-
-/* Сумму вписали руками или шагнули стрелками — ручка и заливка доезжают за
-   160 мс, а не перескакивают. Пока ползунок держат, переход выключен: ручка
-   идёт ровно под пальцем. */
-.zc-range-thumb { transition: left .16s var(--ease-out, ease-out); }
-.zc-range-fill { transition: width .16s var(--ease-out, ease-out); }
-.zc-range input:active ~ .zc-range-thumb,
-.zc-range input:active ~ .zc-range-track .zc-range-fill { transition: none; }
-@media (prefers-reduced-motion: reduce) {
-    .zc-range-thumb, .zc-range-fill { transition: none; }
 }
 
 /* Строка внизу: точная сумма слева, «Отправить» во всю остальную ширину. */
@@ -31467,7 +32172,7 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
     font-size: 36px;
     font-weight: 800;
     line-height: 1.12;
-    letter-spacing: -.02em;
+    letter-spacing: calc(var(--track, 1) * -.02em);
 }
 
 .mn-hero p {
@@ -31516,7 +32221,7 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
     font-size: 44px;
     font-weight: 800;
     line-height: 1.1;
-    letter-spacing: -.02em;
+    letter-spacing: calc(var(--track, 1) * -.02em);
 }
 
 .mn-term-meta {
@@ -31831,7 +32536,7 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
     font-size: 22px;
     font-weight: 800;
     line-height: 1.2;
-    letter-spacing: -.01em;
+    letter-spacing: calc(var(--track, 1) * -.01em);
 }
 
 .cu-patch h3 {
@@ -32123,6 +32828,17 @@ html body :is(.settings-input, .auth-input, .ps-input, .rb-input, .tr-input, .zc
     html body :is(.settings-input, .auth-input, .ps-input, .rb-input, .tr-input, .zc-input):is(input, select) {
         corner-shape: squircle;
         border-radius: 20px !important;
+    }
+}
+
+/* Плитки-виджеты хаба: одно скругление на все размеры. */
+html body .hub-tile {
+    border-radius: 32px !important;
+}
+@supports (corner-shape: squircle) {
+    html body .hub-tile {
+        corner-shape: squircle;
+        border-radius: 46px !important;
     }
 }
 

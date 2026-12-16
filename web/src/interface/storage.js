@@ -25,6 +25,62 @@ ZaliMixin(ZaliInterface, class {
         return `zali_contacts_v1${this._userSuffix()}`;
     }
 
+    hiddenContactsStorageKey() {
+        return `zali_hidden_contacts_v1${this._userSuffix()}`;
+    }
+
+    loadHiddenContacts() {
+        try {
+            const parsed = JSON.parse(localStorage.getItem(this.hiddenContactsStorageKey()) || '{}');
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+        } catch (e) {
+            return {};
+        }
+    }
+
+    saveHiddenContacts(map) {
+        try {
+            localStorage.setItem(this.hiddenContactsStorageKey(), JSON.stringify(map));
+        } catch (e) {}
+    }
+
+    /**
+     * Чат удалён из списка. Сервер его скрывает (contacts_hidden), но локальный кеш и
+     * история вернули бы собеседника обратно — поэтому помним, по какое время он удалён.
+     * Время берётся из самих сообщений (часы сервера); запас в 10 минут — для переписки,
+     * которую это устройство ещё не подгрузило, при неточных локальных часах.
+     */
+    hideContact(name) {
+        const map = this.loadHiddenContacts();
+        map[name] = Math.max(this.newestMessageTime(name), Date.now() - 10 * 60 * 1000);
+        this.saveHiddenContacts(map);
+    }
+
+    unhideContact(name) {
+        const map = this.loadHiddenContacts();
+        if (!(name in map)) return;
+        delete map[name];
+        this.saveHiddenContacts(map);
+    }
+
+    newestMessageTime(name) {
+        return (this.S.chats?.[name] || []).reduce((max, msg) => Math.max(max, this.messageTimestampValue(this.normalizeMessageTimestamp(msg?.timestamp))), 0);
+    }
+
+    /** Удалён и с тех пор ничего нового. Сообщение новее отметки возвращает чат насовсем. */
+    isContactHidden(name, timestamp = null) {
+        const since = this.loadHiddenContacts()[name];
+        if (!since) return false;
+        // Оболочки шлют время по-разному (ISO, секунды, миллисекунды); непонятное
+        // считаем новым — лучше показать чат, чем проглотить сообщение.
+        const newest = timestamp === null
+            ? this.newestMessageTime(name)
+            : this.messageTimestampValue(this.normalizeMessageTimestamp(timestamp)) || Infinity;
+        if (newest <= since) return true;
+        this.unhideContact(name);
+        return false;
+    }
+
     serverChatsStorageKey() {
         return `zali_server_chats_v1${this._userSuffix()}`;
     }
@@ -1137,7 +1193,7 @@ ZaliMixin(ZaliInterface, class {
             if (value && value !== me) names.add(value);
         };
         Object.entries(this.S.chats || {}).forEach(([peer, msgs]) => {
-            if (Array.isArray(msgs) && msgs.length > 0) add(peer);
+            if (Array.isArray(msgs) && msgs.length > 0 && !this.isContactHidden(peer)) add(peer);
         });
         add(this.S.current);
         add(this.loadStoredCurrentContact());

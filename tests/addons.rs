@@ -110,7 +110,8 @@ async fn assert_supply_conserved(app: &TestApp, viewer: &RegisteredUser) {
     let total = holders
         + body["held"].as_i64().unwrap()
         + body["treasuries"].as_i64().unwrap()
-        + body["addonTreasuries"].as_i64().unwrap();
+        + body["addonTreasuries"].as_i64().unwrap()
+        + body["referralPool"].as_i64().unwrap();
     assert_eq!(total, SUPPLY, "supply leaked: {}", body);
 }
 

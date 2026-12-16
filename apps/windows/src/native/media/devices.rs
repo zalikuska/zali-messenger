@@ -103,13 +103,21 @@ pub fn cameras() -> Vec<CameraDevice> {
     let attrs = match super::mf::create_attributes(1) {
         Ok(attrs) => attrs,
         // Нет Media Foundation (Windows N без Media Feature Pack) — камер нет.
-        Err(_) => return Vec::new(),
+        Err(error) => {
+            tracing::warn!("[ZALI][WIN] media camera enumeration unavailable: {error}");
+            return Vec::new();
+        }
     };
     let listed = unsafe {
         attrs
             .SetGUID(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)
             .and_then(|_| super::mf::enum_device_sources(&attrs))
     };
+    match &listed {
+        Ok(list) if list.is_empty() => tracing::warn!("[ZALI][WIN] media camera enumeration: Media Foundation видит 0 камер"),
+        Ok(_) => {}
+        Err(error) => tracing::warn!("[ZALI][WIN] media camera enumeration failed: {error}"),
+    }
     listed
         .unwrap_or_default()
         .into_iter()
