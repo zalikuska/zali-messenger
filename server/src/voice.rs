@@ -1528,7 +1528,10 @@ async fn handle_voice_move_member(
     let Some((from_channel, target_device)) = located else {
         return reply(false, "not_in_voice", "Участник не в голосовом канале этого сервера").await;
     };
-    if from_channel == to_channel {
+    // Перенос в подканал того же канала: поле `sub` есть в запросе (пустая строка — основной канал).
+    // Сервер подканал сам не хранит — метку ставит клиент цели через voice_state.
+    let sub_move = from_channel == to_channel && payload.get("sub").is_some();
+    if from_channel == to_channel && !sub_move {
         return reply(false, "already_there", "Участник уже в этом канале").await;
     }
     // Владельца сервера переносит только он сам.
@@ -1547,24 +1550,21 @@ async fn handle_voice_move_member(
         return reply(false, "target_forbidden", "У участника нет доступа к этому каналу").await;
     }
     info!(
-        "[VOICE][MOVE] by={} target={} server={} {} -> {}",
-        sender, target, server_id, from_channel, to_channel
+        "[VOICE][MOVE] by={} target={} server={} {} -> {}{}",
+        sender, target, server_id, from_channel, to_channel,
+        if sub_move { " (sub)" } else { "" }
     );
-    send_json_to_user(
-        state,
-        &target,
-        targeted(
-            serde_json::json!({
-                "type": "voice_moved",
-                "serverId": server_id,
-                "channelId": to_channel,
-                "fromChannelId": from_channel,
-                "by": sender,
-            }),
-            &target_device,
-        ),
-    )
-    .await;
+    let mut moved = serde_json::json!({
+        "type": "voice_moved",
+        "serverId": server_id,
+        "channelId": to_channel,
+        "fromChannelId": from_channel,
+        "by": sender,
+    });
+    if sub_move {
+        moved["sub"] = serde_json::Value::String(sanitize_voice_sub(payload["sub"].as_str()));
+    }
+    send_json_to_user(state, &target, targeted(moved, &target_device)).await;
     reply(true, "ok", "Участник перенесён").await
 }
 

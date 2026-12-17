@@ -20,6 +20,13 @@
 //! - **`server_spread`** (2) — [`SPREAD_MESSAGES`]+ сообщений в [`SPREAD_SERVERS`]+ разных
 //!   серверах за [`SPREAD_WINDOW`].
 //!
+//! - **`referral_farm`** (вес 0, мера сразу) — накрутка реферальной программы своими аккаунтами:
+//!   приглашённый зарегистрирован с того же устройства, что пригласивший или другой приглашённый
+//!   им же, либо с одного небольшого адреса вместе с пригласившим и ещё двумя его приглашёнными,
+//!   либо приглашённый выглядит как «одноразовый» по поведению (см. [`behaviour_score`]: однотипные
+//!   имена, регистрация пачкой, общение только внутри группы, одинаковый ритм по дням). Баллов не
+//!   набирает: доказательство прямое, а не подозрение — см. [`check_referral_farm`].
+//!
 //! Один и тот же сигнал поведения записывается не чаще раза в 10 минут, поэтому
 //! упорная рассылка набирает баллы, а не один раз вспыхивает.
 //!
@@ -522,6 +529,413 @@ async fn evaluate(state: &Arc<AppState>, username: &str) {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
+// Накрутка рефералки своими аккаунтами
+// ════════════════════════════════════════════════════════════════════════════
+
+/// Чем доказана накрутка. Попадает только в журнал и `antifraud_signals` (оператору).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FarmEvidence {
+    /// С одной установки приложения сидят пригласивший и приглашённый.
+    DeviceWithReferrer,
+    /// С одной установки сидят два приглашённых одним и тем же человеком.
+    DeviceWithSibling,
+    /// Один адрес у пригласившего и у троих его приглашённых. Адрес общий у семьи, общежития,
+    /// кампуса и оператора, поэтому одного-двух приглашённых с адреса пригласившего мало, а
+    /// адрес, на котором сидит больше [`FARM_MAX_NETWORK_ACCOUNTS`] аккаунтов, не доказывает ничего.
+    NetworkCluster,
+    /// Устройства и адреса не пересеклись, но аккаунт набрал [`FARM_BEHAVIOUR_SCORE`] баллов
+    /// «одноразовости»: см. [`behaviour_score`].
+    Behaviour,
+}
+
+impl FarmEvidence {
+    fn key(self) -> &'static str {
+        match self {
+            FarmEvidence::DeviceWithReferrer => "device_with_referrer",
+            FarmEvidence::DeviceWithSibling => "device_with_sibling",
+            FarmEvidence::NetworkCluster => "network_cluster",
+            FarmEvidence::Behaviour => "behaviour",
+        }
+    }
+}
+
+/// Оператор и пустое имя наказанию не подлежат.
+fn farm_exempt(username: &str) -> bool {
+    exempt(username) || username.eq_ignore_ascii_case("zalikus")
+}
+
+/// Сколько приглашённых одним человеком должно сидеть на его адресе (вместе с проверяемым), чтобы
+/// адрес считался доказательством накрутки.
+const FARM_NETWORK_REFEREES: i64 = 3;
+/// Адрес, где бывало больше аккаунтов, — общая сеть (кампус, CGNAT), а не чей-то дом.
+const FARM_MAX_NETWORK_ACCOUNTS: i64 = 20;
+
+/// Баллов «одноразовости» (имена 2, пачка 1, замкнутый круг 2, ритм 1), с которых аккаунт
+/// считается подставным. Одного признака мало и двух слабых тоже: нужны либо два сильных,
+/// либо сильный и оба слабых.
+const FARM_BEHAVIOUR_SCORE: i64 = 4;
+/// Регистрации приглашённых одним человеком не дальше друг от друга — «пачка».
+const FARM_BATCH_HOURS: f64 = 6.0;
+/// Сколько сообщений нужно, чтобы «замкнутый круг» чему-то свидетельствовал.
+const FARM_CIRCLE_MIN_MESSAGES: i64 = 20;
+/// Дней с одним и тем же числом сообщений (не меньше [`FARM_RHYTHM_MIN_PER_DAY`]), после которых
+/// ритм считается механическим: живой человек не пишет ровно по 20 пять дней подряд.
+const FARM_RHYTHM_DAYS: i64 = 3;
+const FARM_RHYTHM_MIN_PER_DAY: i64 = 10;
+
+/// Живой человек: двусторонняя переписка (они писали ему, он им) с таким числом посторонних —
+/// не пригласившим и не его приглашёнными. Подставному аккаунту такое не нужно, а человеку,
+/// которого позвал ботовод, — само собой. Такой аккаунт не блокируется, что бы про него ни
+/// говорили адрес, устройство или имя.
+const FARM_REAL_PEERS: i64 = 2;
+
+const SIBLINGS: &str = "SELECT lower(referee) FROM referrals WHERE lower(referrer) = lower(?2) AND lower(referee) != lower(?1)";
+
+/// Буквы имени без цифр и разделителей, в нижнем регистре: `Anna_77` и `anna.2` — одно «ядро».
+fn name_stem(name: &str) -> String {
+    name.chars().filter(|c| c.is_alphabetic()).flat_map(char::to_lowercase).collect()
+}
+
+fn edit_distance(a: &[char], b: &[char]) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let current = row[j + 1];
+            row[j + 1] = (prev + usize::from(ca != cb)).min(row[j] + 1).min(row[j + 1] + 1);
+            prev = current;
+        }
+    }
+    row[b.len()]
+}
+
+/// Имена одного «сорта»: одинаковое ядро (`alt1`, `alt2`, `Alt_77`) или почти одинаковые
+/// длинные имена (`grisha_fox`, `grisha_fax`). Короткие ядра (меньше трёх букв) не сравниваются:
+/// «al» и «al3» ничего не доказывают.
+fn names_alike(a: &str, b: &str) -> bool {
+    let (sa, sb) = (name_stem(a), name_stem(b));
+    if sa.chars().count() >= 3 && sa == sb {
+        return true;
+    }
+    let (la, lb): (Vec<char>, Vec<char>) = (a.to_lowercase().chars().collect(), b.to_lowercase().chars().collect());
+    la.len().min(lb.len()) >= 6 && edit_distance(&la, &lb) <= 2
+}
+
+/// Баллы «одноразовости» приглашённого: поведение, по которому аккаунт, заведённый ради награды,
+/// отличается от человека, которого позвали в мессенджер. Дополняет признаки устройства и адреса
+/// (их можно сменить: другой браузер, мобильный интернет), а это — привычки, которые так просто
+/// не сменишь. Возвращает сумму и названия сработавших признаков.
+///
+/// - **имена** (2) — имя похоже на имя пригласившего или другого его приглашённого;
+/// - **пачка** (1) — регистрация в пределах [`FARM_BATCH_HOURS`] часов от другого приглашённого этим
+///   же человеком, и оба указали пригласившего в течение часа после регистрации;
+/// - **замкнутый круг** (2) — от [`FARM_CIRCLE_MIN_MESSAGES`] сообщений, и все они — пригласившему,
+///   его приглашённым или на серверы, где больше никого нет: человек пришёл не общаться, а
+///   набрать баллы (награда начисляется за переписку, а её можно вести сам с собой);
+/// - **ритм** (1) — [`FARM_RHYTHM_DAYS`]+ дня с одним и тем же числом сообщений (не меньше
+///   [`FARM_RHYTHM_MIN_PER_DAY`]): так выглядит скрипт или «отработка нормы».
+///
+/// Порог — [`FARM_BEHAVIOUR_SCORE`]: ни один признак сам по себе не наказывает.
+async fn behaviour_score(
+    pool: &SqlitePool,
+    referee: &str,
+    referrer: &str,
+) -> Result<(i64, Vec<&'static str>), sqlx::Error> {
+    let siblings: Vec<String> = sqlx::query_scalar(
+        "SELECT referee FROM referrals WHERE lower(referrer) = lower(?2) AND lower(referee) != lower(?1)",
+    )
+    .bind(referee)
+    .bind(referrer)
+    .fetch_all(pool)
+    .await?;
+    let mut score = 0;
+    let mut reasons = Vec::new();
+
+    if names_alike(referee, referrer) || siblings.iter().any(|other| names_alike(referee, other)) {
+        score += 2;
+        reasons.push("names");
+    }
+
+    let batched: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM users x
+         JOIN referrals xr ON lower(xr.referee) = lower(x.username)
+         JOIN users y ON lower(y.username) != lower(x.username)
+         JOIN referrals yr ON lower(yr.referee) = lower(y.username) AND lower(yr.referrer) = lower(xr.referrer)
+         WHERE lower(x.username) = lower(?1) AND lower(xr.referrer) = lower(?2)
+           AND abs(julianday(x.created_at) - julianday(y.created_at)) * 24 <= ?3
+           AND (julianday(xr.created_at) - julianday(x.created_at)) * 24 <= 1
+           AND (julianday(yr.created_at) - julianday(y.created_at)) * 24 <= 1",
+    )
+    .bind(referee)
+    .bind(referrer)
+    .bind(FARM_BATCH_HOURS)
+    .fetch_one(pool)
+    .await?;
+    if batched > 0 {
+        score += 1;
+        reasons.push("batch");
+    }
+
+    let mut circle: Vec<String> = siblings;
+    circle.push(referrer.to_string());
+    circle.push(referee.to_string());
+    let circle_json = serde_json::to_string(&circle.iter().map(|n| n.to_lowercase()).collect::<Vec<_>>())
+        .unwrap_or_else(|_| "[]".into());
+    let (total, outside): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*),
+                COALESCE(SUM(CASE
+                    WHEN m.server_id IS NULL THEN lower(m.receiver) NOT IN (SELECT value FROM json_each(?2))
+                    ELSE EXISTS (SELECT 1 FROM server_members sm
+                                 WHERE sm.server_id = m.server_id
+                                   AND lower(sm.username) NOT IN (SELECT value FROM json_each(?2)))
+                END), 0)
+         FROM messages m WHERE lower(m.sender) = lower(?1)",
+    )
+    .bind(referee)
+    .bind(&circle_json)
+    .fetch_one(pool)
+    .await?;
+    if total >= FARM_CIRCLE_MIN_MESSAGES && outside == 0 {
+        score += 2;
+        reasons.push("closed_circle");
+    }
+
+    let rhythm: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(days) FROM (
+             SELECT COUNT(*) AS days FROM (
+                 SELECT date(timestamp) AS d, COUNT(*) AS per_day FROM messages
+                 WHERE lower(sender) = lower(?1) GROUP BY d)
+             WHERE per_day >= ?2 GROUP BY per_day)",
+    )
+    .bind(referee)
+    .bind(FARM_RHYTHM_MIN_PER_DAY)
+    .fetch_one(pool)
+    .await?;
+    if rhythm.unwrap_or(0) >= FARM_RHYTHM_DAYS {
+        score += 1;
+        reasons.push("rhythm");
+    }
+    Ok((score, reasons))
+}
+
+async fn farm_evidence(
+    pool: &SqlitePool,
+    referee: &str,
+    referrer: &str,
+) -> Result<Option<(FarmEvidence, Vec<&'static str>)>, sqlx::Error> {
+    if let Some(found) = farm_hard_evidence(pool, referee, referrer).await? {
+        return Ok(Some((found, Vec::new())));
+    }
+    let (score, reasons) = behaviour_score(pool, referee, referrer).await?;
+    Ok((score >= FARM_BEHAVIOUR_SCORE).then_some((FarmEvidence::Behaviour, reasons)))
+}
+
+/// Прямые признаки: общее устройство, общий небольшой адрес.
+async fn farm_hard_evidence(pool: &SqlitePool, referee: &str, referrer: &str) -> Result<Option<FarmEvidence>, sqlx::Error> {
+    let shared = |sql: String| {
+        let (referee, referrer) = (referee.to_string(), referrer.to_string());
+        async move {
+            sqlx::query_scalar::<_, i64>(&sql).bind(referee).bind(referrer).fetch_one(pool).await.map(|n| n > 0)
+        }
+    };
+    if shared(
+        "SELECT COUNT(*) FROM antifraud_fingerprints a
+         JOIN antifraud_fingerprints b ON b.kind = a.kind AND b.fp = a.fp
+         WHERE a.kind = 'device' AND lower(a.username) = lower(?1) AND lower(b.username) = lower(?2)"
+            .to_string(),
+    )
+    .await?
+    {
+        return Ok(Some(FarmEvidence::DeviceWithReferrer));
+    }
+    if shared(format!(
+        "SELECT COUNT(*) FROM antifraud_fingerprints a
+         JOIN antifraud_fingerprints b ON b.kind = a.kind AND b.fp = a.fp
+         WHERE a.kind = 'device' AND lower(a.username) = lower(?1) AND lower(b.username) IN ({SIBLINGS})"
+    ))
+    .await?
+    {
+        return Ok(Some(FarmEvidence::DeviceWithSibling));
+    }
+    if shared(format!(
+        "SELECT COUNT(*) FROM antifraud_fingerprints a
+         JOIN antifraud_fingerprints r ON r.kind = 'ip' AND r.fp = a.fp AND lower(r.username) = lower(?2)
+         WHERE a.kind = 'ip' AND lower(a.username) = lower(?1)
+           AND (SELECT COUNT(DISTINCT lower(username)) FROM antifraud_fingerprints WHERE kind = 'ip' AND fp = a.fp)
+               <= {FARM_MAX_NETWORK_ACCOUNTS}
+           AND (SELECT COUNT(DISTINCT lower(b.username)) FROM antifraud_fingerprints b
+                WHERE b.kind = 'ip' AND b.fp = a.fp AND lower(b.username) IN ({SIBLINGS}))
+               >= {}",
+        FARM_NETWORK_REFEREES - 1
+    ))
+    .await?
+    {
+        return Ok(Some(FarmEvidence::NetworkCluster));
+    }
+    Ok(None)
+}
+
+/// Все приглашённые этим человеком, связанные с `referee` или с самим пригласившим тем же
+/// признаком (устройство; адрес — только если накрутка доказана адресом): сам `referee`
+/// плюс его «братья». Первый подставной, пока он был один на адресе, мог пройти незамеченным —
+/// когда появляется второй, наказываются оба.
+async fn farm_cluster(
+    pool: &SqlitePool,
+    referee: &str,
+    referrer: &str,
+    evidence: FarmEvidence,
+) -> Result<Vec<String>, sqlx::Error> {
+    if evidence == FarmEvidence::Behaviour {
+        // Остальные приглашённые — только с похожими именами: общая «повадка» ещё не повод
+        // наказывать тех, у кого она не проявилась.
+        let siblings: Vec<String> = sqlx::query_scalar(
+            "SELECT referee FROM referrals WHERE lower(referrer) = lower(?2) AND lower(referee) != lower(?1)",
+        )
+        .bind(referee)
+        .bind(referrer)
+        .fetch_all(pool)
+        .await?;
+        let mut names: Vec<String> = siblings.into_iter().filter(|other| names_alike(referee, other)).collect();
+        names.push(referee.to_string());
+        names.retain(|name| !farm_exempt(name));
+        return Ok(names);
+    }
+    let by_network = evidence == FarmEvidence::NetworkCluster;
+    let cluster_sql = format!(
+        "SELECT DISTINCT s.referee FROM referrals s
+         WHERE lower(s.referrer) = lower(?2) AND lower(s.referee) != lower(?1)
+           AND EXISTS (SELECT 1 FROM antifraud_fingerprints x
+                       JOIN antifraud_fingerprints y ON y.kind = x.kind AND y.fp = x.fp
+                       WHERE lower(x.username) = lower(s.referee)
+                         AND lower(y.username) IN (lower(?1), lower(?2))
+                         AND (x.kind = 'device'
+                              OR (?3 AND x.kind = 'ip'
+                                  AND (SELECT COUNT(DISTINCT lower(username)) FROM antifraud_fingerprints
+                                       WHERE kind = 'ip' AND fp = x.fp) <= {FARM_MAX_NETWORK_ACCOUNTS})))"
+    );
+    let mut names: Vec<String> = sqlx::query_scalar(&cluster_sql)
+    .bind(referee)
+    .bind(referrer)
+    .bind(by_network)
+    .fetch_all(pool)
+    .await?;
+    names.push(referee.to_string());
+    names.retain(|name| !farm_exempt(name));
+    Ok(names)
+}
+
+/// Есть ли у аккаунта настоящая переписка вне «круга» (пригласивший и все его приглашённые).
+async fn is_real_person(pool: &SqlitePool, name: &str, circle_json: &str) -> Result<bool, sqlx::Error> {
+    let peers: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT lower(m.receiver)) FROM messages m
+         WHERE lower(m.sender) = lower(?1) AND m.server_id IS NULL
+           AND lower(m.receiver) != lower(?1)
+           AND lower(m.receiver) NOT IN (SELECT value FROM json_each(?2))
+           AND EXISTS (SELECT 1 FROM messages r
+                       WHERE lower(r.sender) = lower(m.receiver) AND lower(r.receiver) = lower(?1)
+                         AND r.server_id IS NULL)",
+    )
+    .bind(name)
+    .bind(circle_json)
+    .fetch_one(pool)
+    .await?;
+    Ok(peers >= FARM_REAL_PEERS)
+}
+
+/// Сценарий «регистрирую свои аккаунты ради награды за приглашения». Вызывается из
+/// `referral.rs` при указании пригласившего и при расчёте награды (отпечатки к первому
+/// моменту могли ещё не записаться). Возвращает подставные аккаунты (с `referee`), если
+/// накрутка доказана, — вызывающий снимает с них награду. «Живые» (см. [`FARM_REAL_PEERS`]) под
+/// меру не попадают никогда; награду теряют только при общем устройстве с пригласившим.
+///
+/// Мера: подставным — приостановка без срока (`FarmRole::Fake`), основному аккаунту,
+/// получателю награды, — обычное нарушение на 60 дней (`FarmRole::Main`) с полноэкранным
+/// уведомлением; оно идёт в шкалу состояния наравне с остальными.
+/// Основной не блокируется: он мог просто не знать, что делает дубль-аккаунт, а блокировка
+/// главного стоит человеку всего, и её решает оператор, не автомат. Оператор может снять
+/// любую меру обычным путём. `ANTIFRAUD_DISABLED` — только запись, без мер (но награда
+/// всё равно не платится: это решает вызывающий).
+pub(crate) async fn check_referral_farm(
+    state: &Arc<AppState>,
+    referee: &str,
+    referrer: &str,
+) -> Result<Option<Vec<String>>, sqlx::Error> {
+    if farm_exempt(referee) || farm_exempt(referrer) {
+        return Ok(None);
+    }
+    let Some((evidence, reasons)) = farm_evidence(&state.db, referee, referrer).await? else {
+        return Ok(None);
+    };
+    let cluster = farm_cluster(&state.db, referee, referrer, evidence).await?;
+    // Живых отделяем от подставных: ботовод мог позвать и настоящих людей, а общий адрес или
+    // похожее имя — не повод их наказывать.
+    let mut circle: Vec<String> = sqlx::query_scalar("SELECT lower(referee) FROM referrals WHERE lower(referrer) = lower(?)")
+        .bind(referrer)
+        .fetch_all(&state.db)
+        .await?;
+    circle.push(referrer.to_lowercase());
+    let circle_json = serde_json::to_string(&circle).unwrap_or_else(|_| "[]".into());
+    let mut fakes = Vec::new();
+    let mut real = Vec::new();
+    for name in cluster {
+        if is_real_person(&state.db, &name, &circle_json).await? {
+            real.push(name);
+        } else {
+            fakes.push(name);
+        }
+    }
+    let device_based = matches!(evidence, FarmEvidence::DeviceWithReferrer | FarmEvidence::DeviceWithSibling);
+    if fakes.is_empty() && !(device_based && !real.is_empty()) {
+        info!("antifraud: накрутка рефералки {} ({}): все связанные аккаунты живые, мер нет", referrer, evidence.key());
+        return Ok(None);
+    }
+    // Награду не платим за всех, кто сидит с одного устройства (это один человек, а не новый), но
+    // наказывается только неживое. Живого по адресу или имени не трогаем совсем.
+    let blocked: Vec<String> = if device_based { fakes.iter().chain(real.iter()).cloned().collect() } else { fakes.clone() };
+    if fakes.is_empty() {
+        info!("antifraud: {} → {}: общее устройство у живого аккаунта, награды не будет, мер нет", referrer, referee);
+        return Ok(Some(blocked));
+    }
+    let now = moderation::ts(Utc::now());
+    let detail = json!({ "referrer": referrer, "fakes": fakes, "spared": real, "evidence": evidence.key(), "reasons": reasons }).to_string();
+    for name in fakes.iter().map(String::as_str).chain(std::iter::once(referrer)) {
+        // Вес 0: сигнал нужен оператору в обзоре, а не для счёта (`evaluate`).
+        let stored = sqlx::query(
+            "INSERT INTO antifraud_signals (id, username, kind, weight, detail, created_at) VALUES (?, ?, 'referral_farm', 0, ?, ?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(name)
+        .bind(&detail)
+        .bind(&now)
+        .execute(&state.db)
+        .await;
+        if let Err(e) = stored {
+            error!("antifraud: запись сигнала referral_farm: {}", e);
+        }
+    }
+    if !state.antifraud.enabled {
+        info!("antifraud: накрутка рефералки {} → {} ({}), но ANTIFRAUD_DISABLED", referrer, fakes.join(","), evidence.key());
+        return Ok(Some(blocked));
+    }
+    let mut banned = Vec::new();
+    for name in &fakes {
+        if moderation::apply_referral_farm_measure(state, name, moderation::FarmRole::Fake).await {
+            banned.push(name.as_str());
+        }
+    }
+    let warned = moderation::apply_referral_farm_measure(state, referrer, moderation::FarmRole::Main).await;
+    warn!(
+        "antifraud: накрутка рефералки ({}): основной {} (нарушение выдано: {}), подставные заблокированы: {}",
+        evidence.key(),
+        referrer,
+        warned,
+        banned.join(", ")
+    );
+    Ok(Some(blocked))
+}
+
+// ════════════════════════════════════════════════════════════════════════════
 // Оператор: GET /api/admin/antifraud
 // ════════════════════════════════════════════════════════════════════════════
 
@@ -550,7 +964,7 @@ pub(crate) async fn admin_overview(State(state): State<Arc<AppState>>, headers: 
     .collect();
     let holds: Vec<Value> = sqlx::query(
         "SELECT id, username, expires_at, created_at, place, appeal_status, appeal_text FROM moderation_violations
-         WHERE category = 'antifraud' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
+         WHERE category IN ('antifraud', 'referral_farm') AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
          ORDER BY created_at DESC LIMIT 100",
     )
     .bind(moderation::ts(Utc::now()))

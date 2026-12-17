@@ -1785,6 +1785,8 @@ ZaliMixin(ZaliInterface, class {
         let sum = 0;
         for (let i = 0; i < meter.floatData.length; i++) sum += meter.floatData[i] * meter.floatData[i];
         const db = 10 * Math.log10(Math.max(sum / meter.floatData.length, 1e-12));
+        meter.lastDb = db;
+        meter.lastDbAt = performance.now();
         // Источник графа отдаёт звук — теперь через него можно играть панораму (prefs.js).
         if (!meter.alive && db > -90) {
             meter.alive = true;

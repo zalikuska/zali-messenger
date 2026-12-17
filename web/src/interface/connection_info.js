@@ -1,8 +1,10 @@
-// --- ZaliInterface: попап состояния соединения (клик по точке #wsPill в титлбаре). ---
+// --- ZaliInterface: попап состояния соединения (клик по «ZaliMessenger» в титлбаре). ---
 // Часть класса ZaliInterface (см. web/src/interface.js).
 //
-// Точка в титлбаре больше не «раскрывается» по наведению — подробности открываются
-// по клику попапом вниз: статус соединения, пинг до сервера и скорость.
+// Отдельной точки в титлбаре больше нет: подробности открываются по клику на надпись
+// «ZaliMessenger» (events.js; пока есть обновление, надпись — ярлык обновления, и клик
+// ведёт на экран обновления) попапом вниз: статус соединения, пинг и скорость. Обрыв
+// связи на десктопе виден кольцом на своей аватарке (updateMeStatusDot).
 //  - СТАТУС: `S.wsOn` (setConnectionStatus) и, в звонке, число живых WebRTC-линков.
 //  - ПИНГ: время ответа дешёвого GET через apiFetch — то есть тем же путём, каким
 //    ходит всё приложение (в нативных шеллах — через мост, а не голым fetch), поэтому
@@ -13,31 +15,15 @@
 // Поля попапа обновляются на месте (textContent), разметка не пересобирается —
 // иначе значения мигали бы каждую секунду.
 ZaliMixin(ZaliInterface, class {
-    bindConnectionInfoEvents() {
-        const pill = document.getElementById('wsPill');
-        if (!pill) return;
-        pill.setAttribute('role', 'button');
-        pill.setAttribute('aria-haspopup', 'true');
-        pill.tabIndex = 0;
-        pill.addEventListener('click', (e) => {
-            e.stopPropagation();
-            this.toggleConnectionInfo();
-        });
-        pill.addEventListener('keydown', (e) => {
-            if (e.key !== 'Enter' && e.key !== ' ') return;
-            e.preventDefault();
-            this.toggleConnectionInfo();
-        });
-    }
-
     toggleConnectionInfo() {
+        if (document.body.classList.contains('auth-open')) return;
         if (document.getElementById('connInfoMenu')) this.closeConnectionInfo();
         else this.openConnectionInfo();
     }
 
     openConnectionInfo() {
-        const pill = document.getElementById('wsPill');
-        if (!pill) return;
+        const anchor = document.getElementById('tbBrand');
+        if (!anchor) return;
         this.closeConnectionInfo();
         const menu = document.createElement('div');
         menu.id = 'connInfoMenu';
@@ -52,19 +38,17 @@ ZaliMixin(ZaliInterface, class {
             <div class="conn-info-row"><span>Скорость</span><strong id="connInfoSpeed"></strong></div>
         `;
         document.body.appendChild(menu);
-        // Под точкой, прижато к её краю, ближнему к краю окна (на Windows точка
-        // переезжает налево, на macOS живёт справа).
-        const rect = pill.getBoundingClientRect();
+        // Под надписью, по её центру.
+        const rect = anchor.getBoundingClientRect();
         const pad = 8;
         const width = menu.offsetWidth;
-        const alignRight = rect.left + rect.width / 2 > window.innerWidth / 2;
-        const left = alignRight ? rect.right - width : rect.left;
+        const left = rect.left + rect.width / 2 - width / 2;
         menu.style.left = `${Math.max(pad, Math.min(left, window.innerWidth - width - pad))}px`;
         menu.style.top = `${Math.round(rect.bottom + 6)}px`;
-        menu.style.setProperty('--menu-origin', `top ${alignRight ? 'right' : 'left'}`);
+        menu.style.setProperty('--menu-origin', 'top center');
 
         this._connInfoOutside = (e) => {
-            if (e.target.closest?.('#connInfoMenu') || e.target.closest?.('#wsPill')) return;
+            if (e.target.closest?.('#connInfoMenu') || e.target.closest?.('#tbBrand')) return;
             this.closeConnectionInfo();
         };
         this._connInfoKey = (e) => {
@@ -84,12 +68,12 @@ ZaliMixin(ZaliInterface, class {
         void this.sampleConnectionSpeed();
         this._connInfoSpeedTimer = setInterval(() => { void this.sampleConnectionSpeed(); }, 1000);
         this._connInfoPingTimer = setInterval(() => { void this.probeConnectionPing(); }, 5000);
-        pill.setAttribute('aria-expanded', 'true');
+        anchor.setAttribute('aria-expanded', 'true');
     }
 
     closeConnectionInfo() {
         document.getElementById('connInfoMenu')?.remove();
-        document.getElementById('wsPill')?.removeAttribute('aria-expanded');
+        document.getElementById('tbBrand')?.removeAttribute('aria-expanded');
         if (this._connInfoOutside) {
             document.removeEventListener('mousedown', this._connInfoOutside, true);
             window.removeEventListener('blur', this._connInfoOutside);

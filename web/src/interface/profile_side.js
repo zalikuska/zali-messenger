@@ -15,8 +15,8 @@
 //   аватарка слева снизу. НЕ из списка диалогов слева: клик по строке открывает чат.
 //
 // Как устроена карточка (сверху вниз, самое нужное — выше)
-//   обложка (цвет профиля, по умолчанию нейтральный тон) с кнопкой «закрыть» →
-//   крупная аватарка внахлёст → имя, логин (клик копирует), статус (играет / в сети) →
+//   полоса с кнопкой «закрыть» (подложки-обложки нет с 2026-12-17) →
+//   крупная аватарка → имя, логин (клик копирует), статус (играет / в сети) →
 //   действия (чужой: «Написать»; свой: «Редактировать») → факты (ник для тебя, «в Zali
 //   с …») → «О себе» → ссылки значками → недавние игры.
 //
@@ -28,7 +28,7 @@
 // «Ник для тебя» — подпись, которую видишь только ты (contact_local.js); правится тут же.
 // Игры видят только те, кому сервер вправе их показать (profiles.rs).
 //
-// Редактирование — только у своего профиля: цвет обложки, описание (до 600 знаков) и
+// Редактирование — только у своего профиля: описание (до 600 знаков) и
 // до 6 ссылок; «Сохранить / Отмена» прибиты к низу колонки. Поля ввода не
 // перерисовываются на каждый символ (как в profile_ui.js): обработчики input пишут в
 // черновик мимо рендера, иначе каретка прыгала бы.
@@ -382,8 +382,6 @@ ZaliMixin(ZaliInterface, class {
     // ------------------------------------------------------------
 
     renderProfileSideHero(state, data, login, isSelf) {
-        const cover = this.profileSideCover(state.editing ? state.draft?.accentColor : data?.accentColor);
-        const coverStyle = cover ? ` style="--ps-cover:${this.esc(cover)}"` : '';
         const name = isSelf ? (data?.displayName || login) : this.messageSenderLabel(login);
         const avatar = this.renderAvatarHTML(login, 'avatar-img', login);
         const presence = this.presenceFor?.(login);
@@ -398,7 +396,7 @@ ZaliMixin(ZaliInterface, class {
             if (isSelf) actions = '<button class="ps-btn ps-btn-main" type="button" data-ps-action="edit">Редактировать</button>';
             else if (!inThisChat) actions = '<button class="ps-btn ps-btn-main" type="button" data-ps-action="write">Написать</button>';
         }
-        return `<div class="ps-cover"${coverStyle}>
+        return `<div class="ps-cover">
                 <button class="ps-close" type="button" data-ps-action="close" title="Закрыть" aria-label="Закрыть профиль">×</button>
             </div>
             <div class="ps-hero">
@@ -502,17 +500,11 @@ ZaliMixin(ZaliInterface, class {
     renderProfileSideEditor(state) {
         const draft = state.draft || { bio: '', links: [], accentColor: '' };
         const max = ZaliInterface.PROFILE_SIDE_MAX_LINKS;
-        const covers = ZaliInterface.PROFILE_SIDE_COVERS.map(color => {
-            const on = (draft.accentColor || '') === color;
-            return `<button class="ps-swatch${color ? '' : ' is-none'}${on ? ' is-on' : ''}" type="button" data-ps-action="cover" data-ps-color="${this.esc(color)}"${color ? ` style="--sw:${this.esc(color)}"` : ''} aria-label="${this.esc(color ? `Цвет ${color}` : 'Без цвета')}" aria-pressed="${on ? 'true' : 'false'}"></button>`;
-        }).join('');
         const linkRows = draft.links.map((link, index) => `<div class="ps-link-row">
             <input class="ps-input" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://…" data-ps-link="${this.esc(String(index))}" value="${this.esc(link.url)}">
             <button class="ps-icon-btn" type="button" data-ps-action="link-remove" data-ps-index="${this.esc(String(index))}" title="Убрать ссылку" aria-label="Убрать ссылку">×</button>
         </div>`).join('');
         return `<section class="ps-card ps-editor">
-            <h3 class="ps-title">Обложка</h3>
-            <div class="ps-swatches">${covers}</div>
             <label class="ps-title" for="psBio">О себе</label>
             <textarea class="ps-input ps-textarea" id="psBio" rows="5" maxlength="${this.esc(String(ZaliInterface.PROFILE_SIDE_MAX_BIO))}" data-ps-bio placeholder="Пара слов о себе">${this.esc(draft.bio)}</textarea>
             <span class="ps-hint" data-ps-bio-count>${draft.bio.length} / ${ZaliInterface.PROFILE_SIDE_MAX_BIO}</span>
@@ -540,7 +532,7 @@ ZaliMixin(ZaliInterface, class {
                     : this.renderProfileSideAbout(state, data) + this.renderProfileSideLinks(data))
                 + this.renderProfileSideGames(state, data, login)
                 + (isSelf && !state.editing && !hasAbout && !hasLinks
-                    ? '<p class="ps-empty">Здесь пока пусто. Нажми «Редактировать» — добавь описание, ссылки и цвет обложки.</p>'
+                    ? '<p class="ps-empty">Здесь пока пусто. Нажми «Редактировать» — добавь описание и ссылки.</p>'
                     : '');
         }
         const footer = state.editing
@@ -691,11 +683,6 @@ ZaliMixin(ZaliInterface, class {
                 this.setLocalNickname(state.username, input ? input.value : '');
                 // Имя в колонке — тоже «ник»: перерисовать с новым значением.
                 this.renderProfileSide();
-                break;
-            }
-            case 'cover': {
-                if (!state.draft) break;
-                this.setProfileSideState({ draft: { ...state.draft, accentColor: this.profileSideCover(element?.getAttribute('data-ps-color')) } });
                 break;
             }
             case 'link-add': {

@@ -302,6 +302,7 @@ async fn revoke_retired_categories(pool: &SqlitePool) {
     let mut keys: Vec<&str> = CATEGORIES.iter().map(|c| c.key).collect();
     // Меры антифрода (antifraud.rs) — не пункт Правил, а своя категория: её не снимать.
     keys.push(ANTIFRAUD_CATEGORY);
+    keys.push(REFERRAL_FARM_CATEGORY);
     let sql = format!(
         "UPDATE moderation_violations SET revoked_at = ?, revoked_reason = ?
          WHERE revoked_at IS NULL AND category NOT IN ({})",
@@ -385,6 +386,80 @@ pub(crate) async fn apply_antifraud_measure(
     .await;
     if let Err(e) = inserted {
         error!("antifraud: запись меры {}: {}", username, e);
+        return false;
+    }
+    refresh_restriction_cache(state, username).await;
+    send_json_to_user(state, username, json!({ "type": "moderation_standing" })).await;
+    true
+}
+
+/// Категория мер за накрутку реферальной программы своими аккаунтами (antifraud.rs,
+/// `check_referral_farm`). Отдельная от [`ANTIFRAUD_CATEGORY`]: «защитная приостановка по
+/// баллам» и мера за доказанную накрутку — разные вещи, и предупреждение главному аккаунту
+/// не должно гасить поведенческую приостановку (`apply_antifraud_measure` видит любую
+/// действующую меру своей категории).
+pub(crate) const REFERRAL_FARM_CATEGORY: &str = "referral_farm";
+
+/// Кому из участников накрутки выдаётся мера.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FarmRole {
+    /// Подставной аккаунт: приостановка без срока (снимает только оператор).
+    Fake,
+    /// Основной аккаунт (получатель награды): обычное нарушение, действует 60 дней и идёт
+    /// в шкалу состояния (три действующих — ограничения), как любое другое.
+    Main,
+}
+
+impl FarmRole {
+    fn key(self) -> &'static str {
+        match self {
+            FarmRole::Fake => "fake",
+            FarmRole::Main => "main",
+        }
+    }
+}
+
+/// Выдать меру за накрутку рефералки. Дважды одну и ту же меру не выдаёт (`false`): пока у
+/// аккаунта действует мера этой роли, новая не нужна. Имена связанных аккаунтов в `place`
+/// не кладутся — его видит сам наказанный; кто с кем связан, знает только оператор
+/// (`antifraud_signals`).
+pub(crate) async fn apply_referral_farm_measure(state: &Arc<AppState>, username: &str, role: FarmRole) -> bool {
+    let now = Utc::now();
+    let tier = if role == FarmRole::Fake { Tier::Serious } else { Tier::Violation };
+    let active: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM moderation_violations
+         WHERE username = ? AND category = ? AND tier = ? AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > ?) LIMIT 1",
+    )
+    .bind(username)
+    .bind(REFERRAL_FARM_CATEGORY)
+    .bind(tier.key())
+    .bind(ts(now))
+    .fetch_optional(&state.db)
+    .await
+    .unwrap_or(None);
+    if active.is_some() {
+        return false;
+    }
+    let expires_at = (role == FarmRole::Main).then(|| ts(now + ChronoDuration::days(tier.ttl_days())));
+    let place = json!({ "kind": "referral_farm", "role": role.key() });
+    let inserted = sqlx::query(
+        "INSERT INTO moderation_violations
+            (id, username, report_id, category, tier, gross, expires_at, review_pending,
+             place, fragment, source, created_at)
+         VALUES (?, ?, NULL, ?, ?, 0, ?, 0, ?, '[]', 'antifraud', ?)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(username)
+    .bind(REFERRAL_FARM_CATEGORY)
+    .bind(tier.key())
+    .bind(expires_at)
+    .bind(place.to_string())
+    .bind(ts(now))
+    .execute(&state.db)
+    .await;
+    if let Err(e) = inserted {
+        error!("antifraud: запись меры за накрутку рефералки {}: {}", username, e);
         return false;
     }
     refresh_restriction_cache(state, username).await;
@@ -2274,6 +2349,7 @@ fn violation_summary(row: &sqlx::sqlite::SqliteRow, now: &str) -> Value {
     let category: String = row.get("category");
     let info = category_by_key(&category);
     let antifraud = category == ANTIFRAUD_CATEGORY;
+    let referral_farm = category == REFERRAL_FARM_CATEGORY;
     let tier = Tier::parse(&row.get::<String, _>("tier")).unwrap_or(Tier::Violation);
     let revoked = row.get::<Option<String>, _>("revoked_at").is_some();
     let expires: Option<String> = row.get("expires_at");
@@ -2282,10 +2358,24 @@ fn violation_summary(row: &sqlx::sqlite::SqliteRow, now: &str) -> Value {
     json!({
         "id": row.get::<String, _>("id"),
         "tier": tier.key(),
-        "tierTitle": if antifraud { "Защитная приостановка" } else { tier.title() },
-        "antifraud": antifraud,
+        "tierTitle": if antifraud {
+            "Защитная приостановка"
+        } else if referral_farm && tier == Tier::Serious {
+            "Блокировка аккаунта"
+        } else {
+            tier.title()
+        },
+        "antifraud": antifraud || referral_farm,
+        "referralFarm": referral_farm,
+        "farmRole": place.get("role").cloned().unwrap_or(Value::Null),
         "rule": info.map(|c| c.rule).unwrap_or(""),
-        "title": if antifraud { "Подозрительная активность" } else { info.map(|c| c.title).unwrap_or("Нарушение правил") },
+        "title": if referral_farm {
+            "Накрутка реферальной программы"
+        } else if antifraud {
+            "Подозрительная активность"
+        } else {
+            info.map(|c| c.title).unwrap_or("Нарушение правил")
+        },
         "createdAt": row.get::<String, _>("created_at"),
         "expiresAt": expires,
         "ttlDays": tier.ttl_days(),
@@ -2294,7 +2384,7 @@ fn violation_summary(row: &sqlx::sqlite::SqliteRow, now: &str) -> Value {
         "reviewPending": row.get::<i64, _>("review_pending") != 0,
         "appealStatus": row.get::<Option<String>, _>("appeal_status"),
         "place": place,
-        "placeLabel": if antifraud { "Автоматическая защита от мошенничества".to_string() } else { place_label(&place) },
+        "placeLabel": if antifraud || referral_farm { "Автоматическая защита от мошенничества".to_string() } else { place_label(&place) },
     })
 }
 

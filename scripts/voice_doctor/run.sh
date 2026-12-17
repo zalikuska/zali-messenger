@@ -43,6 +43,10 @@ run "spatial voices: pan only through a live graph to the chosen speakers (real 
     node scripts/voice_doctor/check_spatial_voices.mjs
 run "sub-channels: voice_state.sub, per-zone volume 0%/30% defaults (real client code)" \
     node scripts/voice_doctor/check_sub_channels.mjs
+run "deafen: headphones off mutes the mic, pressing the mic brings both back (real client code)" \
+    node scripts/voice_doctor/check_deafen_mic.mjs
+run "dead graph: WebAudio path silent while RTP speaks → peer falls back to <audio> (real client code)" \
+    node scripts/voice_doctor/check_dead_graph.mjs
 run "mic fade: mute fades out then disables, unmute ramps up from zero (real client code)" \
     node scripts/voice_doctor/check_mic_fade.mjs
 

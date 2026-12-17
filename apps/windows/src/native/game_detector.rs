@@ -33,7 +33,7 @@ use super::{dispatch_ui_event, AppEvent, UiBusEvent};
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Папки внутри каталога лаунчера, которые не игры: рантаймы и инструменты.
-const NOT_GAME_FOLDERS: [&str; 11] = [
+const NOT_GAME_FOLDERS: [&str; 12] = [
     "steamworks",
     "steamvr",
     "wallpaper engine",
@@ -41,6 +41,7 @@ const NOT_GAME_FOLDERS: [&str; 11] = [
     "proton",
     "source sdk",
     "steam controller",
+    "epic online services",
     "blender",
     "aseprite",
     "krita",
@@ -572,6 +573,11 @@ mod tests {
         assert!(classify(
             &process(2, "chrome.exe", Some(r"C:\Program Files\Google\Chrome\chrome.exe")),
             &catalog()
+        )
+        .is_none());
+        // Служебная папка Epic (оверлей EOS) лежит рядом с играми, но игрой не является.
+        assert!(launcher_game_folder(
+            r"C:\Program Files (x86)\Epic Games\Epic Online Services\EOSOverlay\EOSOverlayRenderer-Win64-Shipping.exe"
         )
         .is_none());
         // Сама папка без файла внутри — не игра.

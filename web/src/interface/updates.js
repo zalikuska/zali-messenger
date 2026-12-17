@@ -128,9 +128,11 @@ ZaliMixin(ZaliInterface, class {
             el.textContent = 'ZaliMessenger';
             el.className = 'tb-brand';
             el.removeAttribute('data-channel');
-            el.removeAttribute('role');
-            el.removeAttribute('tabindex');
-            el.removeAttribute('title');
+            // Без обновления клик открывает состояние соединения (connection_info.js).
+            el.setAttribute('role', 'button');
+            el.setAttribute('aria-haspopup', 'true');
+            el.setAttribute('tabindex', '0');
+            el.title = 'Состояние соединения';
             this.renderUpdateStrip();
             return;
         }
@@ -150,6 +152,7 @@ ZaliMixin(ZaliInterface, class {
         el.className = `tb-brand is-update${status.critical ? ' is-critical' : ''}${status.downloading ? ' is-downloading' : ''}`;
         el.setAttribute('data-channel', channel);
         el.setAttribute('role', 'button');
+        el.removeAttribute('aria-haspopup');
         el.setAttribute('tabindex', '0');
         el.title = hint;
         if (el.textContent !== text) el.textContent = text;

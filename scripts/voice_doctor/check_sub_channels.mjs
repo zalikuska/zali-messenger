@@ -56,13 +56,41 @@ console.log('\n== громкость конкретной зоны (нажати
     a.setZoneVolumePercent('A', 70);
     record('A на 70 %, B по умолчанию 0 %', Math.abs(a.subZoneFactor('anya') - 0.7) < 1e-9 && a.subZoneFactor('petya') === 0, `${a.subZoneFactor('anya')} / ${a.subZoneFactor('petya')}`);
     a.setZoneVolumePercent('', 40);
-    record('основной канал можно приглушить отдельно', Math.abs(a.subZoneFactor('vasya') - 0.4) < 1e-9);
+    record('ползунок основного канала — громкость ИЗВНЕ: внутри него друг друга слышно на 100 %', a.subZoneFactor('vasya') === 1);
+    const inSub = client({ mine: 'A', states: { anya: { sub: 'A' }, vasya: { sub: '' } } });
+    inSub.audioPrefs.zoneVolumes = { '': 40, A: 0 };
+    record('из подканала основной канал слышен на своём ползунке (40 %)', Math.abs(inSub.subZoneFactor('vasya') - 0.4) < 1e-9);
+    record('ползунок подканала на 0 не глушит людей ВНУТРИ подканала', inSub.subZoneFactor('anya') === 1);
+    const outside = client({ mine: '', states: { anya: { sub: 'A' }, vasya: { sub: '' } } });
+    outside.audioPrefs.zoneVolumes = { A: 0 };
+    record('тот же ползунок для слушателя снаружи — тишина', outside.subZoneFactor('anya') === 0);
+    record('значение ползунка из своей зоны — внешнее: основной 30 %, подканал 0 %', client({ mine: '' }).zoneSliderPercent('') === 30 && client({ mine: 'A' }).zoneSliderPercent('A') === 0);
     a.setZoneVolumePercent('A', 999);
     record('зажимается 100 %', a.zoneVolumePercent('A') === 100);
     const b = client({ mine: 'A', states: { anya: { sub: 'A' }, vasya: { sub: '' } } });
     record('своя зона по умолчанию 100 %, чужая — 30 %', b.zoneVolumePercent('A') === 100 && b.zoneVolumePercent('') === 30);
     b.setZoneVolumePercent('', 80);
     record('чужая зона — своя громкость, остальные не затронуты', Math.abs(b.subZoneFactor('vasya') - 0.8) < 1e-9 && b.subZoneFactor('anya') === 1);
+}
+
+console.log('\n== перенос человека в подканал (voice_move_member.sub / voice_moved.sub) ==');
+{
+    const a = client({ mine: '', states: {} });
+    const sent = [];
+    a.sendVoiceEvent = (e) => { sent.push(e); return true; };
+    a.moveVoiceMember('anya', 's1', 'v1', { sub: 'Тихая' });
+    a.moveVoiceMember('petya', 's1', 'v2');
+    record('перенос в подканал несёт sub', sent[0]?.sub === 'Тихая' && sent[0]?.channelId === 'v1');
+    record('перенос в другой канал sub не несёт', !('sub' in sent[1]));
+    a.voice.serverId = 's1'; a.voice.channelId = 'v1';
+    let joined = 0, set = null;
+    a.joinVoiceChannel = async () => { joined += 1; };
+    a.setVoiceSubChannel = (v) => { set = v; };
+    a.showToast = () => {};
+    await a.onVoiceMoved({ serverId: 's1', channelId: 'v1', sub: 'Игры', by: 'admin' });
+    record('нас перенесли в подканал: метка ставится, из канала не выходим', set === 'Игры' && joined === 0);
+    await a.onVoiceMoved({ serverId: 's1', channelId: 'v9', sub: 'Игры', by: 'admin' });
+    record('sub чужого канала игнорируется', set === 'Игры' && joined === 0);
 }
 
 console.log('\n== личный звонок подканалов не знает ==');

@@ -549,7 +549,18 @@ ZaliMixin(ZaliInterface, class {
         // Самопрослушивание держит микрофон заглушённым; нажатие «микрофон» — это
         // «хочу говорить»: слушать себя прекращаем, а мьют переворачивает ниже.
         if (this._selfListen) this.stopSelfListen({ restoreMute: false });
-        if (!this.setVoiceMuted(!this.voice.muted)) return;
+        // «Наушники» выключили — выключился и микрофон. Нажатие на микрофон тогда значит «хочу
+        // говорить», а говорить, не слыша, нельзя: звук возвращается вместе с микрофоном (как в
+        // Discord). Раньше оживал один микрофон, а звук оставался выключенным.
+        const wasDeafened = !!this.voice.deafened;
+        if (wasDeafened) {
+            this.voice.deafened = false;
+            this.applyVoiceDeafenState();
+        }
+        if (!this.setVoiceMuted(wasDeafened ? false : !this.voice.muted)) {
+            if (wasDeafened) this.renderVoicePanel();
+            return;
+        }
         this.renderVoicePanel();
         // Размут не должен «получаться» только на экране: дорожка могла умереть (оболочка
         // закрыла нативный микрофон, устройство пропало) — тогда переоткрываем её сейчас,

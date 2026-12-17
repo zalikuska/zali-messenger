@@ -724,7 +724,7 @@ ZaliMixin(ZaliInterface, class {
         this.setConnectionStatus(connected);
     }
 
-    // Заметная подпись о связи (#wsPill, полоса на телефоне `body.ws-offline`) не показывает
+    // Заметная подпись о связи (полоса на телефоне `body.ws-offline`, кольцо на аватарке) не показывает
     // обрыв сразу. Сокет переподключается сам, и большинство обрывов секундные: смена сети,
     // сон, серия «receive failure» подряд (журнал macOS: четыре обрыва за 8 с, сокет поднялся).
     // Раньше каждый такой обрыв показывал «Переподключение…», хотя связь не терялась. Обрыв
@@ -751,19 +751,29 @@ ZaliMixin(ZaliInterface, class {
 
     applyConnectionNotice(connected) {
         this._wsNoticeOffline = !connected;
-        const pill = document.getElementById('wsPill');
-        const lbl  = document.getElementById('wsLabel');
-        if (pill) pill.className = 'ws-pill' + (connected ? ' on' : '');
-        if (lbl)  lbl.textContent = connected ? 'Подключено' : 'Переподключение...';
-        // Body-level flag so the mobile shell can surface a slim reconnect strip
-        // (the desktop #wsPill is hidden on mobile). Only marks "not connected"
-        // once a first status has arrived, so the strip doesn't flash on boot.
+        // Body-level flag so the mobile shell can surface a slim reconnect strip.
+        // Only marks "not connected" once a first status has arrived, so the strip
+        // doesn't flash on boot. На десктопе обрыв виден кольцом на своей аватарке
+        // (updateMeStatusDot), подробности — по клику на «ZaliMessenger» в заголовке.
         document.body?.classList.toggle('ws-offline', !connected);
+    }
+
+    // Нет живого сокета (обрыв, перезапуск приложения, ещё не подключились) — то, что
+    // приходит по нему в реальном времени, устарело: кто в голосовых каналах, идущий звонок.
+    // Это норма на пару секунд, но выглядело как ни в чём не бывало, — поэтому `net-stale`
+    // на body приглушает эти элементы (CSS: «Нет связи»). Без сессии (гость, вход) сокета нет
+    // по определению — приглушать нечего. Короткие обрывы CSS пропускает задержкой.
+    syncNetStale() {
+        const stale = !!this.S.session?.token && this.S.wsOn !== true;
+        if (document.body && document.body.classList.contains('net-stale') !== stale) {
+            document.body.classList.toggle('net-stale', stale);
+        }
     }
 
     setConnectionStatus(connected) {
         const wasOn = !!this.S.wsOn;
         this.S.wsOn = !!connected;
+        this.syncNetStale();
         this.paintConnectionNotice(!!connected);
         // Точка статуса на своей аватарке в сайдбаре (device_activity.js).
         this.updateMeStatusDot();

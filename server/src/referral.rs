@@ -12,7 +12,7 @@
 //! ответа собеседника и каналы серверов меньше чем на `MIN_SERVER_MEMBERS` человек.
 
 use crate::{
-    moderation, run_immediate_tx, send_payload_to_user, trim_limited, AppState, CoinTxOutcome,
+    antifraud, moderation, run_immediate_tx, send_payload_to_user, trim_limited, AppState, CoinTxOutcome,
     VerifiedUser,
 };
 use axum::{
@@ -121,24 +121,6 @@ async fn activity_points(pool: &SqlitePool, referee: &str, referrer: &str) -> Re
     Ok(days.into_iter().map(|count| count.min(DAILY_MESSAGE_CAP) + DAY_BONUS).sum())
 }
 
-/// Приведённый сидит с того же устройства, что и пригласивший или уже оплаченный
-/// приведённый того же человека, — это один человек, а не новый.
-async fn same_device(pool: &SqlitePool, referee: &str, referrer: &str) -> Result<bool, sqlx::Error> {
-    let shared: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM antifraud_fingerprints a
-         JOIN antifraud_fingerprints b ON b.kind = a.kind AND b.fp = a.fp
-         WHERE a.kind = 'device' AND lower(a.username) = lower(?1)
-           AND (lower(b.username) = lower(?2)
-                OR lower(b.username) IN (SELECT lower(referee) FROM referrals
-                                         WHERE referrer = ?2 AND referee != ?1 AND status = 'paid'))",
-    )
-    .bind(referee)
-    .bind(referrer)
-    .fetch_one(pool)
-    .await?;
-    Ok(shared > 0)
-}
-
 enum PayOutcome {
     Paid,
     Skipped,
@@ -148,6 +130,28 @@ impl CoinTxOutcome for PayOutcome {
     fn commits(&self) -> bool {
         matches!(self, PayOutcome::Paid)
     }
+}
+
+/// Накрутка своими аккаунтами (`antifraud::check_referral_farm`): награда не платится, а
+/// подставные — приостановлены, основной — предупреждён. `true`, если приглашение отклонено.
+async fn block_if_farmed(state: &Arc<AppState>, referee: &str, referrer: &str) -> Result<bool, sqlx::Error> {
+    let Some(fakes) = antifraud::check_referral_farm(state, referee, referrer).await? else {
+        return Ok(false);
+    };
+    // Уже выплаченное не отбираем, ожидающее — закрываем у всех подставных сразу.
+    for fake in &fakes {
+        sqlx::query("UPDATE referrals SET status = 'blocked' WHERE lower(referee) = lower(?) AND status = 'pending'")
+            .bind(fake)
+            .execute(&state.db)
+            .await?;
+    }
+    // Проверялся этот приглашённый, а наказаны могли быть его «братья»: сам он, если живой,
+    // остаётся в игре и получает награду в обычном порядке.
+    let itself = fakes.iter().any(|fake| fake.eq_ignore_ascii_case(referee));
+    if itself {
+        info!("[REFERRAL] {} → {}: не засчитано, накрутка своими аккаунтами", referee, referrer);
+    }
+    Ok(itself)
 }
 
 /// Пересчитывает баллы одного ожидающего приглашения и, если порог взят, платит.
@@ -164,12 +168,7 @@ async fn settle(state: &Arc<AppState>, referee: &str, referrer: &str) -> Result<
     if points < REFERRAL_THRESHOLD {
         return Ok(());
     }
-    if same_device(&state.db, referee, referrer).await? {
-        sqlx::query("UPDATE referrals SET status = 'blocked' WHERE referee = ? AND status = 'pending'")
-            .bind(referee)
-            .execute(&state.db)
-            .await?;
-        info!("[REFERRAL] {} → {}: не засчитано, общее устройство", referee, referrer);
+    if block_if_farmed(state, referee, referrer).await? {
         return Ok(());
     }
     // Под мерой модерации — не платим сейчас, но и не отказываем навсегда.
@@ -398,10 +397,17 @@ pub(crate) async fn claim_referral(
     .execute(&state.db)
     .await;
     match inserted {
-        Ok(done) if done.rows_affected() == 1 => match overview(&state, &username).await {
-            Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),
-            Err(e) => failed("обзор", e),
-        },
+        Ok(done) if done.rows_affected() == 1 => {
+            // Накрутка видна уже в момент указания пригласившего: приглашённый сидит с того же
+            // устройства или адреса. Награды всё равно не будет, но мера нужна сразу.
+            if let Err(e) = block_if_farmed(&state, &username, &referrer).await {
+                error!("[REFERRAL] проверка накрутки {} → {}: {}", username, referrer, e);
+            }
+            match overview(&state, &username).await {
+                Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),
+                Err(e) => failed("обзор", e),
+            }
+        }
         Ok(_) => (StatusCode::CONFLICT, "Этого человека пригласили вы — наоборот не получится").into_response(),
         Err(e) => failed("запись приглашения", e),
     }

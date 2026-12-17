@@ -42,7 +42,7 @@ final class GameDetector {
     /// Папки внутри steamapps/common, которые не игры: рантаймы и инструменты.
     private static let notGameFolders: [String] = [
         "steamworks", "steamvr", "wallpaper engine", "steam linux runtime", "proton",
-        "source sdk", "steam controller", "blender", "aseprite", "krita", "godot",
+        "source sdk", "steam controller", "epic online services", "blender", "aseprite", "krita", "godot",
     ]
 
     /// Запись каталога. `path` — необязательная подстрока пути к exe: запись подходит,

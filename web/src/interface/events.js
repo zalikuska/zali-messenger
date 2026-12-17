@@ -28,7 +28,6 @@ ZaliMixin(ZaliInterface, class {
         this.bindStylerEvents();                          // выбор темы и селекторы стилизатора
         this.bindSettingsDevToggleEvents();               // «Для разработчиков» в настройках
         this.bindWindowChromeEvents();                    // перетаскивание окна, ресайз, горячие клавиши
-        this.bindConnectionInfoEvents();                  // клик по точке соединения: попап со статусом, пингом и скоростью
         this.bindProfileEvents();                         // оверлей профиля: вкладки, комментарии, стена автографов
         this.bindAddonEvents();                           // аддоны хаба и «Свернуть» в верхней полосе (после кнопок окна)
         this.bindAddonStoreEvents();                      // магазин аддонов во вкладке «Аддоны»
@@ -64,20 +63,20 @@ ZaliMixin(ZaliInterface, class {
                     this.openVoiceSubCreate();
                     return;
                 }
-                // Нажатие на подканал — громкость именно его (и «перейти» туда, если мы не в нём).
+                // ЛКМ по подканалу — войти в него (по своему — ничего). Громкость — только ПКМ.
                 const subGroup = e.target.closest('.svm-group');
                 if (subGroup) {
                     e.stopPropagation();
-                    const label = subGroup.querySelector('.svm-group-name')?.textContent || 'Подканал';
                     const sub = subGroup.getAttribute('data-sub') || '';
-                    this.openVoiceZoneContextMenu(sub, label, e.clientX, e.clientY);
+                    if (sub !== String(this.voice?.subChannel || '')) this.setVoiceSubChannel(sub);
                     return;
                 }
-                // Нажатие на голосовой канал, в звонке которого мы сидим, — громкость основного канала.
+                // ЛКМ по голосовому каналу, в звонке которого мы сидим из подканала, — вернуться в основной
+                // канал. Громкость — только ПКМ (openVoiceZoneContextMenu).
                 const callRow = e.target.closest('.sidebar-channel.in-call[data-channel-kind="voice"]');
-                if (callRow && !e.target.closest('.contact-actions') && callRow.nextElementSibling?.classList?.contains('has-subs')) {
+                if (callRow && !e.target.closest('.contact-actions') && String(this.voice?.subChannel || '') !== '') {
                     e.stopPropagation();
-                    this.openVoiceZoneContextMenu('', callRow.querySelector('.contact-name')?.textContent || 'Основной канал', e.clientX, e.clientY);
+                    this.setVoiceSubChannel('');
                     return;
                 }
                 // In servers mode the sidebar lists the selected server's channels.
@@ -197,6 +196,20 @@ ZaliMixin(ZaliInterface, class {
         const dropTarget = (e) => {
             const drag = this._voiceDrag;
             if (!drag) return null;
+            // Подканал того же канала: заголовок или ветка → этот подканал; строка самого канала → основной канал.
+            const zone = e.target.closest('.svm-branch, .svm-group');
+            const holder = (zone || e.target).closest?.('.sidebar-voice-members[data-channel-kind="voice"]');
+            if (zone && holder && holder.getAttribute('data-channel-id') === drag.fromChannelId) {
+                const head = zone.matches('.svm-group') ? zone : zone.querySelector('.svm-group');
+                const sub = head?.getAttribute('data-sub') ?? '';
+                if (sub === drag.fromSub) return null;
+                return { row: head, sub, channelId: drag.fromChannelId };
+            }
+            const own = e.target.closest('.sidebar-channel[data-channel-kind="voice"]');
+            if (own && own.getAttribute('data-channel-id') === drag.fromChannelId && own.getAttribute('data-server-id') === drag.serverId) {
+                if (drag.fromSub === '') return null;
+                return { row: own, sub: '', channelId: drag.fromChannelId };
+            }
             const row = e.target.closest('.sidebar-channel[data-channel-kind="voice"], .sidebar-voice-members[data-channel-kind="voice"]');
             if (!row) return null;
             const channelId = row.getAttribute('data-channel-id');
@@ -211,6 +224,8 @@ ZaliMixin(ZaliInterface, class {
                 name: member.getAttribute('data-name') || '',
                 serverId: group.getAttribute('data-server-id') || '',
                 fromChannelId: group.getAttribute('data-channel-id') || '',
+                // Из какого подканала тянут: люди основного канала стоят вне `.svm-branch`.
+                fromSub: member.closest('.svm-branch')?.querySelector('.svm-group')?.getAttribute('data-sub') || '',
             };
             member.classList.add('is-dragging');
             if (e.dataTransfer) {
@@ -237,6 +252,12 @@ ZaliMixin(ZaliInterface, class {
             if (!target || !drag) return;
             e.preventDefault();
             const me = String(this.myName?.() || '').trim().toLowerCase();
+            if (typeof target.sub === 'string') {
+                // Перенос между подканалами одного канала: себя — сразу, другого — просьбой серверу.
+                if (drag.name.toLowerCase() === me) this.setVoiceSubChannel(target.sub);
+                else this.moveVoiceMember(drag.name, drag.serverId, target.channelId, { sub: target.sub });
+                return;
+            }
             if (drag.name.toLowerCase() === me) {
                 void this.joinVoiceChannel({ serverId: drag.serverId, channelId: target.channelId });
             } else {
@@ -2210,21 +2231,29 @@ ZaliMixin(ZaliInterface, class {
         const titlebar = document.getElementById('titlebar');
         if (titlebar && this.nativeSupports('windowDrag')) {
             titlebar.addEventListener('mousedown', (e) => {
-                if (!e.target.closest('.ws-pill') && !e.target.closest('.hdr-btn') && !e.target.closest('.win-controls') && !e.target.closest('.tb-call') && !e.target.closest('.tb-addon') && !e.target.closest('.tb-announce-close') && !e.target.closest('.tb-brand.is-update')) {
+                if (!e.target.closest('.tb-brand') && !e.target.closest('.hdr-btn') && !e.target.closest('.win-controls') && !e.target.closest('.tb-call') && !e.target.closest('.tb-addon') && !e.target.closest('.tb-announce-close')) {
                     this.postNativeMessage({ type: NativeMessageTypes.START_DRAG });
                 }
             });
         }
 
-        // Ярлык обновления в заголовке (updates.js, renderTitlebarUpdate).
+        // Надпись «ZaliMessenger» в заголовке: пока есть обновление — это ярлык обновления
+        // (updates.js, renderTitlebarUpdate), в остальное время — попап состояния соединения
+        // (connection_info.js; прежняя точка справа убрана).
         const tbBrand = document.getElementById('tbBrand');
         if (tbBrand) {
-            tbBrand.addEventListener('click', () => this.handleTitlebarUpdateClick());
+            const activate = () => {
+                if (tbBrand.classList.contains('is-update')) this.handleTitlebarUpdateClick();
+                else this.toggleConnectionInfo();
+            };
+            tbBrand.addEventListener('click', (e) => {
+                e.stopPropagation();
+                activate();
+            });
             tbBrand.addEventListener('keydown', (e) => {
-                if ((e.key === 'Enter' || e.key === ' ') && tbBrand.classList.contains('is-update')) {
-                    e.preventDefault();
-                    this.handleTitlebarUpdateClick();
-                }
+                if (e.key !== 'Enter' && e.key !== ' ') return;
+                e.preventDefault();
+                activate();
             });
         }
 
@@ -2241,20 +2270,13 @@ ZaliMixin(ZaliInterface, class {
         // NativeCapabilities::window_controls in apps/windows/src/native.rs).
         if (titlebar && this.nativeSupports('windowControls')) {
             titlebar.classList.add('has-window-controls');
-            // Windows only: the connection pill moves to the left of the titlebar so
-            // it doesn't crowd the window controls on the right. macOS/browser keep
-            // it on the right (default DOM position, untouched here).
-            const tbL = titlebar.querySelector('.tb-l');
-            const wsPill = document.getElementById('wsPill');
-            if (tbL && wsPill) {
-                tbL.insertBefore(wsPill, tbL.firstChild);
-            }
             // Компактный идущий звонок — на стороне, противоположной кнопкам окна:
-            // на Windows они справа, звонок уходит влево, следом за индикатором
-            // связи. В macOS (светофор слева) и в браузере он остаётся справа.
+            // на Windows они справа, звонок уходит влево. В macOS (светофор слева)
+            // и в браузере он остаётся справа.
+            const tbL = titlebar.querySelector('.tb-l');
             const tbCall = document.getElementById('tbCall');
             if (tbL && tbCall) {
-                tbL.insertBefore(tbCall, wsPill ? wsPill.nextSibling : tbL.firstChild);
+                tbL.insertBefore(tbCall, tbL.firstChild);
             }
             document.getElementById('winMinBtn')?.addEventListener('click', () => {
                 this.postNativeMessage({ type: NativeMessageTypes.MINIMIZE_WINDOW });
@@ -2266,7 +2288,7 @@ ZaliMixin(ZaliInterface, class {
                 this.postNativeMessage({ type: NativeMessageTypes.CLOSE_WINDOW });
             });
             titlebar.addEventListener('dblclick', (e) => {
-                if (!e.target.closest('.ws-pill') && !e.target.closest('.hdr-btn') && !e.target.closest('.win-controls') && !e.target.closest('.tb-call') && !e.target.closest('.tb-addon') && !e.target.closest('.mobile-menu-btn') && !e.target.closest('.tb-announce-close') && !e.target.closest('.tb-brand.is-update')) {
+                if (!e.target.closest('.tb-brand') && !e.target.closest('.hdr-btn') && !e.target.closest('.win-controls') && !e.target.closest('.tb-call') && !e.target.closest('.tb-addon') && !e.target.closest('.mobile-menu-btn') && !e.target.closest('.tb-announce-close')) {
                     this.postNativeMessage({ type: NativeMessageTypes.MAXIMIZE_WINDOW });
                 }
             });

@@ -56,6 +56,16 @@ const MAX_SINCE_AGE_MS: i64 = 7 * 24 * 3600 * 1000;
 
 const SOURCES: [&str; 3] = ["process", "steam", "manual"];
 
+/// Служебные «игры», которые клиенты (в том числе уже установленные старых версий)
+/// принимают за игру по имени папки лаунчера. Статус с таким названием не принимается,
+/// а прежние записи истории стираются при старте (`init_game_history_table`).
+const NOT_GAMES: [&str; 1] = ["epic online services"];
+
+fn is_not_a_game(name: &str) -> bool {
+    let lowered = name.to_lowercase();
+    NOT_GAMES.iter().any(|skip| lowered.contains(skip))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct GameActivity {
     pub(crate) name: String,
@@ -111,7 +121,7 @@ pub(crate) fn parse_activity(value: &Value, now_ms: i64) -> Option<GameActivity>
         }
     }
     let name = clean_text(object.get("name").and_then(Value::as_str).unwrap_or(""), MAX_NAME_CHARS);
-    if name.is_empty() {
+    if name.is_empty() || is_not_a_game(&name) {
         return None;
     }
     let id = clean_text(object.get("id").and_then(Value::as_str).unwrap_or(""), MAX_ID_CHARS);
@@ -286,6 +296,13 @@ pub(crate) async fn init_game_history_table(pool: &sqlx::SqlitePool) {
     .execute(pool)
     .await
     .expect("Ошибка создания таблицы user_game_history");
+    for skip in NOT_GAMES {
+        sqlx::query("DELETE FROM user_game_history WHERE lower(game) LIKE ?")
+            .bind(format!("%{skip}%"))
+            .execute(pool)
+            .await
+            .ok();
+    }
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_user_game_history_recent
          ON user_game_history (username, last_played DESC)",
@@ -628,6 +645,8 @@ mod tests {
         assert!(parse_activity(&json!("Quake"), 0).is_none());
         assert!(parse_activity(&json!({ "name": "   " }), 0).is_none());
         assert!(parse_activity(&json!({ "kind": "music", "name": "Song" }), 0).is_none());
+        // Служебная папка лаунчера Epic — не игра, даже от старого клиента.
+        assert!(parse_activity(&json!({ "name": "Epic Online Services" }), 0).is_none());
     }
 
     #[test]

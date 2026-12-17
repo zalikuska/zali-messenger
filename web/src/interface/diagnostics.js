@@ -243,6 +243,28 @@ ZaliMixin(ZaliInterface, class {
                 entry.lastJbEmitted = jbEmitted;
             }
             const arriving = inBytes > prevIn;
+            // Усиленный путь (prefs.js, applyRemoteBoost) играет голос через WebAudio, а <audio>
+            // при этом молчит (volume 0). Если собеседник говорит (decoded audioLevel из RTP), а
+            // MediaStreamSource того же потока отдаёт тишину два замера подряд (20 с), граф мёртв —
+            // для слушающего это «слышно всех, кроме одного», хотя у остальных всё в порядке.
+            // Возвращаем этого человека на <audio>; граф для него больше не берётся, пока не
+            // пересоздан источник (новый поток, новый meter).
+            const gMeter = this.voice.meterRemote?.get(peer);
+            if (gMeter && this.voice.remoteBoost?.has(peer) && !gMeter.graphDead) {
+                const fresh = typeof gMeter.lastDbAt === 'number' && performance.now() - gMeter.lastDbAt < 3000;
+                const speaking = arriving && typeof level === 'number' && level > 0.02;
+                if (speaking && fresh && gMeter.lastDb < -85) {
+                    entry.graphSilentTicks = (entry.graphSilentTicks || 0) + 1;
+                    if (entry.graphSilentTicks >= 2) {
+                        gMeter.graphDead = true;
+                        entry.graphSilentTicks = 0;
+                        this.voiceTrace?.('remote-boost-dead', { peer, rxLevel: Math.round(level * 1000) / 1000, analyserDb: Math.round(gMeter.lastDb) }, 'WARN');
+                        this.applyRemoteBoost?.(peer);
+                    }
+                } else {
+                    entry.graphSilentTicks = 0;
+                }
+            }
             // A dead upstream is as silent as a dead downstream and used to be
             // invisible here: the old line reported only what we RECEIVE, so "он меня
             // не слышит" had no evidence at all. A muted mic legitimately stops the

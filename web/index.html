@@ -168,7 +168,7 @@
             </div>
             <div class="tb-c">
                 <span class="tb-c-main">
-                <span class="tb-brand" id="tbBrand">ZaliMessenger</span>
+                <span class="tb-brand" id="tbBrand" role="button" aria-haspopup="true" tabindex="0" title="Состояние соединения">ZaliMessenger</span>
                 <span class="tb-sep">/</span>
                 <span class="tb-chat" id="tbChat">Загрузка...</span>
                 <span class="tb-addon-title" id="tbAddonTitle"></span>
@@ -191,10 +191,6 @@
                      (web/src/interface/voice_ui.js); на Windows переезжает в .tb-l —
                      подальше от кнопок окна (bindWindowChromeEvents). -->
                 <div class="tb-call" id="tbCall" hidden></div>
-                <div class="ws-pill" id="wsPill">
-                    <span class="ws-dot" id="wsDot"></span>
-                    <span id="wsLabel">Подключение...</span>
-                </div>
                 <div class="win-controls" id="winControls">
                     <button class="win-btn win-btn-min" id="winMinBtn" type="button" aria-label="Свернуть">
                         <svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><line x1="0" y1="5" x2="10" y2="5" stroke="currentColor" stroke-width="1"/></svg>

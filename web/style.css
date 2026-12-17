@@ -373,8 +373,13 @@ button {
     display: none;
 }
 
+/* Обычный flex с потолком в ширину колонки, а не inline-flex: у inline-flex ширина
+   считалась по тексту целиком, ellipsis не срабатывал, и «×» уезжал за правый край окна
+   (длинное объявление — до 240 символов): закрыть его было нечем. */
 .titlebar.has-announcement .tb-announce {
-    display: inline-flex;
+    display: flex;
+    max-width: 100%;
+    min-width: 0;
 }
 
 .tb-announce-text {
@@ -496,13 +501,6 @@ button {
     border-color: rgba(var(--accent-rgb), .28);
     background: rgba(var(--accent-rgb), .08);
     box-shadow: 0 0 0 2px var(--lime-dim);
-}
-
-.ws-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    border-radius: 999px;
 }
 
 .mobile-backdrop {
@@ -697,15 +695,6 @@ button {
 
 body[data-ui-v2="off"] #mobileHubBtn {
     display: none;
-}
-
-.ws-dot {
-    border-radius: 50%;
-    background: var(--red);
-}
-
-.ws-pill.on .ws-dot {
-    background: var(--lime);
 }
 
 .body {
@@ -2866,6 +2855,7 @@ body.is-mobile-layout .view.active {
     opacity: .45;
 }
 .sidebar-channel.drop-target,
+.svm-group.drop-target,
 .sidebar-voice-members.drop-target {
     box-shadow: inset 0 0 0 2px rgb(var(--accent-rgb));
     border-radius: var(--r-md, 10px);
@@ -10228,9 +10218,6 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
         --dock-ink: var(--f-on-accent);
     }
 
-    /* Desktop status pill is hidden; the mobile reconnect strip takes over. */
-    .ws-pill { display: none; }
-
     /* Полоса связи для всех экранов — просто более высокий верхний отступ: шапки,
        настройки, хаб и кошелёк уже считают от него, и у каждого остаётся свой зазор. */
     body.ws-offline {
@@ -11869,46 +11856,31 @@ body[data-design-mode="focus"] .tb-chat {
     display: none;
 }
 
-/* Нормальное состояние сокета — точка без подписи (подпись на наведении);
-   любое другое — с подписью, потому что тогда она что-то сообщает. */
-body[data-design-mode="focus"] .ws-pill {
-    position: relative;
-    justify-self: end;
-    min-width: 0;
-    height: 24px;
-    padding: 0 8px;
-    border: 0;
-    background: transparent;
-    box-shadow: none;
-    color: var(--text2);
-    font-size: 12px;
-    font-weight: 500;
-}
-
-body[data-design-mode="focus"] .ws-dot,
-body[data-design-mode="focus"] .ws-pill.on .ws-dot {
-    width: 6px;
-    height: 6px;
-    box-shadow: none;
-}
-
-body[data-design-mode="focus"] .ws-pill.on {
-    color: var(--text3);
-}
-
-/* Подпись при нормальном соединении не раскрывается ни по наведению, ни иначе:
-   подробности — попапом по клику (connection_info.js). */
-body[data-design-mode="focus"] .ws-pill {
+/* Надпись «ZaliMessenger» открывает попап соединения (connection_info.js); пока есть
+   обновление, она ярлык обновления (.is-update, свои стили ниже). */
+.tb-brand {
     cursor: pointer;
 }
 
-body[data-design-mode="focus"] .ws-pill.on #wsLabel {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip: rect(0 0 0 0);
-    white-space: nowrap;
+body[data-design-mode="focus"] .tb-brand:not(.is-update):hover {
+    color: var(--text);
+}
+
+/* Нет связи (body.net-stale, state_sync.js: syncNetStale) — перезапуск приложения или
+   обрыв сокета. Что приходит по нему вживую, устарело: состав голосовых каналов и идущий
+   звонок. Приглушаем, чтобы это читалось как «ждём связь», а не «всё в порядке».
+   Прозрачность наступает с задержкой — секундный обрыв не должен мигать, возврат — сразу. */
+.sidebar-voice-members,
+.tb-call,
+.voice-panel {
+    transition: opacity .2s ease;
+}
+
+body.net-stale .sidebar-voice-members,
+body.net-stale .tb-call,
+body.net-stale .voice-panel {
+    opacity: .38;
+    transition: opacity .35s ease 1.2s;
 }
 
 .conn-info-menu {
@@ -15429,8 +15401,7 @@ body[data-design-mode="focus"] .auth-network.is-open .auth-input {
 
 /* Экран входа: заголовок окна без чужого состояния. */
 body.auth-open .tb-sep,
-body.auth-open .tb-chat,
-body.auth-open .ws-pill {
+body.auth-open .tb-chat {
     visibility: hidden;
 }
 
@@ -19668,9 +19639,6 @@ body[data-design-mode="focus"][data-design-glow="on"] .hub-segment-indicator {
 body[data-design-mode="focus"][data-design-glow="on"] .server-rail-item.active .server-rail-avatar,
 body[data-design-mode="focus"][data-design-glow="on"] .contact.active .ava {
     box-shadow: var(--g-halo-soft);
-}
-body[data-design-mode="focus"][data-design-glow="on"] .ws-pill.on .ws-dot {
-    box-shadow: 0 0 8px rgba(var(--accent-rgb),calc(.8 * var(--glow-k)));
 }
 body[data-design-mode="focus"][data-design-glow="on"] .composer-focus-icon,
 body[data-design-mode="focus"][data-design-glow="on"] .game-activity-line {
@@ -31834,13 +31802,13 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
     display: flex;
     flex-direction: column;
 }
+/* Без цветной подложки (2026-12-17): полоса прозрачная, раскладка прежняя — аватарка заходит
+   на неё на половину, в углу кнопка «закрыть». */
 .ps-cover {
     position: relative;
     flex: 0 0 auto;
     height: 92px;
-    background: var(--ps-fill-strong);
 }
-.ps-cover[style*="--ps-cover"] { background: color-mix(in srgb, var(--ps-cover) 82%, rgb(var(--bg-rgb))); }
 .ps-close {
     position: absolute;
     top: 12px;
@@ -31867,7 +31835,7 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
     gap: 2px;
     margin-top: -46px;
     padding: 0 20px;
-    /* Поверх обложки (она position: relative и иначе перекрывала бы аватарку). */
+    /* Поверх полосы (она position: relative и иначе перекрывала бы аватарку). */
     position: relative;
     z-index: 1;
 }
@@ -31999,30 +31967,6 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
 .ps-error { margin: 0; font-size: 13px; color: var(--danger-fg); }
 .ps-editor { gap: 12px; }
 .ps-editor > .ps-input, .ps-editor > .ps-btn { width: 100%; }
-.ps-swatches { display: flex; flex-wrap: wrap; gap: 8px; padding: 2px; }
-.ps-swatch {
-    position: relative;
-    width: 26px;
-    height: 26px;
-    padding: 0;
-    border: 0;
-    border-radius: 50%;
-    background: var(--sw, var(--ps-fill-strong));
-    cursor: pointer;
-}
-.ps-swatch.is-none::after {
-    content: "";
-    position: absolute;
-    left: 5px;
-    right: 5px;
-    top: 50%;
-    height: 2px;
-    border-radius: 1px;
-    background: var(--text);
-    opacity: var(--meta-45, .45);
-    transform: rotate(-45deg);
-}
-.ps-swatch.is-on { box-shadow: 0 0 0 2px var(--ps-solid), 0 0 0 4px var(--text); }
 .ps-icon-btn {
     flex: 0 0 auto;
     width: var(--ps-ctl);

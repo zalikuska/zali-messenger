@@ -393,15 +393,30 @@ ZaliMixin(ZaliInterface, class {
         if (this.S?.navMode === 'servers') this.renderServers?.();
     }
 
-    // Громкость конкретной зоны (основной канал — '', подканал — имя), %: выбранная для неё
-    // вручную; иначе — своя зона 100, чужая — общие outside (из основного) / inside (из подканала).
+    // Громкость зоны (основной канал — '', подканал — имя) для слушателя из зоны `listener`, %:
+    // выбранная вручную для этой зоны; иначе — общие outside (слушаем из основного) / inside
+    // (слушаем из подканала). Ползунок зоны — это громкость её ИЗВНЕ.
+    zoneHeardPercent(zone, listener) {
+        const own = this.audioPrefs?.zoneVolumes?.[String(zone || '')];
+        if (Number.isFinite(own)) return Math.max(0, Math.min(100, own));
+        return this.subVolumePercent(String(listener || '') === '' ? 'outside' : 'inside');
+    }
+
+    // Как слышна зона мне сейчас: своя — всегда на полную (внутри зоны все слышат друг друга,
+    // ползунок на неё не действует), чужая — по её громкости извне.
     zoneVolumePercent(zone) {
         const z = String(zone || '');
-        const own = this.audioPrefs?.zoneVolumes?.[z];
-        if (Number.isFinite(own)) return Math.max(0, Math.min(100, own));
         const mine = String(this.voice?.subChannel || '');
         if (z === mine) return 100;
-        return this.subVolumePercent(mine === '' ? 'outside' : 'inside');
+        return this.zoneHeardPercent(z, mine);
+    }
+
+    // Значение ползунка зоны: громкость её извне. Из самой зоны показываем то, что услышал бы
+    // посторонний: основной канал — из подканала, подканал — из основного.
+    zoneSliderPercent(zone) {
+        const z = String(zone || '');
+        const mine = String(this.voice?.subChannel || '');
+        return this.zoneHeardPercent(z, z === mine ? (z === '' ? 'sub' : '') : mine);
     }
 
     setZoneVolumePercent(zone, percent) {
@@ -544,8 +559,10 @@ ZaliMixin(ZaliInterface, class {
         // заменила бы живой <audio>), и выбранные динамики графу доступны (без
         // AudioContext.setSinkId, как в WebKit, граф играл бы в системные по умолчанию).
         const sinkOk = !this.audioPrefs?.speakerDeviceId || typeof ctx?.setSinkId === 'function';
-        const graphOk = !!meter?.alive && sinkOk;
-        const wanted = (factor > 1 || graphOk) && !!ctx && !!meter?.source;
+        // `graphDead` — источник графа молчит при живом RTP (diagnostics.js: reportVoiceAudioHealth):
+        // тогда играет только <audio> (усиление выше 100 % в этом случае недоступно).
+        const graphOk = !!meter?.alive && sinkOk && !meter?.graphDead;
+        const wanted = (factor > 1 || graphOk) && !!ctx && !!meter?.source && !meter?.graphDead;
         if (wanted && ctx.state === 'suspended') ctx.resume?.().catch(() => {});
         if (!wanted || ctx.state !== 'running') {
             this.releaseRemoteBoost(name);

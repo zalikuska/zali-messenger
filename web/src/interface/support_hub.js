@@ -125,7 +125,7 @@ ZaliMixin(ZaliInterface, class {
     /** Значение справа на карточке: сколько ещё действует или чем закончилось. */
     supportCardValue(v) {
         if (v.revoked) return { value: 'Снято', meta: this.supportFormatDate(v.createdAt) };
-        if (!v.expiresAt) return { value: 'Бессрочно', meta: 'п. 6.2 Правил' };
+        if (!v.expiresAt) return { value: 'Бессрочно', meta: v.referralFarm ? 'Снять может только администрация' : 'п. 6.2 Правил' };
         if (!v.active) return { value: 'Истекло', meta: this.supportFormatDate(v.expiresAt) };
         const days = this.supportDaysLeft(v.expiresAt);
         return {
@@ -459,7 +459,7 @@ ZaliMixin(ZaliInterface, class {
         } else if (!d.expiresAt) {
             label = 'Срок';
             value = 'Бессрочно';
-            meta = 'По п. 6.2 Правил срока у этой меры нет';
+            meta = d.referralFarm ? 'Срока у этой меры нет: снять её может только администрация' : 'По п. 6.2 Правил срока у этой меры нет';
             share = 1;
         } else if (!d.active) {
             label = 'Истекло';

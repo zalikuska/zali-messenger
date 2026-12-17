@@ -727,10 +727,13 @@ ZaliMixin(ZaliInterface, class {
     }
 
     // Перенос участника (право «Переносить участников», сервер проверяет сам). Ответ — voice_move_result.
-    moveVoiceMember(target, serverId, channelId) {
+    // `sub` (строка, '' — основной канал) — перенос в подканал ТОГО ЖЕ канала, а не в другой канал.
+    moveVoiceMember(target, serverId, channelId, { sub } = {}) {
         const name = String(target || '').trim();
         if (!name || !serverId || !channelId) return false;
-        return this.sendVoiceEvent({ type: 'voice_move_member', serverId, channelId, target: name });
+        const event = { type: 'voice_move_member', serverId, channelId, target: name };
+        if (typeof sub === 'string') event.sub = sub;
+        return this.sendVoiceEvent(event);
     }
 
     // Нас перенесли в другой голосовой канал: обычный заход туда — микрофон при этом не перезапускается.
@@ -738,6 +741,15 @@ ZaliMixin(ZaliInterface, class {
         const serverId = String(payload?.serverId || '').trim();
         const channelId = String(payload?.channelId || '').trim();
         if (!serverId || !channelId) return;
+        // Перенос в подканал того же канала (поле `sub`): метку ставим себе, из канала не выходим.
+        if (typeof payload?.sub === 'string') {
+            if (this.voice.roomType !== 'channel' || this.voice.serverId !== serverId || this.voice.channelId !== channelId) return;
+            const by = String(payload?.by || '').trim() || 'Модератор';
+            const label = payload.sub || 'основной канал';
+            this.setVoiceSubChannel?.(payload.sub);
+            this.showToast?.({ title: 'Вас перенесли', text: `${by} перенёс вас в «${label}»` });
+            return;
+        }
         // Только из канала этого же сервера и только в другой канал: чужое событие или повтор.
         if (this.voice.roomType !== 'channel' || this.voice.serverId !== serverId || this.voice.channelId === channelId) return;
         const now = Date.now();

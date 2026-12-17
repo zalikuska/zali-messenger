@@ -371,7 +371,7 @@ ZaliMixin(ZaliInterface, class {
     openVoiceZoneContextMenu(zone, title, x, y) {
         this.closeContactContextMenu();
         const z = String(zone || '');
-        const pct = this.zoneVolumePercent(z);
+        const pct = this.zoneSliderPercent(z);
         const mine = String(this.voice?.subChannel || '');
         const inRoom = String(this.voice?.roomType || '') === 'channel' && this.voice?.status !== 'idle';
         const canJoin = inRoom && z !== mine;
@@ -382,9 +382,9 @@ ZaliMixin(ZaliInterface, class {
         menu.tabIndex = -1;
         menu.innerHTML = `
             <div class="peer-context-menu-volume">
-                <div class="peer-context-menu-volume-head"><span>${this.esc(title)}</span><strong id="zoneValue">${pct}%</strong></div>
-                <input type="range" min="0" max="100" step="5" value="${pct}" id="zoneRange" data-unit="%" data-default="${z === mine ? 100 : (mine === '' ? 0 : 30)}"
-                       class="peer-context-menu-range" aria-label="Громкость: ${this.esc(title)}">
+                <div class="peer-context-menu-volume-head"><span>${this.esc(title)}: снаружи</span><strong id="zoneValue">${pct}%</strong></div>
+                <input type="range" min="0" max="100" step="5" value="${Number(pct)}" id="zoneRange" data-unit="%" data-default="${Number(z === '' ? 30 : 0)}"
+                       class="peer-context-menu-range" aria-label="Громкость «${this.esc(title)}» для тех, кто снаружи">
             </div>
             ${canJoin ? `<button type="button" class="peer-context-menu-item" role="menuitem" data-zone-join>${z ? 'Перейти в подканал' : 'Перейти в основной канал'}</button>` : ''}`;
         document.body.appendChild(menu);
@@ -400,7 +400,7 @@ ZaliMixin(ZaliInterface, class {
         const label = menu.querySelector('#zoneValue');
         range?.addEventListener('input', () => {
             this.setZoneVolumePercent(z, range.value);
-            if (label) label.textContent = `${this.zoneVolumePercent(z)}%`;
+            if (label) label.textContent = `${this.zoneSliderPercent(z)}%`;
         });
         menu.querySelector('[data-zone-join]')?.addEventListener('click', () => {
             this.closeContactContextMenu();
@@ -452,6 +452,19 @@ ZaliMixin(ZaliInterface, class {
         menu.tabIndex = -1;
         // Личный чат с человеком: из звонка/списка голосового канала до него иначе
         // не добраться (строки там не открывают диалог). Себе писать нечего.
+        // Свою строку в звонке спрашивают, чтобы управлять собой: микрофон, звук, профиль. Раньше
+        // тут не было ни одного пункта — открывалась пустая рамка.
+        const inCall = !!this.voice?.roomId;
+        const selfCallItems = (isSelf && fromVoice) ? `${inCall ? `
+            <button type="button" class="peer-context-menu-item" role="menuitem" data-action="self-mute">
+                ${this.voiceIcon(this.voice.muted ? 'mic-off' : 'mic')}<span>${this.voice.muted ? 'Включить микрофон' : 'Выключить микрофон'}</span>
+            </button>
+            <button type="button" class="peer-context-menu-item" role="menuitem" data-action="self-deafen">
+                ${this.voiceIcon(this.voice.deafened ? 'headphones' : 'headphones-off')}<span>${this.voice.deafened ? 'Включить звук' : 'Выключить звук'}</span>
+            </button>` : ''}
+            <button type="button" class="peer-context-menu-item" role="menuitem" data-action="self-profile">
+                ${this.uiIcon('user')}<span>Мой профиль</span>
+            </button>` : '';
         const chatItem = isSelf ? '' : `
             <button type="button" class="peer-context-menu-item" role="menuitem" data-action="open-chat">
                 ${this.uiIcon('chat')}<span>Открыть чат</span>
@@ -496,7 +509,7 @@ ZaliMixin(ZaliInterface, class {
             <button type="button" class="peer-context-menu-item${blocked ? '' : ' is-danger'}" role="menuitem" data-action="block">
                 ${this.uiIcon(blocked ? 'user-plus' : 'bell-off')}<span>${blocked ? 'Разблокировать' : 'Заблокировать'}</span>
             </button>`;
-        menu.innerHTML = `${chatItem}${profileItems}${pinItem}${recoveryItem}${muteItem}${localItems}
+        menu.innerHTML = `${selfCallItems}${chatItem}${profileItems}${pinItem}${recoveryItem}${muteItem}${localItems}
             ${(fromVoice && isSelf) ? '' : `<div class="peer-context-menu-volume">
                 <div class="peer-context-menu-volume-head"><span>Громкость</span><strong id="contactVolumeValue">${percent}%</strong></div>
                 <input type="range" min="0" max="200" step="5" value="${percent}" id="contactVolumeRange" data-unit="%" data-default="100"
@@ -529,6 +542,18 @@ ZaliMixin(ZaliInterface, class {
         menu.style.top = `${top}px`;
         menu.style.setProperty('--menu-origin', `${flipY ? 'bottom' : 'top'} ${flipX ? 'right' : 'left'}`);
 
+        menu.querySelector('[data-action="self-mute"]')?.addEventListener('click', () => {
+            this.closeContactContextMenu();
+            this.toggleVoiceMute();
+        });
+        menu.querySelector('[data-action="self-deafen"]')?.addEventListener('click', () => {
+            this.closeContactContextMenu();
+            this.toggleVoiceDeafen();
+        });
+        menu.querySelector('[data-action="self-profile"]')?.addEventListener('click', () => {
+            this.closeContactContextMenu();
+            void this.openProfile(name);
+        });
         menu.querySelector('[data-action="open-chat"]')?.addEventListener('click', () => {
             this.closeContactContextMenu();
             this.switchChat(name);

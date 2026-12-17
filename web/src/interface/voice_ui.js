@@ -294,8 +294,8 @@ ZaliMixin(ZaliInterface, class {
         // из подканала всё чужое — на `inside`.
         const pct = this.zoneVolumePercent(sub);
         const chip = inThisCall && !here
-            ? `<span class="svm-group-vol" title="Громкость этой группы — нажмите на название" aria-label="Громкость группы ${this.esc(label)}: ${pct}%">${pct}%</span>`
-            : (here ? `<span class="svm-group-here">вы здесь${pct !== 100 ? ` · ${pct}%` : ''}</span>` : '');
+            ? `<span class="svm-group-vol" title="Громкость этой группы — нажмите на название" aria-label="Громкость группы ${this.esc(label)}: ${Number(pct)}%">${pct}%</span>`
+            : (here ? '<span class="svm-group-here">вы здесь</span>' : '');
         // Ветка дерева под строкой канала: заголовок с ответвлением и люди внутри, с вертикальной
         // линией слева — подканал виден именно подветкой канала, а не отдельной группой.
         return `<div class="svm-branch${last ? ' is-last' : ''}${noTrunk ? ' no-trunk' : ''}">
@@ -1229,6 +1229,7 @@ ZaliMixin(ZaliInterface, class {
     }
 
     renderVoiceCallStrip() {
+        this.syncNetStale?.();
         const type = this.voiceLiveCallType();
         // The sidebar marks the voice channel we are in. This runs on every
         // voice-panel render, so the list is refreshed only when that changes.
