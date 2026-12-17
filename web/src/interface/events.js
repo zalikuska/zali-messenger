@@ -58,6 +58,28 @@ ZaliMixin(ZaliInterface, class {
         const contactsEl = document.getElementById('contacts');
         if (contactsEl) {
             contactsEl.addEventListener('click', (e) => {
+                // Подканалы голосового канала: «+» у канала, клик по группе, значок громкости.
+                if (e.target.closest('[data-voice-sub-add]')) {
+                    e.stopPropagation();
+                    this.openVoiceSubCreate();
+                    return;
+                }
+                // Нажатие на подканал — громкость именно его (и «перейти» туда, если мы не в нём).
+                const subGroup = e.target.closest('.svm-group');
+                if (subGroup) {
+                    e.stopPropagation();
+                    const label = subGroup.querySelector('.svm-group-name')?.textContent || 'Подканал';
+                    const sub = subGroup.getAttribute('data-sub') || '';
+                    this.openVoiceZoneContextMenu(sub, label, e.clientX, e.clientY);
+                    return;
+                }
+                // Нажатие на голосовой канал, в звонке которого мы сидим, — громкость основного канала.
+                const callRow = e.target.closest('.sidebar-channel.in-call[data-channel-kind="voice"]');
+                if (callRow && !e.target.closest('.contact-actions') && callRow.nextElementSibling?.classList?.contains('has-subs')) {
+                    e.stopPropagation();
+                    this.openVoiceZoneContextMenu('', callRow.querySelector('.contact-name')?.textContent || 'Основной канал', e.clientX, e.clientY);
+                    return;
+                }
                 // In servers mode the sidebar lists the selected server's channels.
                 const channelRow = e.target.closest('.sidebar-channel[data-channel-id], .sidebar-voice-members[data-channel-id]');
                 if (channelRow) {
@@ -125,9 +147,20 @@ ZaliMixin(ZaliInterface, class {
                     this.openContactContextMenu(voiceMember.dataset.name, e.clientX, e.clientY, { fromVoice: true });
                     return;
                 }
+                // ПКМ по группе подканала — ползунки громкости зон.
+                const zoneGroup = e.target.closest('.svm-group');
+                if (zoneGroup) {
+                    e.preventDefault();
+                    this.openVoiceZoneContextMenu(zoneGroup.getAttribute('data-sub') || '', zoneGroup.querySelector('.svm-group-name')?.textContent || 'Подканал', e.clientX, e.clientY);
+                    return;
+                }
                 const channelRow = e.target.closest('.sidebar-channel[data-channel-id]');
                 if (channelRow) {
-                    if (channelRow.getAttribute('data-channel-kind') === 'voice') return;
+                    if (channelRow.getAttribute('data-channel-kind') === 'voice') {
+                        e.preventDefault();
+                        this.openVoiceZoneContextMenu('', channelRow.querySelector('.contact-name')?.textContent || 'Голосовой канал', e.clientX, e.clientY);
+                        return;
+                    }
                     e.preventDefault();
                     const sid = channelRow.getAttribute('data-server-id');
                     const cid = channelRow.getAttribute('data-channel-id');
@@ -1382,6 +1415,9 @@ ZaliMixin(ZaliInterface, class {
         }
         document.getElementById('inputSpatialVoices')?.addEventListener('change', (event) => {
             this.setSpatialVoicesEnabled(!!event.target.checked);
+        });
+        document.getElementById('inputSpatialSpread')?.addEventListener('input', (event) => {
+            this.setSpatialSpreadPercent(event.target.value);
         });
         if (inputNotificationVolume) {
             inputNotificationVolume.addEventListener('input', () => {

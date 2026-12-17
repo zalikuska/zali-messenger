@@ -364,6 +364,67 @@ ZaliMixin(ZaliInterface, class {
         }, 0);
     }
 
+    // Нажатие (и ПКМ) на голосовой канал или подканал в левой колонке: ползунок громкости
+    // ИМЕННО этой зоны (zone '' — основной канал, иначе имя подканала) и, если мы не в ней,
+    // «Перейти». Только локально (prefs.js, zoneVolumes). Меню и закрытие — те же, что у остальных
+    // контекстных меню (один #contactContextMenu на экране).
+    openVoiceZoneContextMenu(zone, title, x, y) {
+        this.closeContactContextMenu();
+        const z = String(zone || '');
+        const pct = this.zoneVolumePercent(z);
+        const mine = String(this.voice?.subChannel || '');
+        const inRoom = String(this.voice?.roomType || '') === 'channel' && this.voice?.status !== 'idle';
+        const canJoin = inRoom && z !== mine;
+        const menu = document.createElement('div');
+        menu.id = 'contactContextMenu';
+        menu.className = 'peer-context-menu';
+        menu.setAttribute('role', 'menu');
+        menu.tabIndex = -1;
+        menu.innerHTML = `
+            <div class="peer-context-menu-volume">
+                <div class="peer-context-menu-volume-head"><span>${this.esc(title)}</span><strong id="zoneValue">${pct}%</strong></div>
+                <input type="range" min="0" max="100" step="5" value="${pct}" id="zoneRange" data-unit="%" data-default="${z === mine ? 100 : (mine === '' ? 0 : 30)}"
+                       class="peer-context-menu-range" aria-label="Громкость: ${this.esc(title)}">
+            </div>
+            ${canJoin ? `<button type="button" class="peer-context-menu-item" role="menuitem" data-zone-join>${z ? 'Перейти в подканал' : 'Перейти в основной канал'}</button>` : ''}`;
+        document.body.appendChild(menu);
+        const width = menu.offsetWidth;
+        const height = menu.offsetHeight;
+        const pad = 8;
+        const flipX = x + width + pad > window.innerWidth && x - width > pad;
+        const flipY = y + height + pad > zaliUsableViewportHeight() && y - height > pad;
+        menu.style.left = `${Math.max(pad, Math.min(flipX ? x - width : x, window.innerWidth - width - pad))}px`;
+        menu.style.top = `${Math.max(pad, Math.min(flipY ? y - height : y, zaliUsableViewportHeight() - height - pad))}px`;
+        menu.style.setProperty('--menu-origin', `${flipY ? 'bottom' : 'top'} ${flipX ? 'right' : 'left'}`);
+        const range = menu.querySelector('#zoneRange');
+        const label = menu.querySelector('#zoneValue');
+        range?.addEventListener('input', () => {
+            this.setZoneVolumePercent(z, range.value);
+            if (label) label.textContent = `${this.zoneVolumePercent(z)}%`;
+        });
+        menu.querySelector('[data-zone-join]')?.addEventListener('click', () => {
+            this.closeContactContextMenu();
+            this.setVoiceSubChannel(z);
+        });
+        const keyHandler = (evt) => {
+            if (!menu.isConnected) return;
+            if (evt.key === 'Escape') { evt.preventDefault(); this.closeContactContextMenu(); }
+        };
+        this._contactContextMenuKeyHandler = keyHandler;
+        document.addEventListener('keydown', keyHandler, true);
+        menu.focus({ preventScroll: true });
+        const outsideHandler = (evt) => {
+            if (menu.contains(evt.target)) return;
+            this.closeContactContextMenu();
+        };
+        this._contactContextMenuOutsideHandler = outsideHandler;
+        setTimeout(() => {
+            if (this._contactContextMenuOutsideHandler !== outsideHandler) return;
+            document.addEventListener('click', outsideHandler);
+            document.addEventListener('contextmenu', outsideHandler);
+        }, 0);
+    }
+
     // Right-click on a contact — notification mute (existing behavior) plus
     // per-contact call volume, applied live to that peer's WebAudio gain node
     // (see ensureRemotePlaybackNode/applyPeerVolume) when they're in a call,

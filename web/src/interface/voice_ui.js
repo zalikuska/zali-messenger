@@ -227,7 +227,15 @@ ZaliMixin(ZaliInterface, class {
     // справа — «В ЭФИРЕ» (показывает экран), камера, выключенный микрофон/звук.
     voiceChannelMembersHTML(server, channel, occupants) {
         if (!occupants.names.length) return '';
-        const rows = occupants.names.map(name => {
+        const me = String(this.myName?.() || '').trim().toLowerCase();
+        const roomId = this.voiceRoomKeyForChannel(server.id, channel.id);
+        const inThisCall = this.voiceLiveCallType?.() === 'channel' && String(this.voice.roomId || '') === roomId;
+        const subOf = (name) => {
+            const key = name.toLowerCase();
+            // Свой подканал — из живого состояния: эхо сервера приходит позже клика.
+            return inThisCall && key === me ? String(this.voice.subChannel || '') : String(occupants.states?.[key]?.sub || '');
+        };
+        const row = (name) => {
             const key = name.toLowerCase();
             const st = occupants.states?.[key] || {};
             const game = this.gameActivityFor?.(name);
@@ -242,15 +250,59 @@ ZaliMixin(ZaliInterface, class {
                     : (st.muted ? `<span class="svm-flag is-off" title="Микрофон выключен">${this.voiceIcon('mic-off')}</span>` : ''),
             ].join('');
             // Тянуть можно себя (быстрый переход) и, при праве сервера, других людей.
-            const draggable = key === String(this.myName?.() || '').trim().toLowerCase() || !!server.canMoveMembers;
+            const draggable = key === me || !!server.canMoveMembers;
             return `<div class="sidebar-voice-member" data-peer="${this.esc(key)}" data-name="${this.esc(name)}"${draggable ? ' draggable="true"' : ''}>
                 ${activity}
                 <span class="svm-ava">${this.renderAvatarHTML(name, 'avatar-img', name)}</span>
                 <span class="svm-name">${this.esc(name)}</span>
                 <span class="svm-flags">${flags}</span>
             </div>`;
-        }).join('');
-        return `<div class="sidebar-voice-members" data-server-id="${this.esc(server.id)}" data-channel-id="${this.esc(channel.id)}" data-channel-kind="voice">${rows}</div>`;
+        };
+        // Подканалы (docs/TASKS_BACKLOG.md §4): когда они есть, люди идут группами — основной
+        // канал, затем каждый подканал со счётчиком. В группу, где мы не сидим, можно перейти
+        // кликом; рядом — громкость, на которой мы её слышим (ползунки — в настройках звука).
+        const groups = new Map();
+        for (const name of occupants.names) {
+            const sub = subOf(name);
+            if (!groups.has(sub)) groups.set(sub, []);
+            groups.get(sub).push(name);
+        }
+        // Люди основного канала сидят как обычно, сразу под строкой канала (без заголовка
+        // «Основной канал»); подканалы — ветки, которые отходят от иконки канала сплошной линией.
+        const subs = [...groups.keys()].filter(Boolean).sort((x, y) => x.localeCompare(y));
+        const main = (groups.get('') || []).map(row).join('');
+        const hasSubs = subs.length > 0;
+        let rows = main;
+        if (hasSubs) {
+            // Ствол — сплошная линия слева от иконки канала вниз: люди основного канала и все ветки,
+            // кроме последней. Последняя ветка стоит ПОСЛЕ ствола и замыкает его изгибом.
+            const lastSub = subs[subs.length - 1];
+            const trunkBranches = subs.slice(0, -1).map(k => this.voiceSubGroupHTML(k, groups, row, inThisCall)).join('');
+            const trunk = main || trunkBranches ? `<div class="svm-trunk">${main}${trunkBranches}</div>` : '';
+            rows = trunk + this.voiceSubGroupHTML(lastSub, groups, row, inThisCall, { last: true, noTrunk: !trunk });
+        }
+        return `<div class="sidebar-voice-members${hasSubs ? ' has-subs' : ''}" data-server-id="${this.esc(server.id)}" data-channel-id="${this.esc(channel.id)}" data-channel-kind="voice">${rows}</div>`;
+    }
+
+    voiceSubGroupHTML(sub, groups, row, inThisCall, { last = false, noTrunk = false } = {}) {
+        const names = groups.get(sub) || [];
+        if (!names.length) return '';
+        const mine = String(this.voice.subChannel || '');
+        const here = inThisCall && sub === mine;
+        const label = sub || 'Основной канал';
+        // Громкость этой группы для нас: из основного канала подканалы слышны на `outside`,
+        // из подканала всё чужое — на `inside`.
+        const pct = this.zoneVolumePercent(sub);
+        const chip = inThisCall && !here
+            ? `<span class="svm-group-vol" title="Громкость этой группы — нажмите на название" aria-label="Громкость группы ${this.esc(label)}: ${pct}%">${pct}%</span>`
+            : (here ? `<span class="svm-group-here">вы здесь${pct !== 100 ? ` · ${pct}%` : ''}</span>` : '');
+        // Ветка дерева под строкой канала: заголовок с ответвлением и люди внутри, с вертикальной
+        // линией слева — подканал виден именно подветкой канала, а не отдельной группой.
+        return `<div class="svm-branch${last ? ' is-last' : ''}${noTrunk ? ' no-trunk' : ''}">
+            <div class="svm-group${here ? ' is-here' : ''}${inThisCall ? ' is-joinable' : ''}" data-sub="${this.esc(sub)}"${inThisCall ? ' role="button" tabindex="0"' : ''}>
+                <span class="svm-group-name">${this.esc(label)}</span><span class="svm-group-count">${names.length}</span>${chip}
+            </div>${names.map(row).join('')}
+        </div>`;
     }
 
     // ── Превью голосового канала ─────────────────────────────────────────
@@ -386,8 +438,12 @@ ZaliMixin(ZaliInterface, class {
             // В превью видео нет, но у человека с включённой камерой вместо аватара —
             // плейсхолдер веб-камеры: так сразу видно, кто покажется в кадре.
             const camHint = Array.isArray(previewNames) && !!states?.[key]?.camera;
+            // Подканал человека (voice_state.sub): метка на плитке; у тех, кто в другой зоне,
+            // плитка приглушена — слышно их по громкости зон (prefs.js, subZoneFactor).
+            const tileSub = Array.isArray(previewNames) ? '' : String((mine ? this.voice.subChannel : states?.[key]?.sub) || '');
+            const otherZone = !mine && !Array.isArray(previewNames) && tileSub !== String(this.voice.subChannel || '');
             return `
-                <div class="voice-tile ${mine ? 'mine' : ''}${camHint ? ' cam-hint' : ''}" data-peer="${this.esc(key)}" data-name="${this.esc(name)}">
+                <div class="voice-tile ${mine ? 'mine' : ''}${camHint ? ' cam-hint' : ''}${otherZone ? ' other-zone' : ''}" data-peer="${this.esc(key)}" data-name="${this.esc(name)}">
                     <div class="voice-tile-media"></div>
                     <div class="voice-tile-person">
                         <span class="voice-level-ring" aria-hidden="true"></span>
@@ -396,6 +452,7 @@ ZaliMixin(ZaliInterface, class {
                     <div class="voice-tile-footer">
                         ${muted ? `<span class="voice-tile-mic muted" title="Микрофон выключен">${this.voiceIcon('mic-off')}</span>` : ''}
                         <span class="voice-tile-name">${this.esc(name)}</span>
+                        ${tileSub ? `<span class="voice-tile-sub" title="Подканал: ${this.esc(tileSub)}">${this.esc(tileSub)}</span>` : ''}
                     </div>
                 </div>
             `;
@@ -419,7 +476,7 @@ ZaliMixin(ZaliInterface, class {
         for (const [name, st] of Object.entries(raw)) {
             const key = String(name || '').trim().toLowerCase();
             if (!key || !st || typeof st !== 'object') continue;
-            out[key] = { muted: !!st.muted, deafened: !!st.deafened, camera: !!st.camera, screen: !!st.screen };
+            out[key] = { muted: !!st.muted, deafened: !!st.deafened, camera: !!st.camera, screen: !!st.screen, sub: typeof st.sub === 'string' ? st.sub : '' };
         }
         return out;
     }
@@ -439,12 +496,72 @@ ZaliMixin(ZaliInterface, class {
             camera: !!this.voice.cameraOn,
             screen: !!this.voice.screenSharing,
         };
+        // Подканал — только у голосового канала; сервер без поля его просто не хранит.
+        if (roomType === 'channel' && this.voice.subChannel) state.sub = String(this.voice.subChannel);
         // Время входа в сигнатуре: после выхода и повторного входа сервер забыл
         // состояние, и оно должно уйти заново.
         const signature = `${roomId}|${this.voice.joinedAt?.[me] || 0}|${JSON.stringify(state)}`;
         if (!force && signature === this._voiceStateSig) return;
         this._voiceStateSig = signature;
         this.sendVoiceEvent({ type: 'voice_state', roomId, roomType, ...state });
+    }
+
+    // ── Подканалы (2026-12-17, docs/TASKS_BACKLOG.md §4) ─────────────────────
+    // Подканал — метка участника в голосовом канале (`voice_state.sub`): комната и mesh общие,
+    // сервер ничего не маршрутизирует. Кого слышно, решает каждый у себя: основной канал →
+    // подканал (`subVolumes.outside`, по умолчанию 0 %), подканал → основной канал
+    // (`subVolumes.inside`, 30 %). Регулировка только локальная (prefs.js, subZoneFactor).
+    // Подканал исчезает, когда в нём никого нет.
+    voiceSubGroups() {
+        const states = this.voice.memberStates || {};
+        const me = String(this.myName() || '').trim().toLowerCase();
+        const counts = new Map();
+        for (const name of this.voice.participants || []) {
+            const key = String(name).trim().toLowerCase();
+            const sub = key === me ? String(this.voice.subChannel || '') : String(states[key]?.sub || '');
+            counts.set(sub, (counts.get(sub) || 0) + 1);
+        }
+        if (!counts.has('')) counts.set('', 0);
+        return counts;
+    }
+
+    setVoiceSubChannel(name) {
+        const next = String(name || '').replace(/\s+/g, ' ').trim().slice(0, 32);
+        if (String(this.voice.subChannel || '') === next) return;
+        this.voice.subChannel = next;
+        this.syncVoiceMemberState({ force: true });
+        this.applyAllRemoteBoost?.();
+        this.renderVoicePanel?.();
+        if (this.S?.navMode === 'servers') this.renderServers?.();
+    }
+
+    // «+» у голосового канала в левой колонке: имя нового подканала, создающий в него входит.
+    openVoiceSubCreate() {
+        if (document.getElementById('voicePickerOverlay')) return;
+        if (String(this.voice.roomType || '') !== 'channel') return;
+        const overlay = this.mountVoicePicker({
+            title: 'Новый подканал',
+            confirmLabel: 'Создать',
+            bodyHtml: `<input type="text" id="voiceSubName" class="voice-sub-input" maxlength="32" placeholder="Название (необязательно)" autocomplete="off" aria-label="Название подканала">
+                <p class="voice-picker-note">Вы перейдёте в него сразу. Из основного канала подканал слышен на ${this.subVolumePercent('outside')}%, основной канал из подканала — на ${this.subVolumePercent('inside')}%: громкость каждого — нажатием на канал или подканал.</p>`,
+            onConfirm: (ov) => {
+                const typed = String(ov.querySelector('#voiceSubName')?.value || '').replace(/\s+/g, ' ').trim();
+                const taken = this.voiceSubGroups();
+                let name = typed;
+                if (!name) {
+                    let n = 1;
+                    while (taken.has(`Подканал ${n}`)) n += 1;
+                    name = `Подканал ${n}`;
+                }
+                this.setVoiceSubChannel(name);
+                return true;
+            },
+        });
+        const input = overlay.querySelector('#voiceSubName');
+        input?.focus();
+        input?.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') { e.preventDefault(); overlay.querySelector('#voicePickerConfirm')?.click(); }
+        });
     }
 
     // Keys are lowercased so lookups match every other voice map.

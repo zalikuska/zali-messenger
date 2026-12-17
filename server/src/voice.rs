@@ -72,6 +72,30 @@ pub(crate) struct VoiceMemberState {
     deafened: bool,
     camera: bool,
     screen: bool,
+    /// Подканал внутри голосового канала, в котором сидит участник («» — основной канал).
+    /// Это метка для клиентов: все остаются в одной комнате и в одном mesh, а кого и насколько
+    /// слышно, каждый решает у себя (громкость по зонам). Подканал живёт, пока в нём кто-то есть.
+    sub: String,
+}
+
+/// Имя подканала от клиента: без управляющих символов и лишних пробелов, не длиннее
+/// `MAX_VOICE_SUB_CHARS` — это отображаемая метка, а не право, но хранить произвольный
+/// объём в состоянии комнаты нельзя.
+const MAX_VOICE_SUB_CHARS: usize = 32;
+
+fn sanitize_voice_sub(raw: Option<&str>) -> String {
+    let cleaned: String = raw
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_VOICE_SUB_CHARS)
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -326,6 +350,7 @@ fn voice_room_payload(room_id: &str, room: &VoiceRoom) -> serde_json::Value {
                         "deafened": st.deafened,
                         "camera": st.camera,
                         "screen": st.screen,
+                        "sub": st.sub,
                     }),
                 )
             })
@@ -1837,14 +1862,19 @@ pub(crate) async fn handle_voice_event(
             if room_id.is_empty() {
                 return;
             }
-            let next = VoiceMemberState {
+            let mut next = VoiceMemberState {
                 muted: payload["muted"].as_bool().unwrap_or(false),
                 deafened: payload["deafened"].as_bool().unwrap_or(false),
                 camera: payload["camera"].as_bool().unwrap_or(false),
                 screen: payload["screen"].as_bool().unwrap_or(false),
+                sub: sanitize_voice_sub(payload["sub"].as_str()),
             };
             let changed = match state.voice_rooms.get_mut(&room_id) {
                 Some(mut room) if room.participants.contains(sender) => {
+                    // Подканалы — только у голосового канала; в личном звонке метки нет.
+                    if room.room_type != "channel" {
+                        next.sub.clear();
+                    }
                     if room.states.get(sender) == Some(&next) {
                         false
                     } else {
@@ -2457,5 +2487,31 @@ mod decline_token_tests {
         }
         assert_eq!(decline(&state, &room_id, "secret-3").await, StatusCode::GONE);
         assert!(state.voice_rooms.get(&room_id).is_some());
+    }
+}
+
+#[cfg(test)]
+mod voice_sub_tests {
+    use super::*;
+
+    #[test]
+    fn sub_name_is_trimmed_collapsed_and_bounded() {
+        assert_eq!(sanitize_voice_sub(None), "");
+        assert_eq!(sanitize_voice_sub(Some("  Тихая   комната \n")), "Тихая комната");
+        assert_eq!(sanitize_voice_sub(Some("a\u{0}b\u{7}c")), "abc");
+        let long = "я".repeat(100);
+        assert_eq!(sanitize_voice_sub(Some(&long)).chars().count(), MAX_VOICE_SUB_CHARS);
+    }
+
+    #[test]
+    fn room_payload_carries_each_members_sub() {
+        let mut room = VoiceRoom::new("channel".to_string(), Some("s".into()), Some("c".into()));
+        room.participants.insert("alice".to_string());
+        room.participants.insert("bob".to_string());
+        room.states.insert("alice".to_string(), VoiceMemberState { sub: "Подканал 1".into(), ..Default::default() });
+        room.states.insert("bob".to_string(), VoiceMemberState::default());
+        let payload = voice_room_payload("voice:channel:x", &room);
+        assert_eq!(payload["states"]["alice"]["sub"], "Подканал 1");
+        assert_eq!(payload["states"]["bob"]["sub"], "");
     }
 }

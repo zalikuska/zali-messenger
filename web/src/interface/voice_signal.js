@@ -972,6 +972,12 @@ ZaliMixin(ZaliInterface, class {
             this.voice.participants = participants;
             this.voice.joinedAt = this.parseVoiceJoinedAt(payload.joinedAt);
             this.voice.memberStates = this.parseVoiceMemberStates(payload.states);
+            // Кто в каком подканале — от этого зависит громкость каждого (prefs.js, subZoneFactor).
+            const subSig = JSON.stringify(Object.entries(this.voice.memberStates).map(([k, st]) => [k, st.sub]));
+            if (subSig !== this._voiceSubSig) {
+                this._voiceSubSig = subSig;
+                this.applyAllRemoteBoost?.();
+            }
             this.pruneStaleRemoteScreens();
             // Как ходит видео комнаты — решает сервер (voice_sfu.js). Ниже, после
             // syncVoicePeers: SFU-сессия нужна только участнику живого звонка.

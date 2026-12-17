@@ -95,6 +95,15 @@ ZaliMixin(ZaliInterface, class {
         this.renderProfileSide();
     }
 
+    // Переход на другой экран (Хаб, Настройки, ZaliCoin; на телефоне — и чат) закрывает
+    // профиль: на телефоне он fixed-лист на весь экран (z-index 80) и иначе оставался бы
+    // поверх чужого экрана, а закрыть его было нечем. На компьютере у чата колонка остаётся.
+    closeProfileSideForNavigation({ onlyPhone = false } = {}) {
+        if (!this.profileSideState().open) return;
+        if (onlyPhone && !this.isMobileLayout?.()) return;
+        this.closeProfileSide();
+    }
+
     async refreshProfileSide() {
         const name = this.profileSideState().username;
         if (!name) return;

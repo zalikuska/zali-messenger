@@ -20,6 +20,8 @@
                 // element regardless of mic state. Independent of `muted` — you can
                 // deafen without muting your own mic, same as Discord.
                 deafened: false,
+                // Подканал, в котором мы сидим в голосовом канале ('' — основной). См. voice_ui.js.
+                subChannel: '',
                 // Whether the call UI is the fullscreen grid (true) or the collapsed
                 // top bar (false, default on connect). Reset per-call in
                 // resetVoiceState so a new call never inherits the last one's

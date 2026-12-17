@@ -1041,6 +1041,10 @@ ZaliMixin(ZaliInterface, class {
             ['#coinTransferModal', () => this.closeCoinTransferModal?.()],
             ['#treasuryModal', () => this.closeTreasuryModal?.()],
             ['#profileOverlay', () => this.closeProfile?.()],
+            // Профиль человека (profile_side.js): на телефоне — лист на весь экран. Без этой
+            // строки жест «назад» его не закрывал (багрепорт 2026-12-17: «закрыть просмотр
+            // профиля нельзя», приложение открывалось сразу на профиле).
+            ['#profileSide', () => this.closeProfileSide?.()],
             ['#serverOverlay', () => this.closeServerOverlay?.()],
         ];
         for (const [selector, close] of closers) {
@@ -1368,6 +1372,8 @@ ZaliMixin(ZaliInterface, class {
     // forced the browser to commit the intermediate transform).
     openChatView({ showList = false } = {}) {
         this.collapseAddonForNavigation?.();
+        // Телефон: лист профиля лежит поверх чата и списка — открытие экрана его закрывает.
+        this.closeProfileSideForNavigation?.({ onlyPhone: true });
         this.closeCoinOverlaysForNavigation?.();
         const cv = document.getElementById('viewChat');
         const hv = document.getElementById('viewHub');
@@ -1391,6 +1397,7 @@ ZaliMixin(ZaliInterface, class {
 
     openSettingsView() {
         this.collapseAddonForNavigation?.();
+        this.closeProfileSideForNavigation?.();
         this.closeCoinOverlaysForNavigation?.();
         const cv = document.getElementById('viewChat');
         const hv = document.getElementById('viewHub');
@@ -1452,6 +1459,7 @@ ZaliMixin(ZaliInterface, class {
 
     openHubView() {
         this.collapseAddonForNavigation?.();
+        this.closeProfileSideForNavigation?.();
         this.closeCoinOverlaysForNavigation?.();
         const cv = document.getElementById('viewChat');
         const hv = document.getElementById('viewHub');
@@ -1485,6 +1493,7 @@ ZaliMixin(ZaliInterface, class {
 
     openZaliCoinView() {
         this.collapseAddonForNavigation?.();
+        this.closeProfileSideForNavigation?.();
         this.closeCoinOverlaysForNavigation?.();
         const cv = document.getElementById('viewChat');
         const hv = document.getElementById('viewHub');

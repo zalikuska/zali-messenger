@@ -256,7 +256,7 @@ ZaliMixin(ZaliInterface, class {
     }
 
     loadAudioPrefs() {
-        const fallback = { micDeviceId: '', speakerDeviceId: '', masterVolumePercent: 100, notificationVolumePercent: 100, peerVolumePercents: {}, screenVolumePercents: {}, voiceProcessing: null, voiceFx: this.sanitizeVoiceFx(null), messageSound: '', ringtone: '', voiceSounds: true, spatialVoices: true };
+        const fallback = { micDeviceId: '', speakerDeviceId: '', masterVolumePercent: 100, notificationVolumePercent: 100, peerVolumePercents: {}, screenVolumePercents: {}, voiceProcessing: null, voiceFx: this.sanitizeVoiceFx(null), messageSound: '', ringtone: '', voiceSounds: true, spatialVoices: false, spatialSpread: 0, subVolumes: { outside: 0, inside: 30 }, zoneVolumes: {} };
         try {
             const raw = localStorage.getItem(this.audioPrefsStorageKey());
             if (!raw) return fallback;
@@ -282,8 +282,21 @@ ZaliMixin(ZaliInterface, class {
                 ringtone: typeof parsed?.ringtone === 'string' ? parsed.ringtone : '',
                 // Звуки голосового канала (заход, демонстрация); по умолчанию включены.
                 voiceSounds: parsed?.voiceSounds !== false,
-                // Голоса собеседников разнесены по панораме (voicePan); по умолчанию включено.
-                spatialVoices: parsed?.spatialVoices !== false,
+                // Голоса собеседников разнесены по панораме (voicePan); по умолчанию ВЫКЛЮЧЕНО (2026-12-17).
+                spatialVoices: parsed?.spatialVoices === true,
+                // Как далеко голоса разнесены, % шкалы ползунка (0 — все по центру).
+                spatialSpread: Number.isFinite(parsed?.spatialSpread) ? Math.max(0, Math.min(100, parsed.spatialSpread)) : 0,
+                // Подканалы: громкость «чужой» зоны, % (outside — подканалы, пока я в основном
+                // канале; inside — основной канал, пока я в подканале). Только локально.
+                subVolumes: {
+                    outside: Number.isFinite(parsed?.subVolumes?.outside) ? Math.max(0, Math.min(100, parsed.subVolumes.outside)) : 0,
+                    inside: Number.isFinite(parsed?.subVolumes?.inside) ? Math.max(0, Math.min(100, parsed.subVolumes.inside)) : 30,
+                },
+                // Громкость КОНКРЕТНОЙ зоны (основной канал — ключ '', подканал — его имя), %.
+                // Перекрывает общие outside/inside для этой зоны; не задана — они же.
+                zoneVolumes: Object.fromEntries(Object.entries(parsed?.zoneVolumes && typeof parsed.zoneVolumes === 'object' ? parsed.zoneVolumes : {})
+                    .filter(([, v]) => Number.isFinite(v)).slice(0, 64)
+                    .map(([k, v]) => [String(k).slice(0, 32), Math.max(0, Math.min(100, v))])),
             };
         } catch (e) {
             return fallback;
@@ -361,7 +374,54 @@ ZaliMixin(ZaliInterface, class {
         // поднимается до общего уровня, громкий опускается. Потолок с ним — 10 (×4 ползунков
         // хватает только на ручное усиление, тихий микрофон просит до +20 дБ).
         const auto = this.remoteAutoGain?.(peer) ?? 1;
-        return Math.max(0, Math.min(10, (peerPercent / 100) * (masterPercent / 100) * auto));
+        return Math.max(0, Math.min(10, (peerPercent / 100) * (masterPercent / 100) * auto * this.subZoneFactor(peer)));
+    }
+
+    // Подканалы (voice_ui.js): человек в другой зоне, чем мы, слышен на выбранной громкости
+    // зоны — из основного канала подканал (по умолчанию 0 %), из подканала всё остальное (30 %).
+    subVolumePercent(kind) {
+        const v = this.audioPrefs?.subVolumes?.[kind];
+        return Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : (kind === 'inside' ? 30 : 0);
+    }
+
+    setSubVolumePercent(kind, percent) {
+        if (!this.audioPrefs || (kind !== 'inside' && kind !== 'outside')) return;
+        this.audioPrefs.subVolumes = { ...(this.audioPrefs.subVolumes || {}), [kind]: Math.max(0, Math.min(100, Math.round(Number(percent) || 0))) };
+        this.saveAudioPrefs();
+        this.applyAllRemoteBoost();
+        // Процент рядом с группой слева в списке канала — тот же.
+        if (this.S?.navMode === 'servers') this.renderServers?.();
+    }
+
+    // Громкость конкретной зоны (основной канал — '', подканал — имя), %: выбранная для неё
+    // вручную; иначе — своя зона 100, чужая — общие outside (из основного) / inside (из подканала).
+    zoneVolumePercent(zone) {
+        const z = String(zone || '');
+        const own = this.audioPrefs?.zoneVolumes?.[z];
+        if (Number.isFinite(own)) return Math.max(0, Math.min(100, own));
+        const mine = String(this.voice?.subChannel || '');
+        if (z === mine) return 100;
+        return this.subVolumePercent(mine === '' ? 'outside' : 'inside');
+    }
+
+    setZoneVolumePercent(zone, percent) {
+        if (!this.audioPrefs) return;
+        const z = String(zone || '').slice(0, 32);
+        const next = { ...(this.audioPrefs.zoneVolumes || {}) };
+        next[z] = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+        // Подканалов, которых давно нет, копить не нужно: держим не больше 64 записей.
+        const keys = Object.keys(next);
+        if (keys.length > 64) delete next[keys.find(k => k !== z)];
+        this.audioPrefs.zoneVolumes = next;
+        this.saveAudioPrefs();
+        this.applyAllRemoteBoost();
+        if (this.S?.navMode === 'servers') this.renderServers?.();
+    }
+
+    subZoneFactor(peer) {
+        if (String(this.voice?.roomType || '') !== 'channel') return 1;
+        const theirs = String(this.voice?.memberStates?.[String(peer || '').trim().toLowerCase()]?.sub || '');
+        return this.zoneVolumePercent(theirs) / 100;
     }
 
     effectiveRemoteVolume(peer) {
@@ -377,13 +437,73 @@ ZaliMixin(ZaliInterface, class {
     // ── Голоса по панораме (2026-12-14, «улучши различение людей друг от друга») ──
     // Когда говорят двое-трое разом, голоса из одной точки сливаются; разнесённые влево-
     // вправо мозг разделяет сам (эффект «коктейльной вечеринки»), в наушниках — сразу.
-    // Места — по алфавиту имён, равномерно в ±SPREAD: у двоих −0,4/+0,4, у троих
-    // −0,5/0/+0,5. Крайних не ставим в одно ухо: на колонках и в одном наушнике голос не
+    // Места — по алфавиту имён, равномерно в ±SPREAD: у двоих −0,25/+0,25, у троих
+    // −0,35/0/+0,35. Крайних не ставим в одно ухо: на колонках и в одном наушнике голос не
     // должен пропадать. Один собеседник — по центру, как раньше.
-    static get VOICE_PAN_SPREAD() { return 0.5; }
+    // 2026-12-17: было ±0,4 и ±0,5 (дальнее ухо тише на 6–8 дБ) — «кого-то слышно только в
+    // одном ухе / сильно громче»; теперь дальнее ухо тише на 3,6 и 5 дБ. Выключатель —
+    // настройки звука и меню человека в звонке (toggleSpatialVoices).
+    // Сила разноса — ползунок `spatialSpread` 0…100 %: крайнее место у троих и больше —
+    // ±0,00875 за процент (40 % = ±0,35), у двоих — ×5/7 (40 % = ±0,25). По умолчанию 0 % (2026-12-17): сначала все по центру.
+    static get VOICE_PAN_PER_PERCENT() { return 0.00875; }
+    static get VOICE_PAN_PAIR_RATIO() { return 5 / 7; }
+    static get VOICE_SPREAD_DEFAULT() { return 0; }
+
+    spatialSpreadPercent() {
+        const v = this.audioPrefs?.spatialSpread;
+        return Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : ZaliInterface.VOICE_SPREAD_DEFAULT;
+    }
+
+    setSpatialSpreadPercent(percent) {
+        if (!this.audioPrefs) return;
+        this.audioPrefs.spatialSpread = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+        this.saveAudioPrefs();
+        this.applyAllRemoteBoost();
+        this.renderSpatialSpread();
+    }
+
+    // Крайнее место для `count` собеседников (0 — один или разнос выключен).
+    spatialSpreadFor(count) {
+        if (count < 2) return 0;
+        const base = this.spatialSpreadPercent() * ZaliInterface.VOICE_PAN_PER_PERCENT;
+        return count === 2 ? base * ZaliInterface.VOICE_PAN_PAIR_RATIO : base;
+    }
+
+    // Ползунок и полукруг в настройках звука: слушатель внизу, дуга — от левого уха до
+    // правого, точки — места трёх собеседников при текущей силе разноса.
+    renderSpatialSpread() {
+        const on = this.spatialVoicesEnabled();
+        const pct = this.spatialSpreadPercent();
+        const input = document.getElementById('inputSpatialSpread');
+        if (input) { input.value = String(pct); input.disabled = !on; }
+        const label = document.getElementById('spatialSpreadValue');
+        if (label) label.textContent = on ? `${pct}%` : 'выкл.';
+        const box = document.getElementById('spatialSpreadBox');
+        if (box) box.classList.toggle('is-off', !on);
+        const spread = on ? this.spatialSpreadFor(3) : 0;
+        const R = 96, cx = 120, cy = 112;
+        const pt = (pan) => { const a = pan * Math.PI / 2; return [cx + R * Math.sin(a), cy - R * Math.cos(a)]; };
+        const seg = document.getElementById('spatialArcSeg');
+        if (seg) {
+            const [x1, y1] = pt(-spread);
+            const [x2, y2] = pt(spread);
+            seg.setAttribute('d', spread > 0 ? `M${x1.toFixed(1)} ${y1.toFixed(1)} A${R} ${R} 0 0 1 ${x2.toFixed(1)} ${y2.toFixed(1)}` : '');
+        }
+        for (const [id, k] of [['spatialDotL', -1], ['spatialDotC', 0], ['spatialDotR', 1]]) {
+            const dot = document.getElementById(id);
+            if (dot) dot.style.transform = `rotate(${(k * spread * 90).toFixed(1)}deg)`;
+        }
+    }
+
+    // Компрессор голосов: порог −24 дБFS, колено 12, 3:1. Его собственная компенсация на
+    // тихом сигнале — +7,2 дБ (замер OfflineAudioContext в Chromium 2026-12-17: ровно 7,20 дБ от
+    // −70 до −24 дБFS; −0,4 дБ на пиках −6 дБFS, −3,7 дБ на −1 дБFS); её убираем на входе уровня,
+    // чтобы тихий и обычный голос играли как раньше, а сжимались только пики.
+    static get VOICE_COMP_THRESHOLD_DB() { return -24; }
+    static get VOICE_COMP_MAKEUP() { return 10 ** (7.2 / 20); }
 
     spatialVoicesEnabled() {
-        return this.audioPrefs?.spatialVoices !== false;
+        return this.audioPrefs?.spatialVoices === true;
     }
 
     setSpatialVoicesEnabled(enabled) {
@@ -391,6 +511,7 @@ ZaliMixin(ZaliInterface, class {
         this.audioPrefs.spatialVoices = !!enabled;
         this.saveAudioPrefs();
         this.applyAllRemoteBoost();
+        this.renderSpatialSpread();
     }
 
     voicePan(peer) {
@@ -398,7 +519,7 @@ ZaliMixin(ZaliInterface, class {
         const names = Array.from(this.voice?.remoteAudios?.keys() || []).sort((a, b) => a.localeCompare(b));
         const i = names.indexOf(String(peer || '').trim());
         if (names.length < 2 || i < 0) return 0;
-        const spread = names.length === 2 ? 0.4 : ZaliInterface.VOICE_PAN_SPREAD;
+        const spread = this.spatialSpreadFor(names.length);
         return Math.round((-spread + (2 * spread * i) / (names.length - 1)) * 100) / 100;
     }
 
@@ -415,14 +536,16 @@ ZaliMixin(ZaliInterface, class {
         const pan = this.voicePan(name);
         const ctx = this.voice.audioContext;
         const meter = this.voice.meterRemote?.get(name);
-        // Панорама — только через граф, а он теперь звучит в любом групповом звонке, а не
-        // только при усилении выше 100 %. Поэтому ради одной панорамы граф берётся, лишь если:
-        // анализатор того же источника уже слышал звук (`meter.alive`, updateRemoteAutoLevel —
-        // иначе тишина графа заменила бы живой <audio>), и выбранные динамики графу доступны
-        // (без AudioContext.setSinkId, как в WebKit, граф играл бы в системные по умолчанию).
+        // Граф (моно-свод → панорама → компрессор → уровень → ограничитель) играет голос в любом
+        // звонке, а не только при усилении выше 100 %: без него не было бы ни сведения в моно (у
+        // собеседника с мёртвым каналом стерео-микрофона голос шёл бы в одно ухо), ни
+        // компрессора. Но граф — второй путь, поэтому он берётся, лишь если: анализатор того же
+        // источника уже слышал звук (`meter.alive`, updateRemoteAutoLevel — иначе тишина графа
+        // заменила бы живой <audio>), и выбранные динамики графу доступны (без
+        // AudioContext.setSinkId, как в WebKit, граф играл бы в системные по умолчанию).
         const sinkOk = !this.audioPrefs?.speakerDeviceId || typeof ctx?.setSinkId === 'function';
-        const panOk = pan !== 0 && !!meter?.alive && sinkOk && typeof ctx?.createStereoPanner === 'function';
-        const wanted = (factor > 1 || panOk) && !!ctx && !!meter?.source;
+        const graphOk = !!meter?.alive && sinkOk;
+        const wanted = (factor > 1 || graphOk) && !!ctx && !!meter?.source;
         if (wanted && ctx.state === 'suspended') ctx.resume?.().catch(() => {});
         if (!wanted || ctx.state !== 'running') {
             this.releaseRemoteBoost(name);
@@ -438,11 +561,23 @@ ZaliMixin(ZaliInterface, class {
             try {
                 const gain = ctx.createGain();
                 // Сначала в моно: декодер WebRTC отдаёт голос двумя одинаковыми каналами, а
-                // StereoPanner на стерео не двигает звук, а перекладывает один канал в другой.
+                // StereoPanner на стерео не двигает звук, а перекладывает один канал в другой. Свод
+                // нужен и без панорамы: у стерео-микрофона, у которого звучит один канал, голос
+                // иначе слышен только в одном ухе.
                 gain.channelCount = 1;
                 gain.channelCountMode = 'explicit';
                 gain.channelInterpretation = 'speakers';
                 const panner = typeof ctx.createStereoPanner === 'function' ? ctx.createStereoPanner() : null;
+                // Компрессор выравнивает людей между собой: крик и громкий микрофон прижимаются,
+                // обычная речь почти не затрагивается. До уровня собеседника (`level`), поэтому
+                // ползунок 200 % не сжимается им, а ловится ограничителем.
+                const comp = ctx.createDynamicsCompressor();
+                comp.threshold.value = ZaliInterface.VOICE_COMP_THRESHOLD_DB;
+                comp.knee.value = 12;
+                comp.ratio.value = 3;
+                comp.attack.value = 0.01;
+                comp.release.value = 0.25;
+                const level = ctx.createGain();
                 const limiter = ctx.createDynamicsCompressor();
                 limiter.threshold.value = -3;
                 limiter.knee.value = 0;
@@ -455,9 +590,11 @@ ZaliMixin(ZaliInterface, class {
                 limiter.attack.value = 0.002;
                 limiter.release.value = 0.12;
                 meter.source.connect(gain);
-                if (panner) { gain.connect(panner); panner.connect(limiter); } else gain.connect(limiter);
+                let tail = gain;
+                if (panner) { tail.connect(panner); tail = panner; }
+                tail.connect(comp); comp.connect(level); level.connect(limiter);
                 limiter.connect(ctx.destination);
-                node = { ctx, source: meter.source, gain, panner, limiter, makeup: makeup };
+                node = { ctx, source: meter.source, gain, panner, comp, level, limiter, makeup: makeup };
                 boosts.set(name, node);
                 this.voiceTrace?.('remote-boost-on', { peer: name, factor: Math.round(factor * 100) / 100 }, 'INFO');
             } catch (error) {
@@ -469,14 +606,14 @@ ZaliMixin(ZaliInterface, class {
         // «Звук» (deafen) глушит и усиленный путь: элемент молчит сам, граф — нулём.
         // Равномощная панорама: по центру каждый канал −3 дБ, сбоку ближний — громче. Делим на
         // ближний канал, чтобы со стороны собеседника голос звучал, как без панорамы.
-        const placed = node.panner && panOk ? pan : 0;
+        const placed = node.panner && graphOk ? pan : 0;
         const near = node.panner ? Math.max(Math.cos((placed + 1) * Math.PI / 4), Math.sin((placed + 1) * Math.PI / 4)) : 1;
         if (node.panner) {
             // Новый участник сдвигает места посреди фразы — переезд за ~0,3 с, без скачка.
             if (node.pan === undefined) node.panner.pan.value = placed;
             else if (node.pan !== placed) node.panner.pan.setTargetAtTime(placed, ctx.currentTime, 0.1);
         }
-        node.gain.gain.value = this.voice.deafened ? 0 : factor / node.makeup / near;
+        node.level.gain.value = this.voice.deafened ? 0 : factor / node.makeup / ZaliInterface.VOICE_COMP_MAKEUP / near;
         if (node.pan !== placed) {
             node.pan = placed;
             this.voiceTrace?.('remote-pan', { peer: name, pan: placed }, 'INFO');
@@ -502,6 +639,8 @@ ZaliMixin(ZaliInterface, class {
         try { node.source.disconnect(node.gain); } catch (e) {}
         try { node.gain.disconnect(); } catch (e) {}
         try { node.panner?.disconnect(); } catch (e) {}
+        try { node.comp?.disconnect(); } catch (e) {}
+        try { node.level?.disconnect(); } catch (e) {}
         try { node.limiter.disconnect(); } catch (e) {}
         this.voice.remoteBoost.delete(name);
     }
@@ -607,6 +746,7 @@ ZaliMixin(ZaliInterface, class {
         if (volumeLabel) volumeLabel.textContent = `${this.audioPrefs.masterVolumePercent}%`;
         const spatial = document.getElementById('inputSpatialVoices');
         if (spatial) spatial.checked = this.spatialVoicesEnabled();
+        this.renderSpatialSpread();
         const processing = document.getElementById('inputVoiceProcessing');
         if (processing) {
             const flags = this.voiceFlags();
@@ -848,6 +988,8 @@ ZaliMixin(ZaliInterface, class {
             echoCancellation: flag(flags.aec),
             noiseSuppression: flag(flags.ns),
             autoGainControl: flag(flags.agc),
+            // Голос — моно: стерео-микрофон с одним живым каналом иначе уходит собеседнику в одно ухо.
+            channelCount: { ideal: 1 },
         };
         return this.audioPrefs?.micDeviceId ? { ...base, deviceId: { exact: this.audioPrefs.micDeviceId } } : base;
     }

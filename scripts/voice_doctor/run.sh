@@ -41,6 +41,8 @@ run "mic recovery: dead native mic reopened, mute survives (real client code)" \
     node scripts/voice_doctor/check_mic_recovery.mjs
 run "spatial voices: pan only through a live graph to the chosen speakers (real client code)" \
     node scripts/voice_doctor/check_spatial_voices.mjs
+run "sub-channels: voice_state.sub, per-zone volume 0%/30% defaults (real client code)" \
+    node scripts/voice_doctor/check_sub_channels.mjs
 run "mic fade: mute fades out then disables, unmute ramps up from zero (real client code)" \
     node scripts/voice_doctor/check_mic_fade.mjs
 

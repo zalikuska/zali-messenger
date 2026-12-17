@@ -80,7 +80,8 @@ ZaliMixin(ZaliInterface, class {
 
     hubColumns(grid = document.getElementById('hubGrid')) {
         const width = grid?.clientWidth || 0;
-        return width >= 760 ? 4 : (width >= 480 ? 3 : 2);
+        // Хаб занимает всю ширину панели: на широком окне прибавляются колонки, а не растут плитки.
+        return width >= 1180 ? 6 : (width >= 960 ? 5 : (width >= 760 ? 4 : (width >= 480 ? 3 : 2)));
     }
 
     hubToolsHTML(editing) {
@@ -223,7 +224,7 @@ ZaliMixin(ZaliInterface, class {
     /** [[id, размер]] по порядку. Новые плитки (свежий аддон) встают в конец. */
     hubItems(cols, catalog = this.hubCatalog()) {
         const layout = (this._hubEditing && this._hubDraft) || this.hubSavedLayout();
-        const base = layout ? layout.items : ZALI_HUB_DEFAULTS[cols];
+        const base = layout ? layout.items : (ZALI_HUB_DEFAULTS[cols] || ZALI_HUB_DEFAULTS[4]);
         const removed = new Set(layout?.removed || []);
         const items = base.filter(([id]) => catalog.has(id)).map(([id, size]) => [id, size]);
         const have = new Set(items.map(([id]) => id));

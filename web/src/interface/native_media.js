@@ -250,31 +250,59 @@ class ZaliNativeAudioSink {
         const pcm = new Float32Array(count);
         new Uint8Array(pcm.buffer).set(frame.payload.subarray(0, count * 4));
         this.applyGain(pcm, ch);
+        // Всегда моно: голос один, а стерео-устройство с живым одним каналом (USB-микрофон,
+        // интерфейс, виртуальный кабель) у собеседника звучало бы в одном ухе.
+        const mono = ch > 1 ? this.downmix(pcm, ch) : pcm;
         if (this.writer) {
             const data = new AudioData({
-                format: ch > 1 ? 'f32' : 'f32-planar',
+                format: 'f32-planar',
                 sampleRate: 48000,
-                numberOfFrames: Math.floor(count / ch),
-                numberOfChannels: ch,
+                numberOfFrames: mono.length,
+                numberOfChannels: 1,
                 timestamp: frame.timestamp,
-                data: pcm,
+                data: mono,
             });
             this.writer.write(data).catch(() => {});
         } else if (this.node) {
-            let mono = pcm;
-            if (ch > 1) {
-                mono = new Float32Array(Math.floor(count / ch));
-                for (let i = 0; i < mono.length; i++) {
-                    let s = 0;
-                    for (let c = 0; c < ch; c++) s += pcm[i * ch + c];
-                    mono[i] = s / ch;
-                }
-            }
             this.node.port.postMessage(mono, [mono.buffer]);
         } else {
             return;
         }
         if (this.frames++ === 0) this.onFirstFrame?.();
+    }
+
+    /**
+     * Стерео → моно. Среднее каналов, но если один из них почти мёртв (мощность < 1 % другого,
+     * −20 дБ), берётся только живой: среднее роняло бы голос на 6 дБ, а в стерео он шёл бы в одно
+     * ухо. Мощность — скользящая по кадрам, а не по одному кадру, чтобы пауза в речи не
+     * переключала режим.
+     */
+    downmix(pcm, ch) {
+        const frames = Math.floor(pcm.length / ch);
+        const out = new Float32Array(frames);
+        const energy = this.channelEnergy && this.channelEnergy.length === ch ? this.channelEnergy : (this.channelEnergy = new Float64Array(ch));
+        const sums = new Float64Array(ch);
+        for (let i = 0; i < frames; i++) {
+            for (let c = 0; c < ch; c++) { const v = pcm[i * ch + c]; sums[c] += v * v; }
+        }
+        let max = 0;
+        let loud = 0;
+        for (let c = 0; c < ch; c++) {
+            // ~0,5 с памяти при кадрах по 10 мс.
+            energy[c] += 0.02 * (sums[c] / Math.max(1, frames) - energy[c]);
+            if (energy[c] > max) { max = energy[c]; loud = c; }
+        }
+        let alive = 0;
+        for (let c = 0; c < ch; c++) if (energy[c] >= max * 0.01) alive += 1;
+        // Тишина на всех каналах (max≈0) — обычное среднее.
+        const single = max > 1e-10 && alive === 1;
+        for (let i = 0; i < frames; i++) {
+            if (single) { out[i] = pcm[i * ch + loud]; continue; }
+            let sum = 0;
+            for (let c = 0; c < ch; c++) sum += pcm[i * ch + c];
+            out[i] = sum / ch;
+        }
+        return out;
     }
 
     close() {

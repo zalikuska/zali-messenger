@@ -204,6 +204,9 @@ ZaliMixin(ZaliInterface, class {
      */
     closeChatPanelModals() {
         if (this.ensureProfileState().open) this.closeProfile();
+        // Выбор в навигации (контакт, канал, сервер) закрывает и новую колонку профиля — на
+        // телефоне она лист на весь экран, а чат под ней сменился бы незаметно.
+        this.closeProfileSideForNavigation?.({ onlyPhone: true });
         const serverOverlay = document.getElementById('serverOverlay');
         if (serverOverlay && !serverOverlay.hidden) this.closeServerOverlay();
         this.closeCoinOverlaysForNavigation?.();
@@ -597,6 +600,7 @@ ZaliMixin(ZaliInterface, class {
                         <div class="contact-prev${genericSub ? ' is-generic' : ''}">${sub}</div>
                     </div>
                     <div class="contact-actions">
+                        ${inCall ? `<button type="button" class="svm-plus" data-voice-sub-add title="Создать подканал" aria-label="Создать подканал">${this.uiIcon('plus')}</button>` : ''}
                         ${timer}
                         ${badge}
                         ${muted ? `<span class="contact-mute-indicator" title="Уведомления отключены" aria-label="Уведомления отключены">${this.uiIcon('bell-off')}</span>` : ''}

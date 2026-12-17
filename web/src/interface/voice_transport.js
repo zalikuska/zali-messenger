@@ -659,6 +659,9 @@ ZaliMixin(ZaliInterface, class {
         this.voice.negotiationRetries = 0;
         this.voice.rebuilds = 0;
         this.voice.peerRosterKey = '';
+        // Подканал — свойство комнаты: в новую (в том числе при горячем переходе) входим в основной.
+        this.voice.subChannel = '';
+        this._voiceSubSig = '';
         this.stopVoicePresenceKeepalive();
         this.stopVoiceLinkSupervisor();
         for (const entry of this.voice.peerConnections.values()) {

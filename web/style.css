@@ -3769,6 +3769,8 @@ html[data-appearance="light"] .theme-violet { --swatch: #803af0; }
     margin: calc((var(--zr-track) + 8px) / -2) 0 0 -1px;
     border-radius: 1px;
     background: rgba(var(--ink-rgb), .4);
+    /* Риску умолчания не показываем (2026-12-17): ручка по-прежнему прилипает к нему, двойной щелчок возвращает. */
+    display: none;
 }
 .zr-thumb {
     position: absolute;
@@ -21123,11 +21125,10 @@ body[data-design-mode="focus"] .auth-fail-server {
     container-type: inline-size;
 }
 
-/* Шапка и сетка — одной ширины; на широком окне плитки не разрастаются. */
+/* Шапка и сетка — на всю ширину панели; на широком окне прибавляются колонки (hubColumns),
+   плитки не разрастаются. */
 #viewHub .hub-view > :is(.hub-hero, .hub-pane[data-hub-pane="overview"]) {
     width: 100%;
-    max-width: 760px;
-    margin-inline: auto;
 }
 
 .hub-bento {
@@ -32913,4 +32914,132 @@ html body[data-design-mode][data-msg-side="one"] #viewChat .msg.out:not(.sticker
 html body[data-design-mode]:not([data-msg-side="one"]) #viewChat .msg.out:not(.sticker-only):is(.gif-only, .image-caption) :is(.msg-attachments, .image-caption-media) > :not(:first-child),
 html body[data-design-mode]:not([data-msg-side="one"]) #viewChat .msg.out:not(.sticker-only):is(.group-mid, .group-end):is(.gif-only, .image-caption) :is(.msg-attachments, .image-caption-media) > :first-child {
     border-top-right-radius: var(--m-bubble-join, 8px);
+}
+
+/* Разнос голосов: полукруг «где слышны собеседники» (settings → Звук и звонки). */
+.spatial-spread { padding: 4px 2px 8px; transition: opacity .2s ease; }
+.spatial-spread.is-off { opacity: .45; }
+.spatial-spread-fig { display: block; width: 100%; max-width: 320px; margin: 6px auto 0; overflow: visible; }
+.spatial-arc { fill: none; stroke: rgba(var(--ink-rgb), .12); stroke-width: 6; stroke-linecap: round; }
+.spatial-arc-seg { fill: none; stroke: rgb(var(--accent-rgb)); stroke-width: 6; stroke-linecap: round; }
+.spatial-dot { transform-origin: 120px 112px; }  /* без перехода: отрезок дуги ставится сразу, точки обязаны идти с ним в такт */
+.spatial-dot circle { fill: rgb(var(--accent-rgb)); stroke: rgba(var(--ink-rgb), .35); stroke-width: 1.5; }
+.spatial-you { fill: rgba(var(--ink-rgb), .55); }
+.spatial-lr { fill: rgba(var(--ink-rgb), .5); font-size: 11px; font-weight: 600; }
+@media (prefers-reduced-motion: reduce) { .spatial-spread { transition: none; } }
+
+/* Подканалы голосового канала: метка на плитке, приглушённые чужие зоны, окно выбора. */
+.voice-tile-sub {
+    flex: 0 0 auto;
+    max-width: 150px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgb(var(--accent-rgb));
+    color: var(--on-accent, #111);
+    font-size: 10.5px;
+    font-weight: 600;
+}
+.voice-tile.other-zone .voice-tile-person,
+.voice-tile.other-zone .voice-tile-media { opacity: .5; }
+.voice-sub-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 40px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 12px;
+    background: var(--vp-fill, rgba(var(--ink-rgb), .06));
+    color: var(--text);
+    font: inherit;
+    font-size: 14px;
+}
+.voice-sub-count { margin-left: auto; opacity: .6; font-size: 13px; font-variant-numeric: tabular-nums; }
+
+/* «+» у голосового канала и группы подканалов в левой колонке. */
+.svm-plus {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 8px;
+    background: rgba(var(--ink-rgb), .08);
+    color: var(--text);
+    cursor: pointer;
+}
+.svm-plus:hover { background: rgb(var(--accent-rgb)); color: var(--on-accent, #111); }
+.svm-plus .ui-icon { width: 14px; height: 14px; }
+/* Подканалы: от иконки канала вниз идёт сплошной ствол (.svm-trunk) — люди основного канала сидят
+   рядом как обычно, без заголовка; подканалы — ветки с ответвлением, последняя замыкает ствол изгибом. */
+.sidebar-voice-members.has-subs { --svm-line: rgba(var(--ink-rgb), .22); }
+.svm-trunk {
+    position: relative;
+    margin-top: -5px;
+    padding-top: 5px;
+}
+/* Линия стоит под иконкой канала (14 px от левого края списка) и никого не сдвигает:
+   люди основного канала и всех веток сидят на одной вертикали, как в обычном списке. */
+.svm-trunk::before {
+    content: '';
+    position: absolute;
+    left: 14px;
+    top: 0;
+    bottom: 0;
+    border-left: 1.5px solid var(--svm-line);
+}
+.svm-branch { position: relative; }
+.svm-branch.is-last::before {
+    content: '';
+    position: absolute;
+    left: 14px;
+    top: -1px;
+    height: 16px;
+    width: 9px;
+    border-left: 1.5px solid var(--svm-line);
+    border-bottom: 1.5px solid var(--svm-line);
+    border-bottom-left-radius: 8px;
+}
+.svm-branch.is-last.no-trunk::before { top: -6px; height: 21px; }
+.svm-group {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 28px;
+    padding: 2px 8px 2px 24px;
+    border-radius: 8px;
+    color: var(--text2);
+    font-size: 13px;
+    font-weight: 600;
+}
+.svm-branch:not(.is-last) .svm-group::before {
+    content: '';
+    position: absolute;
+    left: 14px;
+    top: 14px;
+    width: 9px;
+    border-top: 1.5px solid var(--svm-line);
+}
+.svm-group.is-joinable { cursor: pointer; }
+.svm-group.is-joinable:hover { background: rgba(var(--ink-rgb), .05); }
+.svm-group.is-here .svm-group-name { color: var(--text); }
+.svm-group-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.svm-group-count { opacity: .6; font-variant-numeric: tabular-nums; }
+.svm-group-here { margin-left: auto; padding: 1px 7px; border-radius: 999px; background: rgb(var(--accent-rgb)); color: var(--on-accent, #111); text-transform: none; letter-spacing: 0; font-size: 10.5px; }
+.svm-group-vol {
+    margin-left: auto;
+    padding: 1px 8px;
+    border: 0;
+    border-radius: 999px;
+    background: rgba(var(--ink-rgb), .1);
+    color: var(--text);
+    font: inherit;
+    font-size: 10.5px;
+    text-transform: none;
+    letter-spacing: 0;
 }
