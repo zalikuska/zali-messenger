@@ -34,6 +34,13 @@ description: Windows-клиент, apps/windows/src/native.rs — централ
   WRY — скилл `security-invariants`. Для сборки/дистрибуции (installer, трей,
   автозапуск, cross-compile) — скилл `windows-build-distribution`.
 
+- **Геопозиция «Карты» — `native/geo.rs`** (2026-12-18, `GEO_WATCH`, возможность `nativeGeo`, фича
+  `Devices_Geolocation` крейта `windows`). `Geolocator` живёт в своём потоке `zali-geo` с MTA: ждать
+  `RequestAccessAsync().get()` в потоке окна (STA) нельзя. Точки — `AppEvent::EvaluateScript` в
+  `window.receiveNativeGeo`. Проверено только `cargo xwin check`; у неупакованного Win32-приложения
+  доступ даёт переключатель «Разрешить классическим приложениям доступ к расположению» — выключен →
+  `denied`, веб показывает отказ.
+
 ## Кружок непрочитанного на панели задач (`native/taskbar_badge.rs`)
 
 Растеризация вынесена в `native/badge_render.rs` (чистый код, `cargo test badge_render`

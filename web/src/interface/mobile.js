@@ -236,18 +236,19 @@ ZaliMixin(ZaliInterface, class {
         });
     }
 
-    /** 'chats' | 'servers' | 'zalicoin' | 'hub' — источник истины для подсветки и веб-дока,
+    /** 'chats' | 'servers' | 'zalicoin' | 'map' | 'hub' — источник истины для подсветки и веб-дока,
      * и нативной панели. Настройки в доке нет: они открываются из Хаба, поэтому подсвечивают Хаб. */
     activeMobileNavSection() {
         if (document.getElementById('viewSettings')?.classList.contains('active')) return 'hub';
         if (document.getElementById('viewZaliCoin')?.classList.contains('active')) return 'zalicoin';
+        if (document.getElementById('viewMap')?.classList.contains('active')) return 'map';
         if (document.getElementById('viewHub')?.classList.contains('active')) return 'hub';
         return this.uiNavMode() === 'servers' ? 'servers' : 'chats';
     }
 
     /** Раздел кнопки веб-дока: 'chats' | 'servers' | 'zalicoin' | 'hub'. */
     mobileDockSectionOf(button) {
-        return ({ mobileChatsBtn: 'chats', mobileServersBtn: 'servers', mobileZaliCoinBtn: 'zalicoin', mobileHubBtn: 'hub' })[button?.id] || '';
+        return ({ mobileChatsBtn: 'chats', mobileServersBtn: 'servers', mobileZaliCoinBtn: 'zalicoin', mobileMapBtn: 'map', mobileHubBtn: 'hub' })[button?.id] || '';
     }
 
     /** Ставит капсулу под активную кнопку дока. Во время перетаскивания не трогает —
@@ -1097,6 +1098,12 @@ ZaliMixin(ZaliInterface, class {
             this.openChatView({ showList: true });
             return true;
         }
+        if (document.getElementById('viewMap')?.classList.contains('active')) {
+            // Сначала меню «Делиться» и окно круга, потом сам экран.
+            if (this.geoCloseMenu?.() || this.closeGeoCircleDialog?.() || this.geoStopPlacing?.()) return true;
+            this.openChatView({ showList: true });
+            return true;
+        }
 
         // 3½. Открытая лента выбора серверов на экране каналов — свернуть в шапку.
         if (document.body?.classList.contains('mobile-sidebar-open')
@@ -1322,6 +1329,7 @@ ZaliMixin(ZaliInterface, class {
         if (chatsBtn) chatsBtn.classList.toggle('active', section === 'chats');
         if (serversBtn) serversBtn.classList.toggle('active', section === 'servers');
         if (zaliCoinBtn) zaliCoinBtn.classList.toggle('active', section === 'zalicoin');
+        document.getElementById('mobileMapBtn')?.classList.toggle('active', section === 'map');
         if (hubBtn) hubBtn.classList.toggle('active', section === 'hub');
         this.syncMobileDockThumb();
 
@@ -1383,6 +1391,7 @@ ZaliMixin(ZaliInterface, class {
         if (sv) sv.classList.remove('active');
         if (hv) hv.classList.remove('active');
         if (zv) zv.classList.remove('active');
+        this.hideMapViewForNavigation?.();
         if (cv) cv.classList.add('active');
         // Звонящий звонок — в шапке открытого чата или строкой сверху: зависит от экрана.
         this.syncRingingCallPlacement?.();
@@ -1414,6 +1423,7 @@ ZaliMixin(ZaliInterface, class {
         if (cv) cv.classList.remove('active');
         if (hv) hv.classList.remove('active');
         if (zv) zv.classList.remove('active');
+        this.hideMapViewForNavigation?.();
         if (push && hv && sv) {
             hv.classList.add('is-under');
             sv.classList.add('is-push');
@@ -1438,6 +1448,7 @@ ZaliMixin(ZaliInterface, class {
         this.renderRecentAccounts();
         this.renderVaultCloudSyncControls();
         this.refreshEmailSettings();
+        this.refreshOAuthSettings?.();
         this.renderAccountKeySettings?.();
         void this.refreshAccountKeySettings?.();
         // Полоса категорий построена, пока экран был скрыт, — подводим к выбранной.
@@ -1473,6 +1484,7 @@ ZaliMixin(ZaliInterface, class {
         if (cv) cv.classList.remove('active');
         if (sv) sv.classList.remove('active');
         if (zv) zv.classList.remove('active');
+        this.hideMapViewForNavigation?.();
         if (hv) hv.classList.add('active');
         if (wasUnder && hv) hv.classList.add('view-noenter');
         // Звонящий звонок — в шапке открытого чата или строкой сверху: зависит от экрана.
@@ -1504,6 +1516,7 @@ ZaliMixin(ZaliInterface, class {
         if (cv) cv.classList.remove('active');
         if (hv) hv.classList.remove('active');
         if (sv) sv.classList.remove('active');
+        this.hideMapViewForNavigation?.();
         if (zv) zv.classList.add('active');
         // Звонящий звонок — в шапке открытого чата или строкой сверху: зависит от экрана.
         this.syncRingingCallPlacement?.();

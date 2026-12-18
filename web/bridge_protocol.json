@@ -307,6 +307,12 @@
         "camera"
       ]
     },
+    "GEO_WATCH": {
+      "fields": [
+        "active",
+        "background"
+      ]
+    },
     "SCREEN_ROTATION": {
       "fields": [
         "free"

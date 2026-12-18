@@ -91,6 +91,28 @@ def main():
             bundled_js += "\n\n"
     bundled_js = bundled_js.rstrip() + "\n"
 
+    # Ленивые группы (manifest.json → "lazy"): код строкой, исполняет ZaliLazy.load(имя) при
+    # первой надобности. MapLibre (~1 МБ) иначе разбирался бы на каждом запуске, а карту
+    # открывают не все. ensure_ascii — без U+2028 в литерале; «</» → «<\/» — строка лежит
+    # внутри <script> встроенного HTML оболочек, и «</script» в ней закрыл бы тег.
+    lazy_sources = {}
+    for name, rels in (manifest.get("lazy") or {}).items():
+        parts = []
+        for rel in rels:
+            lazy_path = os.path.join(src_dir, *rel.split("/"))
+            if not os.path.exists(lazy_path):
+                raise SystemExit(f"❌ Ошибка: файл {lazy_path} из web/src/manifest.json (lazy) не найден")
+            print(f"  -> Ленивый модуль {name}: {rel}")
+            with open(lazy_path, "r", encoding="utf-8") as f:
+                parts.append(f"// --- LAZY MODULE: {rel} ---\n" + f.read())
+        lazy_sources[name] = "\n;\n".join(parts)
+    if lazy_sources:
+        lazy_literal = json.dumps(lazy_sources, ensure_ascii=True).replace("</", "<\\/")
+        bundled_js = (
+            "// --- GENERATED: lazy modules (web/src/manifest.json) ---\n"
+            f"window.__ZALI_LAZY_SRC = {lazy_literal};\n\n" + bundled_js
+        )
+
     # Правила сообщества — единственный источник docs/legal/RULES.md; экран
     # регистрации показывает их и требует согласия (web/src/interface/rules.js).
     # Встраиваются в бандл, а не грузятся по сети: регистрация должна работать и

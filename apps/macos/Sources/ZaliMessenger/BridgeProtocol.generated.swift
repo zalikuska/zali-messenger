@@ -22,6 +22,7 @@ enum BridgeProtocolMessageType: String, CaseIterable {
     case galleryOpenSettings = "GALLERY_OPEN_SETTINGS"
     case galleryRequestAccess = "GALLERY_REQUEST_ACCESS"
     case gameDetectorConfig = "GAME_DETECTOR_CONFIG"
+    case geoWatch = "GEO_WATCH"
     case installUpdateRequest = "INSTALL_UPDATE_REQUEST"
     case loadAvatarRequest = "LOAD_AVATAR_REQUEST"
     case loadOlderHistory = "LOAD_OLDER_HISTORY"

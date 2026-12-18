@@ -1595,7 +1595,7 @@ ZaliMixin(ZaliInterface, class {
                         selected.push(String(first.value || 'dm'));
                     }
                 }
-                this.saveUiV2Segments(selected.slice(0, 3));
+                this.saveUiV2Segments(selected.slice(0, 4));
             });
         }
         if (deviceTrustRefreshBtn) {
@@ -2010,6 +2010,10 @@ ZaliMixin(ZaliInterface, class {
         const mobileZaliCoinBtn = document.getElementById('mobileZaliCoinBtn');
         if (mobileZaliCoinBtn) {
             mobileZaliCoinBtn.addEventListener('click', () => switchSection('zalicoin', () => this.openZaliCoinView()));
+        }
+        const mobileMapBtn = document.getElementById('mobileMapBtn');
+        if (mobileMapBtn) {
+            mobileMapBtn.addEventListener('click', () => switchSection('map', () => this.openMapView()));
         }
         this.bindHubEditing();
         if (networkConfigSaveBtn) {

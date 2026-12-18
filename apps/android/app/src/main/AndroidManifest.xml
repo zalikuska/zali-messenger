@@ -32,6 +32,11 @@
          микрофон работают за экраном, Wi‑Fi без энергосбережения, процессор не спит. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <!-- «Карта» (GeoLocation.kt): позиция во время использования и сервис переднего плана
+         типа location, пока человек делится. ACCESS_BACKGROUND_LOCATION не нужен и не просится. -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
@@ -106,6 +111,13 @@
         <service
             android:name=".OngoingCallService"
             android:foregroundServiceType="microphone|camera"
+            android:stopWithTask="true"
+            android:exported="false" />
+
+        <!-- Передача геопозиции, пока человек делится, а приложение свёрнуто (GeoLocation.kt). -->
+        <service
+            android:name=".GeoShareService"
+            android:foregroundServiceType="location"
             android:stopWithTask="true"
             android:exported="false" />
 

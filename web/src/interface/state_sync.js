@@ -191,6 +191,12 @@ ZaliMixin(ZaliInterface, class {
             return true;
         }
 
+        // Карта (server/src/geo.rs): точка участника круга, след, состав/шаринг/метки.
+        if (type === 'geo_position' || type === 'geo_track' || type === 'geo_changed') {
+            this.handleGeoRealtime?.(payload);
+            return true;
+        }
+
         // Отметки «прочитано» (server/src/read_marks.rs): другое устройство прочитало переписку.
         if (type === 'read_marks') {
             this.handleReadMarksRealtime?.(payload);

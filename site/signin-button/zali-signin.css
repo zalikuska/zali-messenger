@@ -1,0 +1,90 @@
+/* Кнопка «Войти через Zali» для сторонних сайтов (docs/OAUTH.md).
+   Подключение: <link rel="stylesheet" href="https://msg.zalikus.org/signin-button/zali-signin.css">
+   Разметка — см. index.html. Три вида: тёмная (по умолчанию), лаймовая, светлая;
+   размеры s / m / l и квадратная кнопка-значок. Скругление пропорционально высоте
+   (44 px → 14 px), как у кнопок самого Zali. */
+
+.zali-signin {
+    --zs-h: 44px;
+    --zs-bg: #090b0e;
+    --zs-fg: #f4f5f0;
+    --zs-hover: #17191d;
+    --zs-edge: rgba(255, 255, 255, .08);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: calc(var(--zs-h) * .23);
+    box-sizing: border-box;
+    height: var(--zs-h);
+    min-width: calc(var(--zs-h) * 5);
+    padding: 0 calc(var(--zs-h) * .42) 0 calc(var(--zs-h) * .2);
+    border: 0;
+    border-radius: calc(var(--zs-h) * .318);
+    background: var(--zs-bg);
+    box-shadow: inset 0 0 0 1px var(--zs-edge);
+    color: var(--zs-fg);
+    font: 600 calc(var(--zs-h) * .34)/1 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, system-ui, sans-serif;
+    letter-spacing: 0;
+    text-decoration: none;
+    white-space: nowrap;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition: background-color .12s ease, transform .12s ease;
+}
+
+.zali-signin:hover { background: var(--zs-hover); }
+.zali-signin:active { transform: scale(.98); }
+
+.zali-signin:focus-visible {
+    outline: none;
+    box-shadow: inset 0 0 0 1px var(--zs-edge), 0 0 0 3px rgba(203, 255, 0, .45);
+}
+
+.zali-signin__mark {
+    flex: none;
+    width: calc(var(--zs-h) * .64);
+    height: calc(var(--zs-h) * .64);
+    border-radius: calc(var(--zs-h) * .14);
+}
+
+/* Лаймовая — на тёмных страницах, где кнопка — главное действие. */
+.zali-signin--lime {
+    --zs-bg: #cbff00;
+    --zs-fg: #0b0d06;
+    --zs-hover: #bdf000;
+    --zs-edge: rgba(0, 0, 0, .06);
+}
+
+/* Светлая — на белых страницах рядом с кнопками других провайдеров. */
+.zali-signin--light {
+    --zs-bg: #ffffff;
+    --zs-fg: #15171a;
+    --zs-hover: #f3f4f1;
+    --zs-edge: rgba(0, 0, 0, .14);
+}
+
+.zali-signin--s { --zs-h: 36px; }
+.zali-signin--l { --zs-h: 52px; }
+
+/* Только знак — когда места нет (ряд значков провайдеров). */
+.zali-signin--icon {
+    min-width: 0;
+    width: var(--zs-h);
+    padding: 0;
+}
+
+.zali-signin--icon .zali-signin__text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+}
+
+.zali-signin--block { display: flex; width: 100%; }
+
+@media (prefers-reduced-motion: reduce) {
+    .zali-signin { transition: none; }
+    .zali-signin:active { transform: none; }
+}

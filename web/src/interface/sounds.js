@@ -25,12 +25,14 @@ ZaliMixin(ZaliInterface, class {
     soundCatalog(kind) {
         const synth = window.ZaliSoundSynth;
         if (kind === 'voice') return synth ? synth.list('voice') : [];
+        const custom = this.customSoundMeta(kind);
+        const own = custom ? [{ id: 'custom', name: custom.name, hint: 'Свой файл' }] : [];
         const classic = {
             id: 'classic',
             name: 'Классика',
             hint: kind === 'ring' ? 'Прежний рингтон' : 'Прежний сигнал',
         };
-        return [...(synth ? synth.list(kind) : []), classic];
+        return [...own, ...(synth ? synth.list(kind) : []), classic];
     }
 
     selectedSound(kind) {
@@ -48,6 +50,118 @@ ZaliMixin(ZaliInterface, class {
         this.audioPrefs[info.pref] = id;
         this.saveAudioPrefs();
         this.renderSoundSettings();
+    }
+
+    // ── Свои звуки (mp3 и др.) ────────────────────────────────────────────────
+    // Один свой файл на вид (сообщение / рингтон), только на этом устройстве: имя —
+    // в localStorage (нужно синхронно для каталога), байты — в IndexedDB. Id в
+    // каталоге — 'custom'; на другом устройстве, где файла нет, выбор откатывается
+    // к звуку по умолчанию (selectedSound).
+    customSoundMeta(kind) {
+        try {
+            const all = JSON.parse(localStorage.getItem('zali_custom_sounds_v1') || '{}');
+            const m = all?.[kind];
+            return m && typeof m.name === 'string' ? m : null;
+        } catch (e) { return null; }
+    }
+
+    customSoundSetMeta(kind, meta) {
+        try {
+            const all = JSON.parse(localStorage.getItem('zali_custom_sounds_v1') || '{}') || {};
+            if (meta) all[kind] = meta; else delete all[kind];
+            localStorage.setItem('zali_custom_sounds_v1', JSON.stringify(all));
+        } catch (e) {}
+    }
+
+    customSoundDb() {
+        if (this.sound.customDb) return this.sound.customDb;
+        this.sound.customDb = new Promise((resolve) => {
+            try {
+                if (typeof indexedDB === 'undefined') { resolve(null); return; }
+                const req = indexedDB.open('zali_custom_sounds_v1', 1);
+                req.onupgradeneeded = () => req.result.createObjectStore('files');
+                req.onerror = () => resolve(null);
+                req.onblocked = () => resolve(null);
+                req.onsuccess = () => resolve(req.result);
+            } catch (e) { resolve(null); }
+        });
+        return this.sound.customDb;
+    }
+
+    customSoundIdb(kind, op, value) {
+        return this.customSoundDb().then((db) => new Promise((resolve) => {
+            if (!db) { resolve(null); return; }
+            try {
+                const store = db.transaction('files', op === 'get' ? 'readonly' : 'readwrite').objectStore('files');
+                const req = op === 'get' ? store.get(kind) : op === 'put' ? store.put(value, kind) : store.delete(kind);
+                req.onsuccess = () => resolve(op === 'get' ? (req.result || null) : true);
+                req.onerror = () => resolve(null);
+            } catch (e) { resolve(null); }
+        }));
+    }
+
+    customSoundDecode(kind, ctx) {
+        return this.customSoundIdb(kind, 'get').then((bytes) => {
+            if (!(bytes instanceof ArrayBuffer)) return null;
+            return ctx.decodeAudioData(bytes.slice(0)).then((decoded) => {
+                // Звук сообщения — не длиннее 15 с, рингтон — 60 с (дальше обрезка).
+                const limit = Math.floor((kind === 'ring' ? 60 : 15) * decoded.sampleRate);
+                let buffer = decoded;
+                if (decoded.length > limit) {
+                    buffer = ctx.createBuffer(decoded.numberOfChannels, limit, decoded.sampleRate);
+                    for (let c = 0; c < decoded.numberOfChannels; c++) buffer.getChannelData(c).set(decoded.getChannelData(c).subarray(0, limit));
+                }
+                const cache = this.sound.buffers || (this.sound.buffers = new Map());
+                cache.set(this.soundBufferKey(kind, 'custom', ctx), buffer);
+                return buffer;
+            });
+        }).catch((error) => {
+            this.trace?.(`sound: custom decode failed ${kind}: ${error?.message || error}`);
+            return null;
+        });
+    }
+
+    async setCustomSound(kind, file) {
+        if (file.size > 8 * 1024 * 1024) {
+            this.showToast?.({ title: 'Файл слишком большой', text: 'Максимум 8 МБ.' });
+            return;
+        }
+        const ctx = this.ensureSoundContext();
+        if (!ctx) return;
+        let bytes;
+        try {
+            bytes = await file.arrayBuffer();
+            await ctx.decodeAudioData(bytes.slice(0));
+        } catch (error) {
+            this.showToast?.({ title: 'Не удалось открыть файл', text: 'Выберите аудиофайл (mp3, m4a, aac, wav, ogg, flac).' });
+            return;
+        }
+        if (!(await this.customSoundIdb(kind, 'put', bytes))) {
+            this.showToast?.({ title: 'Не удалось сохранить', text: 'Хранилище устройства недоступно.' });
+            return;
+        }
+        this.customSoundDropBuffers(kind);
+        this.customSoundSetMeta(kind, { name: String(file.name || 'Свой звук').replace(/\.[^.]+$/, '').slice(0, 60) || 'Свой звук' });
+        this.setSelectedSound(kind, 'custom');
+        this.previewSound(kind, 'custom');
+    }
+
+    removeCustomSound(kind) {
+        this.customSoundIdb(kind, 'delete');
+        this.customSoundDropBuffers(kind);
+        this.customSoundSetMeta(kind, null);
+        if (this.audioPrefs?.[this.soundKindInfo(kind).pref] === 'custom') {
+            this.audioPrefs[this.soundKindInfo(kind).pref] = '';
+            this.saveAudioPrefs();
+        }
+        this.stopSoundPreview();
+        this.renderSoundSettings();
+    }
+
+    customSoundDropBuffers(kind) {
+        for (const key of [...(this.sound.buffers?.keys() || [])]) {
+            if (key.startsWith(`${kind}:custom:`)) this.sound.buffers.delete(key);
+        }
     }
 
     // Готовый AudioBuffer звука под частоту дискретизации контекста (рендер ровно в
@@ -88,9 +202,14 @@ ZaliMixin(ZaliInterface, class {
     // путь (classic), а буфер дозревает в фоне.
     soundBuffer(kind, id, ctx) {
         const synth = window.ZaliSoundSynth;
-        if (!synth || !ctx) return null;
+        if (!ctx) return null;
         const cached = this.soundBufferCached(kind, id, ctx);
         if (cached) return cached;
+        if (id === 'custom') {
+            this.soundBufferAsync(kind, id, ctx);
+            return null;
+        }
+        if (!synth) return null;
         if (this.soundWorker()) {
             this.soundBufferAsync(kind, id, ctx);
             return null;
@@ -270,12 +389,17 @@ self.onmessage = (event) => {
     // → Promise<AudioBuffer|null>. Один рендер на звук: повторный запрос того же
     // звука ждёт уже идущий.
     soundBufferAsync(kind, id, ctx) {
-        if (!ctx || !window.ZaliSoundSynth) return Promise.resolve(null);
+        if (!ctx || (id !== 'custom' && !window.ZaliSoundSynth)) return Promise.resolve(null);
         const cached = this.soundBufferCached(kind, id, ctx);
         if (cached) return Promise.resolve(cached);
         const key = this.soundBufferKey(kind, id, ctx);
         const pending = this.sound.pendingRenders || (this.sound.pendingRenders = new Map());
         if (pending.has(key)) return pending.get(key);
+        if (id === 'custom') {
+            const decoded = this.customSoundDecode(kind, ctx).finally(() => pending.delete(key));
+            pending.set(key, decoded);
+            return decoded;
+        }
         const worker = this.soundWorker();
         let promise;
         if (!worker) {
@@ -618,7 +742,7 @@ self.onmessage = (event) => {
         // Звук ещё не отрендерен — дождаться воркера и проиграть, если пользователь
         // не успел выбрать другой (без фриза на рендер по клику).
         const ctx = this.sound.ctx || this.ensureSoundContext?.();
-        if (id !== 'classic' && ctx && this.soundWorker() && !this.soundBufferCached(kind, id, ctx)) {
+        if (id !== 'classic' && ctx && (id === 'custom' || this.soundWorker()) && !this.soundBufferCached(kind, id, ctx)) {
             const token = this.sound.previewToken = (this.sound.previewToken || 0) + 1;
             this.soundBufferAsync(kind, id, ctx).then((buffer) => {
                 if (buffer && this.sound.previewToken === token) this.previewSound(kind, id);
@@ -711,10 +835,16 @@ self.onmessage = (event) => {
                 </div>`;
             }
             const title = this.soundKindInfo(kind).title;
+            const has = !!this.customSoundMeta(kind);
             return `
                 <div class="sound-group">
                     <span class="sound-group-title">${this.esc(title)}</span>
                     <div class="sound-options" role="radiogroup" aria-label="${this.esc(title)}">${options}</div>
+                    <div class="sound-custom-actions">
+                        <button class="btn-flat" type="button" data-sound-pick="${this.esc(kind)}">${has ? 'Заменить файл…' : 'Свой звук…'}</button>
+                        ${has ? `<button class="btn-flat" type="button" data-sound-remove="${this.esc(kind)}">Убрать свой звук</button>` : ''}
+                        <input type="file" accept="audio/*,.mp3,.m4a,.aac,.wav,.ogg,.oga,.opus,.flac,.weba,.webm,.mp4,.aif,.aiff,.caf" hidden data-sound-file="${this.esc(kind)}">
+                    </div>
                 </div>`;
         };
         this.setHTMLIfChanged(host, group('message') + group('ring') + group('voice'));
@@ -722,6 +852,16 @@ self.onmessage = (event) => {
         if (!host.dataset.bound) {
             host.dataset.bound = '1';
             host.addEventListener('click', (event) => {
+                const pick = event.target?.closest?.('[data-sound-pick]');
+                if (pick) {
+                    host.querySelector(`[data-sound-file="${pick.getAttribute('data-sound-pick')}"]`)?.click();
+                    return;
+                }
+                const remove = event.target?.closest?.('[data-sound-remove]');
+                if (remove) {
+                    this.removeCustomSound(remove.getAttribute('data-sound-remove') === 'ring' ? 'ring' : 'message');
+                    return;
+                }
                 const button = event.target?.closest?.('[data-sound-id]');
                 if (!button) return;
                 const rawKind = button.getAttribute('data-sound-kind');
@@ -731,6 +871,13 @@ self.onmessage = (event) => {
                 this.previewSound(kind, id);
             });
             host.addEventListener('change', (event) => {
+                const input = event.target?.closest?.('[data-sound-file]');
+                if (input) {
+                    const file = input.files?.[0];
+                    input.value = '';
+                    if (file) this.setCustomSound(input.getAttribute('data-sound-file') === 'ring' ? 'ring' : 'message', file);
+                    return;
+                }
                 const toggle = event.target?.closest?.('[data-voice-sounds]');
                 if (toggle) this.setVoiceSoundsEnabled(toggle.checked);
             });

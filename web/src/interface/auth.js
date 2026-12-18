@@ -1428,6 +1428,8 @@ ZaliMixin(ZaliInterface, class {
         this.revokeBrowserAttachmentUrls();
         // Незаконченное досыпание байтов из хранилища оболочки бросается (restoreNativeAttachmentBytes).
         this._nativeAtt = null;
+        // Карта: чужие точки из памяти, слежка за геопозицией — стоп (geo.js).
+        this.geoReset?.();
         this.S.contacts = [];
         this.S.users = [];
         this.S.current = null;

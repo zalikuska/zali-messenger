@@ -44,6 +44,8 @@
     <string>Микрофон нужен для голосовых и видеозвонков в Zali Messenger.</string>
     <key>NSPhotoLibraryUsageDescription</key>
     <string>Доступ к фото нужен для отправки изображений и установки аватара.</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>Геопозиция нужна, чтобы показать вас на вкладке «Карта» и делиться ею с выбранными кругами — она шифруется.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Нужен доступ к сети для подключения к серверу Zali Messenger.</string>
 </dict>

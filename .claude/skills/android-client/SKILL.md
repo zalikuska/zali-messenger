@@ -209,5 +209,16 @@ description: Android-шелл (apps/android/) — NativeBridge.kt/ZaliCoreBridge
   процесс**, поэтому веб берёт её только при совпадении `__ZALI_INJECTED_FOR_USER`. Ответ `get` — поля на
   верхнем уровне (`dataUrl`), не в `data`, как у `sendNativeResponse`. На телефоне не проверено.
 
+- **Геопозиция «Карты» — `GeoLocation.kt`** (2026-12-18, `GEO_WATCH`, возможность `nativeGeo`).
+  `GeoTracker` (LocationManager, GPS + сеть, без Play Services) отдаёт точки в
+  `window.receiveNativeGeo`; шифрует и шлёт веб. Пока человек делится — `GeoShareService`, сервис
+  переднего плана типа `location`: его разрешено запустить только из видимого приложения (кнопка
+  «Делиться»), и тогда хватает разрешения «во время использования» — **`ACCESS_BACKGROUND_LOCATION`
+  не добавлять** (лишняя проверка Google Play и риск Play Protect). Без «Делиться» слежение стоит,
+  пока активити не на экране (`setAppVisible`). `LocationListener`: до API 30 `onProviderEnabled`/
+  `onProviderDisabled`/`onStatusChanged` абстрактные — переопределять все, иначе AbstractMethodError.
+  Проверено на эмуляторе: `adb emu geo fix <lon> <lat>` + CDP вебвью (`adb forward tcp:9333
+  localabstract:webview_devtools_remote_<pid>`), хук `window.receiveNativeGeo`.
+
 Origin pin для навигации в `MainActivity.kt` — таблица в скилле
 `security-invariants`. Для правил дублирования `core/` под Android — `CLAUDE.md`.

@@ -5,7 +5,7 @@ name = "zali_messenger_win"
 # APP_DISPLAY_VERSION in src/native.rs, which is what the in-app updater actually
 # compares against the server's app_releases.version). This field only needs to
 # keep incrementing for Cargo's own bookkeeping; it is not shown to users.
-version = "0.2.117"
+version = "0.2.118"
 edition = "2021"
 
 [dependencies]
@@ -68,6 +68,8 @@ windows = { version = "0.61", features = [
     # WASAPI-микрофон и loopback, Media Foundation-камера, Windows.Graphics.Capture
     # экрана с D3D11 VideoProcessor (BGRA → NV12), WIC для превью-JPEG.
     "Foundation",
+    # Геопозиция «Карты» (native/geo.rs).
+    "Devices_Geolocation",
     "Graphics",
     "Graphics_Capture",
     "Security_Authorization_AppCapabilityAccess",

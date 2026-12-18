@@ -447,6 +447,9 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
             // Звонок держит сервис переднего плана (CALL_STATE → OngoingCallService):
             // без него погасший экран замораживал процесс и рвал звонок через ~10 с.
             callService: true,
+            // Геопозиция «Карты» от оболочки (GEO_WATCH → GeoLocation.kt), с фоном через
+            // сервис переднего плана location, пока человек делится.
+            nativeGeo: true,
             // Портрет по умолчанию, поворот — только медиа на весь экран (SCREEN_ROTATION).
             screenRotation: true,
             // Галерея внутри приложения: лист плиток с камерой (GALLERY_*, MediaGallery.kt).
@@ -646,6 +649,11 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
                 setScreenRotationFree?.let { apply -> mainHandler.post { apply(free) } }
             }
             // Идущий звонок: сервис переднего плана + Wi‑Fi/wake lock (OngoingCallService).
+            "GEO_WATCH" -> GeoTracker.sync(
+                context,
+                active = dict.optBoolean("active", false),
+                background = dict.optBoolean("background", false),
+            )
             "CALL_STATE" -> OngoingCallService.sync(
                 context,
                 active = dict.optBoolean("active", false),
@@ -3522,6 +3530,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
 
     fun setAppVisible(visible: Boolean) {
         PushSession.appVisible = visible
+        GeoTracker.setAppVisible(visible)
         noteUserActivity(force = true)
         mainHandler.removeCallbacks(warmupRunnable)
         if (visible) mainHandler.postDelayed(warmupRunnable, warmupIntervalMs)

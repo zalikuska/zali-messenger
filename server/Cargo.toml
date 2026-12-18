@@ -261,3 +261,11 @@ path = "../tests/antifraud.rs"
 [[test]]
 name = "spaces"
 path = "../tests/spaces.rs"
+
+[[test]]
+name = "geo"
+path = "../tests/geo.rs"
+
+[[test]]
+name = "oauth"
+path = "../tests/oauth.rs"

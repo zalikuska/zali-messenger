@@ -130,6 +130,7 @@ ZaliMixin(ZaliInterface, class {
     /** Вызывается при каждой перерисовке входа; работает один раз, когда сессия уже есть. */
     scheduleDeepLinkConsume() {
         this.scheduleReferralClaim?.();
+        this.scheduleOAuthConsent?.();
         if (!this.S.session?.token || this._deepLinkTimer) return;
         let pending = false;
         try { pending = !!sessionStorage.getItem(ZALI_PENDING_LINK_KEY); } catch (e) { /* нет хранилища */ }
@@ -255,6 +256,7 @@ ZaliMixin(ZaliInterface, class {
             e.stopPropagation();
             void this.openZaliLink(parsed, { confirm: true });
         }, true);
+        this.captureOAuthRequest?.();
         this.captureReferralRef?.();
         this.captureLaunchLink();
         this.scheduleDeepLinkConsume();

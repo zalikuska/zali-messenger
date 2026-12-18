@@ -116,7 +116,7 @@ ZaliMixin(ZaliInterface, class {
     // нужный. «Чаты»/«Сервера» так не собрать: это один список, перерисованный по
     // режиму, а настоящее переключение режима обнуляет счётчики непрочитанного.
     mobilePagerSynthetic(section) {
-        const viewId = ({ hub: 'viewHub', zalicoin: 'viewZaliCoin' })[section];
+        const viewId = ({ hub: 'viewHub', zalicoin: 'viewZaliCoin', map: 'viewMap' })[section];
         const orig = viewId && document.getElementById(viewId);
         if (!orig) return null;
         if (section === 'hub') { try { this.renderHub?.(); } catch (e) {} }
@@ -535,7 +535,7 @@ ZaliMixin(ZaliInterface, class {
     /** Контейнер настоящего экрана раздела, который въезжает при касании. */
     mobilePagerRealScreen(section) {
         if (section === 'chats' || section === 'servers') return document.querySelector('.sidebar');
-        return document.getElementById(({ hub: 'viewHub', zalicoin: 'viewZaliCoin' })[section] || '');
+        return document.getElementById(({ hub: 'viewHub', zalicoin: 'viewZaliCoin', map: 'viewMap' })[section] || '');
     }
 
     // Касание: одна страница со снимком старого экрана уезжает, настоящий новый экран

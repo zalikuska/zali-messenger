@@ -13,8 +13,17 @@
     "interface — ZaliMixin, каркас класса ZaliInterface и его доменные части.",
     "            Части обязаны идти ПОСЛЕ interface.js: ZaliMixin(ZaliInterface, ...)",
     "            выполняется на верхнем уровне, класс к тому моменту должен быть объявлен.",
-    "boot      — точка входа, поднимает приложение. Харнессы эту группу не грузят."
+    "boot      — точка входа, поднимает приложение. Харнессы эту группу не грузят.",
+    "lazy      — тяжёлое, что нужно не всем и не сразу: имя → файлы. В бандл идёт строкой",
+    "            (window.__ZALI_LAZY_SRC, разбор строки почти бесплатен), исполняется при",
+    "            первой надобности — ZaliLazy.load(имя) (modules/lazy.js). Харнессы не грузят."
   ],
+  "lazy": {
+    "maplibre": [
+      "vendor/maplibre-gl.js",
+      "modules/geo_styles.js"
+    ]
+  },
   "vendor": [
     "vendor/lottie_light.min.js"
   ],
@@ -41,7 +50,11 @@
     "modules/zip_reader.js",
     "modules/addon_sdk.js",
     "modules/perf_probe.js",
-    "modules/sound_synth.js"
+    "modules/sound_synth.js",
+    "modules/lazy.js",
+    "modules/geo_wasm.js",
+    "modules/geo_core.js",
+    "modules/geo_map.js"
   ],
   "core": [
     "bus.js",
@@ -163,9 +176,14 @@
     "interface/addons_pack.js",
     "interface/sidebar_settings.js",
     "interface/deep_links.js",
+    "interface/oauth.js",
     "interface/user_suggest.js",
     "interface/motion.js",
     "interface/welcome_tour.js",
+    "interface/geo.js",
+    "interface/geo_view.js",
+    "interface/geo_marks.js",
+    "interface/geo_trail.js",
     "interface/control.js",
     "interface/events.js"
   ],

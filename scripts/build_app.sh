@@ -14,7 +14,7 @@ APP_BUNDLE="$PROJECT_ROOT/$APP_NAME.app"
 # MAJOR.MINOR{a|b|r}BUILD (r > b > a, see compareVersions in interface.js);
 # unlike apps/windows/Cargo.toml, CFBundleShortVersionString isn't SemVer-locked
 # so this can hold the display version directly.
-APP_VERSION="0.2b117"
+APP_VERSION="0.2b118"
 
 TURN_CONF="/opt/homebrew/etc/turnserver.conf"
 
@@ -160,6 +160,10 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <string>ZaliMessenger uses the microphone for voice calls and voice channels.</string>
     <key>NSCameraUsageDescription</key>
     <string>ZaliMessenger uses the camera for video calls.</string>
+    <key>NSLocationUsageDescription</key>
+    <string>ZaliMessenger shows your position on the Map tab and shares it, encrypted, with the circles you choose.</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>ZaliMessenger shows your position on the Map tab and shares it, encrypted, with the circles you choose.</string>
     <key>NSAudioCaptureUsageDescription</key>
     <string>ZaliMessenger listens to what is playing so your own speakers don't echo back to the people you are talking to.</string>
 </dict>

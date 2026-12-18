@@ -16,12 +16,13 @@
          шеллы и аддоны пока опираются на inline-скрипты. -->
     <meta http-equiv="Content-Security-Policy" content="frame-src about: blob: data:; object-src 'none'; base-uri 'self'">
     <script>
-    // Страница, открытая по адресу …/server/<код> или …/profile/<имя>, лежит на
-    // глубине в один сегмент: без <base> относительные style.css/app.js
-    // искались бы в /server/. Корень — всё, что стоит перед этим сегментом: «/» на
-    // корне хоста, «/web/» на msg.zalikus.org/web/server/<код>. Нативные оболочки
-    // (zali://, file://) сюда не попадают.
-    var deep = /^https?:$/.test(location.protocol) && /^(\/(?:[\w.-]+\/)*?)(?:server|profile)\//.exec(location.pathname);
+    // Страница, открытая по адресу …/server/<код>, …/profile/<имя>, …/c/@<адрес>
+    // или …/g/<адрес>, лежит на глубине в один сегмент: без <base> относительные
+    // style.css/app.js искались бы в /server/ (или /c/, /g/). Корень — всё, что
+    // стоит перед этим сегментом: «/» на корне хоста, «/web/» на
+    // msg.zalikus.org/web/server/<код>. Нативные оболочки (zali://, file://) сюда
+    // не попадают.
+    var deep = /^https?:$/.test(location.protocol) && /^(\/(?:[\w.-]+\/)*?)(?:server|profile|c|g)\//.exec(location.pathname);
     if (deep) {
         document.write('<base href="' + deep[1] + '">');
     }
@@ -42,7 +43,7 @@
     <link rel="manifest" href="manifest.json">
     <link rel="icon" href="icon.svg" type="image/svg+xml">
     <link rel="apple-touch-icon" href="apple-touch-icon.png">
-    <link rel="stylesheet" href="style.css?v=20261218-spaces5">
+    <link rel="stylesheet" href="style.css?v=20261219-map16">
     <title>ZaliMessenger</title>
 </head>
 <body data-design-mode="focus">
@@ -491,6 +492,29 @@
                     </div>
                 </div>
 
+                <!-- MAP VIEW: карта на всю область, панель кругов поверх (geo_view.js, server/src/geo.rs) -->
+                <div id="viewMap" class="view">
+                    <div class="gm-view">
+                        <div class="gm-canvas" id="geoMap" aria-label="Карта"></div>
+                        <div class="gm-ctrl" data-gm-ignore>
+                            <button class="gm-ctrl-btn" type="button" data-geo-act="zoom-in" aria-label="Приблизить"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6v12M6 12h12"/></svg></button>
+                            <button class="gm-ctrl-btn" type="button" data-geo-act="zoom-out" aria-label="Отдалить"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h12"/></svg></button>
+                            <button class="gm-ctrl-btn" type="button" data-geo-act="locate" aria-label="Где я"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4 4 11l7 2 2 7 7-16Z"/></svg></button>
+                            <button class="gm-ctrl-btn" type="button" data-geo-act="add-mark" aria-label="Поставить метку"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 21V4h10l-2 4 2 4H6"/></svg></button>
+                        </div>
+                        <div class="gm-crosshair" aria-hidden="true"><span></span></div>
+                        <div class="gm-place" id="geoPlaceBar" data-gm-ignore hidden>
+                            <span>Подвиньте карту — метка встанет в центр</span>
+                            <div class="gm-place-actions">
+                                <button class="btn-flat gm-btn" type="button" data-geo-act="place-cancel">Отмена</button>
+                                <button class="auth-btn primary gm-btn" type="button" data-geo-act="place-ok">Поставить здесь</button>
+                            </div>
+                        </div>
+                        <div class="gm-attrib" data-gm-ignore><span data-gm-vector-credit hidden><a href="https://openfreemap.org" target="_blank" rel="noopener noreferrer">OpenFreeMap</a> · © <a href="https://www.openmaptiles.org/" target="_blank" rel="noopener noreferrer">OpenMapTiles</a> · </span>© участники <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a></div>
+                        <aside class="gm-panel" id="geoPanel" data-gm-ignore aria-label="Круги и метки"></aside>
+                    </div>
+                </div>
+
                 <!-- ZALICOIN VIEW -->
                 <div id="viewZaliCoin" class="view">
                     <div class="hub-view zc-view">
@@ -645,10 +669,10 @@
                                                 <span class="settings-kicker">Segments</span>
                                                 <h3 class="settings-card-title">Кнопки под названием</h3>
                                             </div>
-                                            <span class="settings-card-note" id="hubSegmentsCount">3 / 4</span>
+                                            <span class="settings-card-note" id="hubSegmentsCount">5 / 5</span>
                                         </div>
                                         <div class="hub-segment-settings" id="hubSegmentSettings"></div>
-                                        <p class="settings-help">Выберите от 1 до 3 разделов перед Хабом. Последняя кнопка всегда Хаб, поэтому всего будет от 2 до 4 кнопок.</p>
+                                        <p class="settings-help">Выберите от 1 до 4 разделов перед Хабом. Последняя кнопка всегда Хаб, поэтому всего будет от 2 до 5 кнопок.</p>
                                     </div>
                                 </div>
                             </section>
@@ -1080,6 +1104,18 @@
                                 </div>
                             </section>
 
+                            <section class="settings-card" id="oauthAppsCard" hidden data-settings-section="oauth-apps">
+                                <div class="settings-card-head">
+                                    <div>
+                                        <span class="settings-kicker">Developers</span>
+                                        <h3 class="settings-card-title">Свои приложения</h3>
+                                    </div>
+                                    <span class="settings-card-note">OAuth 2.0 · OIDC</span>
+                                </div>
+                                <p class="settings-help">Подключите «Войти через Zali» к своему сайту или приложению: зарегистрируйте его и получите client_id.</p>
+                                <div class="email-settings" id="oauthApps"></div>
+                            </section>
+
                             <section class="settings-card" data-settings-section="perf">
                                 <div class="settings-card-head">
                                     <div>
@@ -1243,6 +1279,18 @@
                                         </div>
                                         <!-- Содержимое рисует account_email.js (renderEmailSettings). -->
                                         <div class="email-settings" id="emailSettings"></div>
+                                    </section>
+
+                                    <section class="settings-card" id="oauthGrantsCard" hidden data-settings-section="oauth">
+                                        <div class="settings-card-head">
+                                            <div>
+                                                <span class="settings-kicker">Account</span>
+                                                <h3 class="settings-card-title">Вход через Zali</h3>
+                                            </div>
+                                        </div>
+                                        <p class="settings-help">Сайты, где вы входили кнопкой «Войти через Zali». Отзыв доступа сразу гасит выданные им токены.</p>
+                                        <!-- Содержимое рисует oauth.js (renderOAuthSettings). -->
+                                        <div class="email-settings" id="oauthGrants"></div>
                                     </section>
 
                                     <section class="settings-card" id="accountKeysSettingsCard" hidden data-settings-section="account-keys">
@@ -1777,6 +1825,7 @@
             <button class="mobile-dock-btn" id="mobileChatsBtn" type="button"><span class="mobile-dock-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M21 11.5a8.38 8.38 0 0 1-8.5 8.5 8.5 8.5 0 0 1-3.8-.9L3 21l1.9-5.7A8.38 8.38 0 0 1 4 11.5 8.5 8.5 0 0 1 12.5 3 8.38 8.38 0 0 1 21 11.5z"/></svg></span><span class="mobile-dock-label">Чаты</span></button>
             <button class="mobile-dock-btn" id="mobileServersBtn" type="button"><span class="mobile-dock-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01"/></svg></span><span class="mobile-dock-label">Сервера</span></button>
             <button class="mobile-dock-btn" id="mobileZaliCoinBtn" type="button"><span class="mobile-dock-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.25"/><path d="M9.5 9h5l-5 6h5M10.4 12h3.2"/></svg></span><span class="mobile-dock-label">ZaliCoin</span></button>
+            <button class="mobile-dock-btn" id="mobileMapBtn" type="button"><span class="mobile-dock-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11Z"/><circle cx="12" cy="10" r="2.4"/></svg></span><span class="mobile-dock-label">Карта</span></button>
             <button class="mobile-dock-btn" id="mobileHubBtn" type="button"><span class="mobile-dock-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/></svg></span><span class="mobile-dock-label">Хаб</span></button>
         </div>
     </div>
@@ -2132,7 +2181,7 @@
         <button class="a2hs-banner-close" id="a2hsBannerClose" type="button" aria-label="Закрыть">&times;</button>
     </div>
 
-    <script src="app.js?v=20261218-spaces5"></script>
+    <script src="app.js?v=20261219-map16"></script>
 
 
 </body>

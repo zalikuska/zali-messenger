@@ -150,6 +150,54 @@ object NotificationAvatar {
         return out
     }
 
+    @Volatile private var badgeCache: Bitmap? = null
+
+    /** Логотип приложения кружком [diameter] px: фон и знак из лаунчерной иконки. */
+    private fun logoBadge(context: Context, diameter: Int): Bitmap? {
+        badgeCache?.let { if (it.width == diameter) return it }
+        val res = context.applicationContext.resources
+        val options = BitmapFactory.Options().apply { inScaled = false }
+        val background = BitmapFactory.decodeResource(res, R.mipmap.ic_launcher_background, options)
+        val foreground = BitmapFactory.decodeResource(res, R.mipmap.ic_launcher_foreground, options)
+        if (background == null || foreground == null) return null
+        val out = Bitmap.createBitmap(diameter, diameter, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        canvas.drawCircle(diameter / 2f, diameter / 2f, diameter / 2f, paint)
+        paint.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC_IN)
+        val dst = android.graphics.Rect(0, 0, diameter, diameter)
+        canvas.drawBitmap(background, null, dst, paint)
+        // Знак занимает середину адаптивного слоя (безопасная зона). Берём 66% стороны:
+        // углы знака ещё внутри круга, а сам он занимает ~70% его диаметра.
+        val inset = (foreground.width * 0.17f).toInt()
+        val src = android.graphics.Rect(inset, inset, foreground.width - inset, foreground.height - inset)
+        canvas.drawBitmap(foreground, src, dst, paint)
+        badgeCache = out
+        return out
+    }
+
+    /**
+     * Аватарка с логотипом приложения в правом нижнем углу (как значок мессенджера у фото
+     * в уведомлении). Фото остаётся целым кругом по центру, значок сидит на его ободе, вокруг
+     * него тонкий вырез, чтобы не сливался с фото. Исходный [avatar] не меняется — на диске
+     * лежит чистый круг.
+     */
+    fun withLogo(context: Context, avatar: Bitmap): Bitmap {
+        val size = avatar.width
+        val diameter = (size * 0.42f).toInt()
+        val badge = logoBadge(context, diameter) ?: return avatar
+        val out = avatar.copy(Bitmap.Config.ARGB_8888, true) ?: return avatar
+        val canvas = Canvas(out)
+        // Центр — на ободе круга (45°), весь значок остаётся внутри квадрата картинки.
+        val c = size * 0.79f
+        val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.CLEAR)
+        }
+        canvas.drawCircle(c, c, diameter / 2f + size * 0.025f, ring)
+        canvas.drawBitmap(badge, c - diameter / 2f, c - diameter / 2f, null)
+        return out
+    }
+
     /** Заглушка без картинки: буква на лайме, как `.ava` без аватарки в приложении. */
     fun letter(username: String): Bitmap {
         val out = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)

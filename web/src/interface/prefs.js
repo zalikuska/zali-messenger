@@ -1294,6 +1294,7 @@ ZaliMixin(ZaliInterface, class {
             { id: 'dm', label: 'ЛС', eyebrow: 'Direct', description: 'Личные диалоги и контакты' },
             { id: 'servers', label: 'Сервера', eyebrow: 'Guilds', description: 'Каналы, роли и сообщества' },
             { id: 'zalicoin', label: 'ZaliCoin', eyebrow: 'Economy', description: 'Баланс и переводы ZaliCoin' },
+            { id: 'map', label: 'Карта', eyebrow: 'Map', description: 'Геопозиция в кругах близких' },
         ];
     }
 
@@ -1325,17 +1326,28 @@ ZaliMixin(ZaliInterface, class {
             const id = String(item || '').trim();
             if (!allowed.has(id) || next.includes(id)) continue;
             next.push(id);
-            if (next.length >= 3) break;
+            if (next.length >= 4) break;
         }
-        return next.length ? next : ['dm', 'servers', 'zalicoin'];
+        return next.length ? next : ['dm', 'servers', 'zalicoin', 'map'];
     }
 
     loadUiV2Segments() {
         try {
             const raw = localStorage.getItem(this.uiV2SegmentsStorageKey());
-            return this.normalizeUiV2Segments(raw ? JSON.parse(raw) : ['dm', 'servers', 'zalicoin']);
+            let list = this.normalizeUiV2Segments(raw ? JSON.parse(raw) : ['dm', 'servers', 'zalicoin', 'map']);
+            // «Карта» появилась, когда разделов было не больше трёх: у тех, кто уже выбирал,
+            // она добавляется один раз, если есть место; убрать её потом можно в настройках.
+            const flag = 'zali_ui_v2_map_added_v1';
+            if (raw && !localStorage.getItem(flag)) {
+                localStorage.setItem(flag, '1');
+                if (!list.includes('map') && list.length < 4) {
+                    list = [...list, 'map'];
+                    localStorage.setItem(this.uiV2SegmentsStorageKey(), JSON.stringify(list));
+                }
+            }
+            return list;
         } catch (e) {
-            return ['dm', 'servers', 'zalicoin'];
+            return ['dm', 'servers', 'zalicoin', 'map'];
         }
     }
 
@@ -1351,6 +1363,7 @@ ZaliMixin(ZaliInterface, class {
         if (document.getElementById('viewHub')?.classList.contains('active')) return 'hub';
         if (document.getElementById('viewSettings')?.classList.contains('active')) return 'settings';
         if (document.getElementById('viewZaliCoin')?.classList.contains('active')) return 'zalicoin';
+        if (document.getElementById('viewMap')?.classList.contains('active')) return 'map';
         return this.uiNavMode() === 'servers' ? 'servers' : 'dm';
     }
 
@@ -1366,6 +1379,10 @@ ZaliMixin(ZaliInterface, class {
         }
         if (id === 'zalicoin') {
             this.openZaliCoinView();
+            return;
+        }
+        if (id === 'map') {
+            this.openMapView();
             return;
         }
         if (id === 'servers') {
@@ -1385,6 +1402,7 @@ ZaliMixin(ZaliInterface, class {
             settings: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h8.2"/><path d="M16.8 7H19"/><path d="M15 5.1a1.9 1.9 0 1 1 0 3.8 1.9 1.9 0 0 1 0-3.8Z"/><path d="M5 17h2.2"/><path d="M10.8 17H19"/><path d="M9 15.1a1.9 1.9 0 1 1 0 3.8 1.9 1.9 0 0 1 0-3.8Z"/><path d="M5 12h4.2"/><path d="M12.8 12H19"/><path d="M11 10.1a1.9 1.9 0 1 1 0 3.8 1.9 1.9 0 0 1 0-3.8Z"/></svg>',
             hub: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.75 20.25 9v9.25a2 2 0 0 1-2 2h-4.1v-5.35h-4.3v5.35h-4.1a2 2 0 0 1-2-2V9L12 3.75Z"/></svg>',
             zalicoin: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.25"/><path d="M9.5 9h5l-5 6h5M10.4 12h3.2"/></svg>',
+            map: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.5s-6-5.2-6-10.2a6 6 0 0 1 12 0c0 5-6 10.2-6 10.2Z"/><circle cx="12" cy="10.2" r="2.3"/></svg>',
         };
         return icons[key] || icons.hub;
     }
@@ -1601,7 +1619,7 @@ ZaliMixin(ZaliInterface, class {
         if (!box) return;
         const selected = new Set(this.normalizeUiV2Segments(this.uiV2Segments));
         const total = selected.size + 1;
-        if (count) count.textContent = `${total} / 4`;
+        if (count) count.textContent = `${total} / 5`;
         box.innerHTML = this.hubSegmentCatalog().map(item => `
             <label class="hub-segment-option">
                 <input type="checkbox" value="${this.esc(item.id)}" ${selected.has(item.id) ? 'checked' : ''}>

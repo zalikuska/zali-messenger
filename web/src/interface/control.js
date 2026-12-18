@@ -162,7 +162,7 @@ ZaliMixin(ZaliInterface, class {
     }
 
     controlActiveView() {
-        for (const id of ['viewSettings', 'viewHub', 'viewZaliCoin', 'viewChat']) {
+        for (const id of ['viewSettings', 'viewHub', 'viewZaliCoin', 'viewMap', 'viewChat']) {
             if (document.getElementById(id)?.classList.contains('active')) return id.replace(/^view/, '').toLowerCase();
         }
         return '';
@@ -306,6 +306,7 @@ ZaliMixin(ZaliInterface, class {
         if (v === 'settings') this.openSettingsView();
         else if (v === 'hub') this.openHubView();
         else if (v === 'coin' || v === 'zalicoin') this.openZaliCoinView();
+        else if (v === 'map') this.openMapView();
         else if (v === 'chat') this.openChatView();
         else throw new Error(`unknown view: ${name}`);
         return { view: this.controlActiveView() };

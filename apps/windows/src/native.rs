@@ -26,6 +26,7 @@ mod frame_guard;
 pub(crate) use frame_guard::*;
 // Игровой статус: опрос процессов (web/src/interface/game_activity.js).
 mod game_detector;
+mod geo;
 mod http;
 pub(crate) use http::*;
 mod keyring;
@@ -102,7 +103,7 @@ const BRIDGE_PROTOCOL_JSON: &str = include_str!("../../../web/bridge_protocol.js
 // `version`, which must stay strict SemVer for Cargo itself and no longer tracks
 // this value 1:1. Bump this — and the mirror in scripts/build_app.sh's
 // APP_VERSION — on every release published via POST /api/version.
-const APP_DISPLAY_VERSION: &str = "0.2b117";
+const APP_DISPLAY_VERSION: &str = "0.2b118";
 
 include!(concat!(env!("OUT_DIR"), "/bridge_protocol.rs"));
 
@@ -464,6 +465,8 @@ struct NativeCapabilities {
     native_overlay: bool,
     /// Управление из терминала по токену (native/control.rs), включается в настройках.
     control_server: bool,
+    /// Геопозиция «Карты» от Windows.Devices.Geolocation (GEO_WATCH, native/geo.rs).
+    native_geo: bool,
 }
 
 impl Default for NativeCapabilities {
@@ -511,6 +514,7 @@ impl Default for NativeCapabilities {
             native_hotkeys: media::NATIVE_MEDIA,
             native_overlay: media::NATIVE_MEDIA,
             control_server: true,
+            native_geo: geo::SUPPORTED,
         }
     }
 }
@@ -3229,6 +3233,9 @@ pub fn handle_ipc_message(
         | BridgeProtocolMessageType::GalleryOpenSettings => {
             // Android-only: галерея внутри приложения (MediaGallery.kt). Веб шлёт
             // их только при возможности `mediaGallery`, которой здесь нет.
+        }
+        BridgeProtocolMessageType::GeoWatch => {
+            geo::sync(&payload, &proxy);
         }
         BridgeProtocolMessageType::CallState
         | BridgeProtocolMessageType::ScreenRotation

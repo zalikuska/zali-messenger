@@ -1,0 +1,21 @@
+[package]
+name = "zali_geo_wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Map math for the web UI (all shells): trail simplification, dwell points, track codec, projection — wasm32, raw exports"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]

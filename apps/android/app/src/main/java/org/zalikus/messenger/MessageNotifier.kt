@@ -124,6 +124,12 @@ object MessageNotifier {
         val notification = NotificationCompat.Builder(appContext, QUIET_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
             .setColor(ACCENT_COLOR)
+            .apply {
+                if (sender.isNotEmpty()) {
+                    val photo = NotificationAvatar.cached(appContext, sender) ?: NotificationAvatar.letter(sender)
+                    setLargeIcon(NotificationAvatar.withLogo(appContext, photo))
+                }
+            }
             .setContentTitle(sender.ifEmpty { "Zali Messenger" })
             .setContentText("Новых сообщений: $count")
             .setNumber(count)
@@ -288,7 +294,9 @@ object MessageNotifier {
             .setColor(ACCENT_COLOR)
             // Фото отправителя; нет его — буква на лайме, как заглушка в приложении.
             .apply {
-                if (sender.isNotEmpty()) setLargeIcon(avatar ?: NotificationAvatar.letter(sender))
+                if (sender.isNotEmpty()) {
+                    setLargeIcon(NotificationAvatar.withLogo(appContext, avatar ?: NotificationAvatar.letter(sender)))
+                }
             }
             .setContentTitle(title)
             .setContentText(bodyFor(text, attachmentCount))

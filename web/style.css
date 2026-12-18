@@ -24119,6 +24119,12 @@ html body[data-design-mode] #viewChat .discord-media-shell.discord-media-shell-i
     font-weight: 700;
 }
 
+.sound-custom-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
 .sound-options {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
@@ -30287,6 +30293,197 @@ body[data-design-mode="focus"] .auth-overlay.is-flow[data-flow-kind="reset"] .au
 
 .email-dialog-done-mark svg { width: 28px; height: 28px; }
 
+/* ── «Войти через Zali»: экран согласия и настройки (oauth.js; каркас .coin-transfer-modal,
+   ряды — рецепт .email-row). Приложение — квадрат с буквой, человек — круг (§2 п. 5). ── */
+
+.oauth-consent { z-index: 90; }
+
+.oauth-consent .oauth-consent-box {
+    width: min(100%, 440px);
+    gap: 16px;
+    padding: 26px 22px 22px;
+}
+
+.oauth-consent-pair {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+}
+
+.oauth-app-tile,
+.oauth-me-tile {
+    display: grid;
+    place-items: center;
+    width: 56px;
+    height: 56px;
+    overflow: hidden;
+    background: var(--f-fill-strong, rgba(var(--ink-rgb),.11));
+    color: var(--text);
+    font-size: 24px;
+    font-weight: 800;
+}
+
+.oauth-app-tile { border-radius: 17px; }
+.oauth-me-tile { border-radius: 50%; }
+
+.oauth-me-tile img,
+.oauth-me-tile .oauth-me-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.oauth-me-tile .avatar-fallback { font-size: 24px; font-weight: 800; }
+
+.oauth-consent-bond {
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: var(--lime);
+    color: var(--on-accent);
+}
+
+.oauth-consent-bond svg { width: 18px; height: 18px; }
+
+.oauth-consent-head { text-align: center; }
+
+.oauth-consent-head h2 {
+    margin: 0;
+    color: var(--text);
+    font-size: 19px;
+    font-weight: 700;
+    line-height: 1.3;
+    overflow-wrap: anywhere;
+}
+
+.oauth-consent-head p {
+    margin: 6px 0 0;
+    color: var(--text2);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+}
+
+.oauth-consent-site {
+    color: var(--text);
+    font-weight: 600;
+    text-decoration: none;
+}
+
+a.oauth-consent-site:hover { text-decoration: underline; }
+
+.oauth-scope-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.oauth-scope-row { min-height: 54px; grid-template-columns: 36px minmax(0, 1fr); }
+
+.oauth-consent-note {
+    margin: 0;
+    color: var(--text2);
+    font-size: 12px;
+    line-height: 1.45;
+}
+
+/* Две кнопки одной ширины — ровный прямоугольник (§2 п. 10). */
+.oauth-consent-actions {
+    display: grid;
+    grid-template-columns: 1fr 1.6fr;
+    gap: 8px;
+}
+
+.oauth-consent-actions > button {
+    min-height: 44px;
+    border-radius: 14px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.oauth-consent-leaving {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+    padding: 18px 0 10px;
+    text-align: center;
+}
+
+.oauth-consent-leaving h2 {
+    margin: 0;
+    color: var(--text);
+    font-size: 16px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.oauth-consent-spinner {
+    width: 28px;
+    height: 28px;
+    border: 3px solid var(--f-fill-strong, rgba(var(--ink-rgb),.11));
+    border-top-color: var(--accent-fg);
+    border-radius: 50%;
+    animation: oauth-spin .8s linear infinite;
+}
+
+@keyframes oauth-spin { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+    .oauth-consent-spinner { animation-duration: 2.4s; }
+}
+
+.oauth-row-tile {
+    color: var(--text);
+    font-size: 16px;
+    font-weight: 800;
+}
+
+.oauth-client-id {
+    font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 11px;
+    color: var(--text);
+}
+
+.email-row-text .oauth-app-uris {
+    overflow-wrap: anywhere;
+    color: var(--text3, var(--text2));
+}
+
+.oauth-app-row { align-items: start; }
+
+.oauth-app-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+}
+
+.oauth-app-actions > .email-btn { min-height: 34px; padding: 0 12px; }
+.oauth-app-actions > .email-btn:last-child:nth-child(odd) { grid-column: span 2; }
+
+@media (max-width: 760px) {
+    .oauth-app-row { grid-template-columns: 36px minmax(0, 1fr); }
+    .oauth-app-actions { grid-column: 1 / -1; grid-template-columns: repeat(4, 1fr); }
+    .oauth-app-actions > .email-btn:last-child:nth-child(odd) { grid-column: auto; }
+    .oauth-consent-actions { grid-template-columns: minmax(0, 1fr) minmax(0, 2.2fr); }
+    .oauth-consent-actions > button { padding: 0 10px; }
+}
+
+.oauth-app-dialog .oauth-uris-input {
+    height: auto;
+    min-height: 88px;
+    padding: 10px 14px;
+    resize: vertical;
+    font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 12px;
+    line-height: 1.5;
+}
+
+.oauth-public-toggle { margin-top: 6px; }
+
 /* ── Уведомление в шапке окна: имя уезжает влево, сообщение приезжает справа ── */
 .tb-c-main { display: block; min-width: 0; transition: transform .32s var(--ease-out), opacity .24s var(--ease-out); }
 .tb-toast {
@@ -32674,7 +32871,7 @@ html body :is(
     .avatar-crop-close, .profile-close, .rb-close, .addon-frame-close,
     .mv-btn, .mv-zoom, .sp-icon-btn, .ps-icon-btn, .m-server-card-back, .m-server-card-menu,
     .server-channel-row-delete, .server-member-remove, .profile-link-remove, .rf-del,
-    .zc-stepper-btn
+    .zc-stepper-btn, .gm-ctrl-btn
 ) {
     border-radius: 13px !important;
 }
@@ -32682,7 +32879,8 @@ html body :is(
 /* Хром — значки 36 px вокруг ленты (шапка, композер, сайдбар). */
 html body :is(
     .hdr-btn, .settings-btn, .server-settings-btn, .contact-add-btn, .attach-btn, .send-btn,
-    .chat-back-btn, .composer-mod-btn, .mobile-menu-btn, .voice-call-collapse-btn, .hub-back
+    .chat-back-btn, .composer-mod-btn, .mobile-menu-btn, .voice-call-collapse-btn, .hub-back,
+    .gm-share, .gm-icon-btn
 ) {
     border-radius: 12px !important;
 }
@@ -32716,7 +32914,8 @@ html body :is(.tr-seg, .appearance-seg) > button {
         .server-channel-row-delete, .server-member-remove, .profile-link-remove, .rf-del,
         .zc-stepper-btn,
         .hdr-btn, .settings-btn, .server-settings-btn, .contact-add-btn, .attach-btn, .send-btn,
-        .chat-back-btn, .composer-mod-btn, .mobile-menu-btn, .voice-call-collapse-btn, .hub-back
+        .chat-back-btn, .composer-mod-btn, .mobile-menu-btn, .voice-call-collapse-btn, .hub-back,
+        .gm-share, .gm-icon-btn, .gm-ctrl-btn
     ) {
         corner-shape: squircle;
         border-radius: 17px !important;
@@ -33264,3 +33463,1274 @@ html body[data-design-mode]:not([data-msg-side="one"]) #viewChat .msg.out:not(.s
 .sa-row-name { overflow: hidden; color: var(--text); font-size: 14px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .sa-row-meta { color: var(--text2); font-size: 12px; }
 .sa-empty { padding: 16px; color: var(--text2); font-size: 13px; text-align: center; }
+
+/* ════════════════════════════════════════════════════════════════════════
+   КАРТА (2026-12-18, geo_view.js + modules/geo_map.js, сервер — server/src/geo.rs).
+   Карта на всю область экрана, поверх — плавающая панель кругов (компьютер — слева
+   сверху; телефон — нижний лист). Я — сплошной акцент («моё»), люди — круглые аватарки
+   с подписью по выбору. Подложка в тёмной теме — те же тайлы, инвертированные фильтром.
+   ════════════════════════════════════════════════════════════════════════ */
+
+#viewMap {
+    --gm-fill: var(--f-fill, rgba(var(--ink-rgb),.065));
+    --gm-fill-hover: var(--f-fill-hover, rgba(var(--ink-rgb),.095));
+    --gm-fill-strong: var(--f-fill-strong, rgba(var(--ink-rgb),.11));
+    --gm-surface: var(--f-surface, rgba(var(--ink-rgb),.032));
+    /* Без размытия (на телефоне оно стоит кадров): подложка почти непрозрачная. */
+    --gm-float: rgba(var(--surface-rgb),.96);
+    --gm-float-shadow: var(--menu-shadow, 0 18px 48px -12px rgba(0,0,0,.6));
+}
+
+#viewMap.active {
+    display: block;
+}
+
+.gm-view {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+}
+
+.gm-canvas,
+.gm-map {
+    position: absolute;
+    inset: 0;
+}
+
+.gm-map {
+    overflow: hidden;
+    /* Карта — отдельный мир: её раскладка и перерисовка не задевают остальной экран. */
+    contain: strict;
+    background: rgba(var(--ink-rgb),.045);
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: grab;
+    outline: none;
+}
+
+.gm-map.is-dragging {
+    cursor: grabbing;
+}
+
+/* Векторная подложка (MapLibre, geo_map.js): под тайлами, следами и маркерами. Своих стилей
+   MapLibre не подключаем — нужны только эти. */
+.gm-vector {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    overflow: hidden;
+}
+
+.gm-vector .maplibregl-canvas {
+    position: absolute;
+    top: 0;
+    left: 0;
+}
+
+.maplibregl-canary {
+    visibility: hidden;
+}
+
+.gm-map.is-vector .gm-tiles {
+    display: none;
+}
+
+.gm-tiles,
+.gm-overlay {
+    position: absolute;
+    inset: 0;
+}
+
+/* Свой контекст наложения у слоя тайлов: их z-index (текущий уровень над прежним) не
+   должен поднимать их над маркерами. */
+.gm-tiles {
+    z-index: 0;
+}
+
+.gm-paths {
+    position: absolute;
+    left: 0;
+    top: 0;
+    z-index: 1;
+    pointer-events: none;
+    /* Холст линий нарисован с полями и при движении только сдвигается (geo_map.js: renderPaths). */
+    transform-origin: 0 0;
+}
+
+/* Маркеры едут слоем целиком; у самих маркеров 2D-сдвиг — без слоя композиции на каждый. */
+.gm-overlay {
+    z-index: 2;
+    pointer-events: none;
+}
+
+/* Слои карты — отдельные слои композиции только пока карта движется (geo_map.js: is-moving).
+   Постоянный will-change заставлял браузер растеризовать слой один раз, в масштабе, в каком он
+   появился (при зуме ~0,7), и дальше только растягивать — текст на тайлах и подписи мылились.
+   Без него в покое слой перерисовывается чётко в настоящем масштабе. */
+.gm-map.is-moving .gm-level,
+.gm-map.is-moving .gm-overlay,
+.gm-map.is-moving .gm-paths {
+    will-change: transform;
+}
+
+/* Уровень тайлов: тайлы расставлены внутри один раз, сдвиг и дробный зум — transform слоя. */
+.gm-level {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 0;
+    height: 0;
+    transform-origin: 0 0;
+    /* Новый уровень проявляется целиком поверх прежнего (geo_map.js: REVEAL_FADE_MS) — переход
+       прозрачности одного слоя считает композитор, тайлы не перерисовываются. */
+    opacity: 0;
+    transition: opacity .22s var(--ease-out, ease-out);
+}
+
+.gm-level.is-shown {
+    opacity: 1;
+}
+
+.gm-level.no-fade {
+    transition: none;
+}
+
+.gm-tile {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 256px;
+    height: 256px;
+    max-width: none;
+    opacity: 0;
+    pointer-events: none;
+}
+
+/* Тайлы по отдельности не затухают: уровень проявляется целиком. Затухает только тайл, пришедший
+   после проявления (медленная сеть) — таких единицы. */
+/* +1 px против щелей между тайлами — только пока уровень растянут; в покое тайл 1:1. */
+.gm-level.is-scaled .gm-tile {
+    width: 257px;
+    height: 257px;
+}
+
+.gm-tile.is-ready {
+    opacity: 1;
+}
+
+.gm-level.is-shown .gm-tile {
+    transition: opacity .18s var(--ease-out, ease-out);
+}
+
+/* Тёмная тема: та же подложка, вывернутая в тёмную, приглушённая — карта не светит.
+   Фильтр — на тайле: он применяется раз при растеризации, а на движущемся слое (.gm-tiles)
+   пересчитывался бы на каждом кадре сдвига и зума. */
+html:not([data-appearance="light"]) .gm-tile {
+    filter: invert(1) hue-rotate(180deg) brightness(.86) contrast(.92) saturate(.45);
+}
+
+/* ---- Маркеры ------------------------------------------------------------------- */
+
+.gm-marker {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 0;
+    height: 0;
+    pointer-events: none;
+}
+
+.gm-person {
+    --gm-pin: 40px;
+}
+
+.gm-acc {
+    position: absolute;
+    left: 0;
+    top: 0;
+    /* Круг точности: радиус в метрах, переведённый в пиксели текущего масштаба. */
+    width: min(480px, calc(2px * var(--gm-acc, 0) / var(--gm-mpp, 1)));
+    height: min(480px, calc(2px * var(--gm-acc, 0) / var(--gm-mpp, 1)));
+    border-radius: 50%;
+    background: rgba(var(--ink-rgb),.08);
+    box-shadow: inset 0 0 0 1px rgba(var(--ink-rgb),.16);
+    transform: translate(-50%, -50%);
+}
+
+.gm-pin {
+    position: absolute;
+    left: 0;
+    top: 0;
+    display: grid;
+    place-items: center;
+    width: var(--gm-pin);
+    height: var(--gm-pin);
+    overflow: hidden;
+    border-radius: 50%;
+    background: rgb(var(--surface-rgb));
+    color: var(--accent-fg);
+    font-size: 15px;
+    font-weight: 700;
+    /* Кольцо через зазор — человек виден на любой подложке. */
+    box-shadow: 0 0 0 3px rgb(var(--surface-rgb)), 0 6px 18px -4px rgba(0,0,0,calc(.55 * var(--shadow-k, 1)));
+    transform: translate(-50%, -50%);
+    pointer-events: auto;
+    cursor: pointer;
+    transition: opacity .2s var(--ease-out, ease-out);
+}
+
+.gm-pin .gm-ava-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.gm-person.is-stale .gm-pin {
+    opacity: .55;
+}
+
+.gm-label {
+    position: absolute;
+    left: 0;
+    top: calc(var(--gm-pin) / 2 + 8px);
+    display: none;
+    gap: 1px;
+    padding: 6px 10px;
+    border-radius: 12px;
+    background: var(--gm-float);
+    box-shadow: var(--gm-float-shadow);
+    white-space: nowrap;
+    transform: translateX(-50%);
+}
+
+.gm-label strong {
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 700;
+}
+
+.gm-label span {
+    color: var(--text);
+    opacity: var(--meta-55, .55);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.gm-person.is-selected .gm-label,
+.gm-person:hover .gm-label,
+.gm-person:focus-visible:where([data-kbd-focus] *) .gm-label {
+    display: grid;
+}
+
+.gm-person.is-selected .gm-pin {
+    box-shadow: 0 0 0 3px rgb(var(--surface-rgb)), 0 0 0 5px var(--accent-fg), 0 6px 18px -4px rgba(0,0,0,calc(.55 * var(--shadow-k, 1)));
+}
+
+/* Я — сплошной акцент. */
+.gm-me .gm-acc {
+    background: rgba(var(--ink-rgb),.06);
+}
+
+.gm-dot {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: var(--lime);
+    box-shadow: 0 0 0 3px rgb(var(--surface-rgb)), 0 3px 10px rgba(0,0,0,calc(.45 * var(--shadow-k, 1)));
+    transform: translate(-50%, -50%);
+}
+
+/* ---- Кнопки карты и подпись данных -------------------------------------------------- */
+
+.gm-ctrl {
+    position: absolute;
+    right: 16px;
+    bottom: 16px;
+    z-index: 3;
+    display: grid;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 16px;
+    background: var(--gm-float);
+    box-shadow: var(--gm-float-shadow);
+}
+
+.gm-ctrl-btn {
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    cursor: pointer;
+    transition: background .15s var(--ease-out, ease-out);
+}
+
+.gm-ctrl-btn:hover {
+    background: var(--gm-fill-hover);
+}
+
+.gm-ctrl-btn svg {
+    width: 20px;
+    height: 20px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+.gm-attrib {
+    position: absolute;
+    right: 72px;
+    bottom: 16px;
+    z-index: 2;
+    padding: 3px 8px;
+    border-radius: 8px;
+    background: var(--gm-float);
+    color: var(--text2);
+    font-size: 11px;
+    font-weight: 500;
+}
+
+.gm-attrib a {
+    color: inherit;
+}
+
+/* ---- Панель кругов ---------------------------------------------------------------- */
+
+.gm-panel {
+    position: absolute;
+    top: 16px;
+    left: 16px;
+    z-index: 4;
+    display: flex;
+    flex-direction: column;
+    width: 360px;
+    max-height: calc(100% - 32px);
+    overflow: hidden;
+    border-radius: 20px;
+    background: var(--gm-float);
+    box-shadow: var(--gm-float-shadow);
+}
+
+.gm-sheet-handle {
+    display: none;
+}
+
+.gm-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 18px 18px 0;
+}
+
+.gm-head h2 {
+    margin: 0;
+    color: var(--text);
+    font-size: 19px;
+    font-weight: 700;
+}
+
+.gm-new {
+    height: 36px;
+    min-height: 36px;
+    margin-left: auto;
+    padding: 0 14px;
+    font-size: 13px;
+}
+
+/* Свернуть панель (компьютер): квадратная кнопка в высоту «Нового круга», радиус по шкале. */
+.gm-collapse {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 36px;
+    height: 36px;
+    margin-right: -6px;
+    padding: 0;
+    border: 0;
+    border-radius: 12px;
+    background: transparent;
+    color: var(--text);
+    cursor: pointer;
+    transition: background .15s var(--ease-out, ease-out);
+}
+
+.gm-collapse:hover {
+    background: rgba(var(--ink-rgb),.07);
+}
+
+.gm-collapse:focus-visible:where([data-kbd-focus] *) {
+    outline: 2px solid var(--accent-fg);
+    outline-offset: 1px;
+}
+
+.gm-collapse svg {
+    width: 20px;
+    height: 20px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    transition: transform .2s var(--ease-out, ease-out);
+}
+
+@media (min-width: 761px) {
+    /* Свёрнута — остаётся плашка «Карта» со стрелкой, карта видна целиком. */
+    .gm-panel.is-collapsed > :not(.gm-head) {
+        display: none;
+    }
+
+    .gm-panel.is-collapsed {
+        width: auto;
+    }
+
+    /* Строка заголовка та же, что у раскрытой панели: «Карта» и стрелка не сдвигаются,
+       панель лишь сжимается вокруг них (снизу тот же отступ, что сверху). */
+    .gm-panel.is-collapsed .gm-head {
+        padding-bottom: 18px;
+    }
+
+    .gm-panel.is-collapsed .gm-new {
+        display: none;
+    }
+
+    .gm-panel.is-collapsed .gm-collapse svg {
+        transform: rotate(180deg);
+    }
+}
+
+.gm-status {
+    margin: 6px 18px 0;
+    color: var(--text2);
+    font-size: 13px;
+    line-height: 1.4;
+}
+
+.gm-status.is-warn {
+    color: var(--warn-fg, var(--text2));
+}
+
+.gm-status.is-on {
+    color: var(--text);
+}
+
+.gm-body {
+    display: grid;
+    align-content: start;
+    gap: 12px;
+    min-height: 0;
+    padding: 12px 10px 12px;
+    overflow-y: auto;
+}
+
+.gm-section {
+    display: grid;
+    gap: 4px;
+}
+
+.gm-section h3 {
+    margin: 4px 8px 2px;
+    color: var(--text);
+    opacity: var(--meta-50, .5);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.gm-circle {
+    display: grid;
+    gap: 2px;
+    border-radius: 14px;
+}
+
+.gm-circle.is-open {
+    padding-bottom: 8px;
+    background: var(--gm-surface);
+}
+
+.gm-row,
+.gm-member {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 56px;
+    padding: 6px 8px;
+    border-radius: 14px;
+}
+
+.gm-member {
+    min-height: 48px;
+    padding: 4px 8px 4px 12px;
+}
+
+.gm-row-main {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+    margin: -6px -8px;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: 14px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: background .15s var(--ease-out, ease-out);
+}
+
+.gm-row-main:hover {
+    background: var(--gm-fill);
+}
+
+.gm-row-ico {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    background: var(--gm-fill-strong);
+    color: var(--text2);
+}
+
+.gm-row-ico svg {
+    width: 24px;
+    height: 24px;
+}
+
+.gm-row-ava,
+.gm-member-ava {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    overflow: hidden;
+    border-radius: 50%;
+    background: var(--gm-fill-strong);
+    color: var(--accent-fg);
+    font-size: 15px;
+    font-weight: 700;
+}
+
+.gm-member-ava {
+    width: 32px;
+    height: 32px;
+    font-size: 13px;
+}
+
+.gm-member.is-me .gm-member-ava {
+    background: var(--lime);
+    color: var(--on-accent);
+}
+
+.gm-row-ava-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.gm-row-text {
+    display: grid;
+    flex: 1;
+    gap: 2px;
+    min-width: 0;
+}
+
+.gm-row-text strong {
+    overflow: hidden;
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.gm-row-text strong em {
+    color: var(--text);
+    opacity: var(--meta-45, .45);
+    font-size: 12px;
+    font-style: normal;
+    font-weight: 600;
+}
+
+.gm-row-text > span {
+    overflow: hidden;
+    color: var(--text2);
+    font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.gm-row-actions {
+    display: flex;
+    flex: none;
+    gap: 6px;
+}
+
+.gm-btn {
+    height: 36px;
+    min-height: 36px;
+    padding: 0 12px;
+    font-size: 13px;
+}
+
+.gm-btn.is-danger {
+    color: var(--danger-fg);
+}
+
+/* «Делиться»: второй план; включённый — сплошной акцент: это «моё» и это идёт сейчас. */
+.gm-share {
+    flex: none;
+    height: 36px;
+    padding: 0 12px;
+    border: 0;
+    background: var(--gm-fill);
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background .15s var(--ease-out, ease-out);
+}
+
+.gm-share:hover {
+    background: var(--gm-fill-hover);
+}
+
+.gm-share.is-on {
+    background: var(--lime);
+    color: var(--on-accent);
+    font-weight: 700;
+}
+
+.gm-icon-btn {
+    display: grid;
+    place-items: center;
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text2);
+    font-size: 18px;
+    cursor: pointer;
+}
+
+.gm-icon-btn:hover {
+    background: var(--gm-fill);
+    color: var(--text);
+}
+
+.gm-icon-btn svg {
+    width: 18px;
+    height: 18px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.7;
+    stroke-linejoin: round;
+}
+
+.gm-invite {
+    flex-wrap: wrap;
+    padding: 10px 10px 12px;
+    background: var(--gm-surface);
+}
+
+.gm-invite .gm-row-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    width: 100%;
+}
+
+.gm-circle-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 6px 12px 0;
+}
+
+.gm-circle-actions .gm-btn {
+    flex: 1;
+}
+
+.gm-empty {
+    display: grid;
+    gap: 6px;
+    padding: 16px;
+    border-radius: 14px;
+    background: var(--gm-surface);
+}
+
+.gm-empty strong {
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.gm-empty span {
+    color: var(--text2);
+    font-size: 13px;
+    line-height: 1.45;
+}
+
+/* Меню «Делиться» — плавающий слой из точки привязки. */
+.gm-menu {
+    position: absolute;
+    z-index: 20;
+    display: grid;
+    min-width: 220px;
+    padding: 6px;
+    border-radius: 16px;
+    background: var(--gm-float);
+    box-shadow: var(--gm-float-shadow);
+    animation: gm-menu-in .16s var(--ease-out, ease-out);
+}
+
+@keyframes gm-menu-in {
+    from { opacity: 0; transform: translateY(-4px) scale(.98); }
+}
+
+.gm-menu-title {
+    padding: 8px 10px 6px;
+    color: var(--text);
+    opacity: var(--meta-50, .5);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.gm-menu button {
+    height: 40px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+}
+
+.gm-menu button:hover,
+.gm-menu button:focus-visible:where([data-kbd-focus] *) {
+    background: var(--gm-fill);
+    outline: none;
+}
+
+.gm-menu button.is-danger {
+    color: var(--danger-fg);
+}
+
+/* Значок на кнопке дока/навигации: ждёт непринятое приглашение. */
+#mobileMapBtn.has-geo-invite .mobile-dock-ico,
+.hub-segment-btn.has-geo-invite {
+    position: relative;
+}
+
+#mobileMapBtn.has-geo-invite .mobile-dock-ico::after,
+.hub-segment-btn.has-geo-invite::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--lime);
+    box-shadow: 0 0 0 2px var(--bg);
+}
+
+/* Окно «Новый круг». */
+.gm-dialog {
+    --tr-fill: var(--f-fill, rgba(var(--ink-rgb),.065));
+    --tr-fill-strong: var(--f-fill-strong, rgba(var(--ink-rgb),.14));
+}
+
+.gm-dialog .tr-seg {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(max-content, 1fr));
+    margin-bottom: 14px;
+}
+
+.gm-dialog-hint {
+    margin: 2px 0 12px;
+    color: var(--text2);
+    font-size: 12px;
+    line-height: 1.45;
+}
+
+/* ---- Метки (geo_marks.js) --------------------------------------------------------- *
+ * Флажок стоит над точкой (точка — маленький кружок у основания). Мои метки — сплошной
+ * акцент, чужие — поверхность. Отсчёт до события виден на карте всегда, название — у
+ * выбранной и по наведению. */
+
+.gm-mark {
+    --gm-flag: 34px;
+}
+
+.gm-mark::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--text);
+    box-shadow: 0 0 0 2px rgb(var(--surface-rgb));
+    transform: translate(-50%, -50%);
+}
+
+.gm-flag {
+    position: absolute;
+    left: 0;
+    top: 0;
+    display: grid;
+    place-items: center;
+    width: var(--gm-flag);
+    height: var(--gm-flag);
+    border-radius: 12px;
+    background: rgb(var(--surface-rgb));
+    color: var(--text);
+    box-shadow: 0 6px 18px -4px rgba(0,0,0,calc(.55 * var(--shadow-k, 1)));
+    transform: translate(-50%, calc(-100% - 8px));
+    pointer-events: auto;
+    cursor: pointer;
+}
+
+.gm-flag svg {
+    width: 18px;
+    height: 18px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.9;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+.gm-mark.is-mine .gm-flag {
+    background: var(--lime);
+    color: var(--on-accent);
+}
+
+.gm-mark.is-selected .gm-flag {
+    box-shadow: 0 0 0 3px rgb(var(--surface-rgb)), 0 0 0 5px var(--accent-fg), 0 6px 18px -4px rgba(0,0,0,calc(.55 * var(--shadow-k, 1)));
+}
+
+.gm-mark-label {
+    position: absolute;
+    left: 0;
+    top: 10px;
+    display: none;
+    justify-items: center;
+    gap: 1px;
+    /* Маркер — точка нулевой ширины: без max-content плашка ужималась до отсчёта. */
+    width: max-content;
+    max-width: 220px;
+    padding: 5px 9px;
+    border-radius: 12px;
+    background: var(--gm-float);
+    box-shadow: var(--gm-float-shadow);
+    white-space: nowrap;
+    transform: translateX(-50%);
+    pointer-events: auto;
+    cursor: pointer;
+}
+
+.gm-mark-label strong {
+    display: none;
+    max-width: 100%;
+    overflow: hidden;
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 700;
+    text-overflow: ellipsis;
+}
+
+.gm-count {
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+}
+
+.gm-mark.has-count .gm-mark-label,
+.gm-mark.is-selected .gm-mark-label,
+.gm-mark:hover .gm-mark-label,
+.gm-mark:focus-visible:where([data-kbd-focus] *) .gm-mark-label {
+    display: grid;
+}
+
+.gm-mark.is-selected .gm-mark-label strong,
+.gm-mark:hover .gm-mark-label strong,
+.gm-mark:not(.has-count) .gm-mark-label strong {
+    display: block;
+}
+
+/* Меньше часа до начала — отсчёт на сплошном акценте: это «сейчас». */
+.gm-mark.is-soon .gm-mark-label {
+    background: var(--lime);
+}
+
+.gm-mark.is-soon .gm-mark-label strong,
+.gm-mark.is-soon .gm-count {
+    color: var(--on-accent);
+}
+
+.gm-mark.is-past .gm-flag,
+.gm-mark.is-past .gm-mark-label {
+    opacity: .6;
+}
+
+/* ---- След и стоянки (geo_trail.js) ---------------------------------------------- *
+ * Линия — на холсте .gm-paths (остывает от акцента к бледным чернилам). Стоянка — кольцо
+ * в её центре; подпись «здесь 1 ч 20 мин» — у выбранного человека и по наведению. */
+
+.gm-dwell-ring {
+    position: absolute;
+    left: 0;
+    top: 0;
+    /* Круг стоянки — в метрах (радиус поиска стоянок 50 м, geo_trail.js: GEO_DWELL_RADIUS_M),
+       растёт с масштабом; вдали не меньше точки, вблизи не больше 280 px. */
+    width: clamp(16px, calc(2px * 50 / var(--gm-mpp, 1)), 280px);
+    height: clamp(16px, calc(2px * 50 / var(--gm-mpp, 1)), 280px);
+    border: 3px solid var(--text);
+    border-radius: 50%;
+    background: rgba(var(--surface-rgb),.55);
+    box-shadow: 0 2px 8px rgba(0,0,0,calc(.4 * var(--shadow-k, 1)));
+    transform: translate(-50%, -50%);
+    pointer-events: auto;
+    cursor: default;
+}
+
+.gm-dwell.is-mine .gm-dwell-ring {
+    border-color: var(--lime);
+}
+
+.gm-dwell-label {
+    position: absolute;
+    left: 0;
+    top: 14px;
+    display: none;
+    gap: 1px;
+    width: max-content;
+    padding: 5px 9px;
+    border-radius: 12px;
+    background: var(--gm-float);
+    box-shadow: var(--gm-float-shadow);
+    white-space: nowrap;
+    transform: translateX(-50%);
+}
+
+.gm-dwell-label strong {
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+}
+
+.gm-dwell-label span {
+    color: var(--text2);
+    font-size: 12px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+.gm-dwell.is-focus .gm-dwell-label,
+.gm-dwell:hover .gm-dwell-label {
+    display: grid;
+}
+
+.gm-dwell:hover {
+    z-index: 2;
+}
+
+/* Постановка: перекрестие в центре карты и плашка снизу. */
+.gm-crosshair {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    z-index: 2;
+    display: none;
+    width: 44px;
+    height: 44px;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+}
+
+.gm-crosshair::before,
+.gm-crosshair::after {
+    content: '';
+    position: absolute;
+    background: var(--text);
+    border-radius: 1px;
+}
+
+.gm-crosshair::before {
+    left: 21px;
+    top: 0;
+    width: 2px;
+    height: 44px;
+}
+
+.gm-crosshair::after {
+    left: 0;
+    top: 21px;
+    width: 44px;
+    height: 2px;
+}
+
+.gm-crosshair span {
+    position: absolute;
+    left: 15px;
+    top: 15px;
+    z-index: 1;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--lime);
+    box-shadow: 0 0 0 3px rgb(var(--surface-rgb));
+}
+
+.gm-view.is-placing .gm-crosshair {
+    display: block;
+}
+
+.gm-view.is-placing .gm-panel {
+    display: none;
+}
+
+.gm-place {
+    position: absolute;
+    left: 50%;
+    bottom: 16px;
+    z-index: 5;
+    display: grid;
+    gap: 10px;
+    width: min(420px, calc(100% - 32px));
+    padding: 14px;
+    border-radius: 20px;
+    background: var(--gm-float);
+    box-shadow: var(--gm-float-shadow);
+    transform: translateX(-50%);
+}
+
+.gm-place[hidden] {
+    display: none;
+}
+
+.gm-place > span {
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 600;
+    text-align: center;
+}
+
+.gm-place-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+}
+
+/* Раздел «Метки» в панели. */
+.gm-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin: 4px 8px 2px;
+}
+
+.gm-section-head h3 {
+    margin: 0;
+}
+
+.gm-link {
+    height: 28px;
+    padding: 0 4px;
+    border: 0;
+    background: transparent;
+    color: var(--accent-fg);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+}
+
+.gm-link:hover {
+    text-decoration: underline;
+}
+
+.gm-mark-ico svg {
+    width: 20px;
+    height: 20px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+.gm-mark-ico.is-mine {
+    background: var(--lime);
+    color: var(--on-accent);
+}
+
+.gm-mark-row.is-soon .gm-row-text > span {
+    color: var(--text);
+    font-weight: 600;
+}
+
+.gm-mark-row .gm-circle-actions .gm-btn {
+    flex: 1 1 auto;
+    white-space: nowrap;
+}
+
+.gm-mark-info {
+    padding: 0 12px 0 62px;
+    color: var(--text2);
+    font-size: 12px;
+    line-height: 1.4;
+}
+
+.gm-note {
+    margin: 0 8px;
+    color: var(--text2);
+    font-size: 12px;
+    line-height: 1.45;
+}
+
+/* Окно метки. */
+.gm-check {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 40px;
+    margin: 2px 0 8px;
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.gm-check input {
+    width: 18px;
+    height: 18px;
+    margin: 0;
+    accent-color: var(--lime);
+}
+
+.gm-event[hidden] {
+    display: none;
+}
+
+.gm-remind {
+    display: grid;
+    gap: 6px;
+    margin: 4px 0 6px;
+}
+
+.gm-remind-label {
+    color: var(--text2);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.gm-dialog .gm-remind-seg {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    margin-bottom: 4px;
+}
+
+.gm-dialog .gm-repeat-seg {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.gm-dialog-hint[hidden] {
+    display: none;
+}
+
+.gm-dialog-where {
+    margin: 0 0 10px;
+    color: var(--text2);
+    font-size: 13px;
+}
+
+/* ---- Телефон: панель — нижний лист --------------------------------------------- */
+
+@media (max-width: 760px) {
+    .gm-panel {
+        top: auto;
+        right: 0;
+        bottom: 0;
+        left: 0;
+        width: auto;
+        /* Лист заходит под плавающий док, а содержимое — над ним. */
+        --gm-dock-room: calc(var(--m-dock-h, 64px) + var(--m-safe-bottom, 0px) + 18px);
+        max-height: calc(min(34%, 280px) + var(--gm-dock-room));
+        padding-bottom: var(--gm-dock-room);
+        border-radius: 24px 24px 0 0;
+        transition: max-height .26s var(--ease-out, ease-out);
+    }
+
+    .gm-panel.is-open {
+        max-height: calc(100% - 64px);
+    }
+
+    .gm-sheet-handle {
+        display: grid;
+        place-items: center;
+        flex: none;
+        width: 100%;
+        height: 22px;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        cursor: pointer;
+    }
+
+    .gm-sheet-handle span {
+        width: 38px;
+        height: 5px;
+        border-radius: 3px;
+        background: rgba(var(--ink-rgb),.22);
+    }
+
+    .gm-head {
+        padding: 2px 16px 0;
+    }
+
+    .gm-status {
+        margin: 4px 16px 0;
+    }
+
+    .gm-ctrl {
+        right: 12px;
+        top: calc(var(--m-safe-top, env(safe-area-inset-top, 0px)) + 12px);
+        bottom: auto;
+    }
+
+    .gm-place {
+        bottom: calc(var(--m-dock-h, 64px) + var(--m-safe-bottom, 0px) + 18px);
+    }
+
+    .gm-attrib {
+        top: calc(var(--m-safe-top, env(safe-area-inset-top, 0px)) + 12px);
+        right: auto;
+        bottom: auto;
+        left: 12px;
+    }
+}

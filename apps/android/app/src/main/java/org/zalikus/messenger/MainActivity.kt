@@ -251,6 +251,16 @@ class MainActivity : ComponentActivity() {
         bridge?.emitGalleryList(requestId, 240, askedBefore = true)
     }
 
+    // «Карта»: разрешение на геопозицию (GeoLocation.kt). Только «во время использования».
+    private var pendingGeoPermission: ((Boolean) -> Unit)? = null
+    private val geoPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        val done = pendingGeoPermission ?: return@registerForActivityResult
+        pendingGeoPermission = null
+        done(result.values.any { it })
+    }
+
     private var pendingCapture: Pair<String, String>? = null // requestId → имя файла
     private val cameraLauncher = registerForActivityResult(
         ActivityResultContracts.TakePicture()
@@ -607,6 +617,23 @@ class MainActivity : ComponentActivity() {
                         nativeBridge.openAppSettings = { openAppSettings() }
                         nativeBridge.applyAppearance = { light, background -> applyAppearance(light, background) }
                         nativeBridge.setScreenRotationFree = { free -> setWebRotationFree(free) }
+                        GeoTracker.emit = { payload ->
+                            wv.post { wv.evaluateJavascript("window.receiveNativeGeo && window.receiveNativeGeo($payload);", null) }
+                        }
+                        GeoTracker.requestPermission = { done ->
+                            runOnUiThread {
+                                pendingGeoPermission = done
+                                try {
+                                    geoPermissionLauncher.launch(arrayOf(
+                                        android.Manifest.permission.ACCESS_FINE_LOCATION,
+                                        android.Manifest.permission.ACCESS_COARSE_LOCATION,
+                                    ))
+                                } catch (e: Exception) {
+                                    pendingGeoPermission = null
+                                    done(false)
+                                }
+                            }
+                        }
                         wv.apply {
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true

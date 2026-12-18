@@ -1,0 +1,371 @@
+// --- ZaliInterface: «Карта» — остывающий след за сутки и стоянки. ---
+// Часть класса ZaliInterface (см. web/src/interface.js). Сервер — server/src/geo.rs
+// (`PUT|GET /api/geo/tracks`), математика — Rust (geo/wasm через modules/geo_core.js).
+//
+// След включает только сам человек и только для конкретного круга (флаг `trail` его шаринга).
+// Пока он включён хоть где-то, устройство пишет свои точки за последние сутки (в памяти и
+// сжатыми в localStorage — переживает перезапуск); выключил везде — запись стирается.
+// Раз в GEO_TRAIL_SEND_MS устройство пересчитывает след целиком: упрощает линию, находит
+// стоянки (ядро на Rust, по полным точкам — точнее, чем у получателя) и выкладывает
+// зашифрованным для каждого участника круга, заменяя прежний. Сервер внутрь не смотрит.
+//
+// Внутри шифротекста (вид `track`): `{ v: 1, track: base64(формат v1 ядра), dwells: [{lat, lon,
+// start, end}], at }`.
+//
+// На карте линия «остывает»: свежие отрезки — акцент, к суточной давности — цвет чернил и
+// почти прозрачные. Стоянки — кольца с подписью «здесь 1 ч 20 мин» (у выбранного человека и
+// по наведению).
+
+const GEO_TRAIL_KEY = 'zali_geo_trail_v1';
+const GEO_TRAIL_DAY_MS = 24 * 60 * 60 * 1000;
+/** Новая точка в записи — если сдвинулся на столько метров или прошло столько времени. */
+const GEO_TRAIL_STEP_M = 5;
+const GEO_TRAIL_STEP_MS = 60 * 1000;
+const GEO_TRAIL_SAVE_MS = 60 * 1000;
+const GEO_TRAIL_SEND_MS = 2 * 60 * 1000;
+/** Допуск упрощения: хранение (точнее) и отправка (короче). */
+const GEO_TRAIL_KEEP_TOL_M = 2;
+const GEO_TRAIL_SEND_TOL_M = 6;
+const GEO_DWELL_RADIUS_M = 50;
+const GEO_DWELL_MIN_MS = 5 * 60 * 1000;
+/** На сколько ступеней «остывания» делится линия (каждая — один штрих холста). */
+const GEO_TRAIL_STEPS = 12;
+
+ZaliMixin(ZaliInterface, class {
+
+    // ---- Запись своего следа -------------------------------------------------------------
+
+    geoTrailStorageKey() {
+        return `${GEO_TRAIL_KEY}:${String(this.myName() || '').toLowerCase()}`;
+    }
+
+    /** Круги, где я делюсь со следом. */
+    geoTrailCircles() {
+        return this.geoSharingCircles().filter(c => !!this.geoMyShare(c)?.trail);
+    }
+
+    geoTrailInit() {
+        const geo = this.geoInit();
+        if (geo.trail) return geo.trail;
+        geo.trail = { pts: [], loaded: false, savedAt: 0, sentAt: 0, sending: false };
+        return geo.trail;
+    }
+
+    /** Поднять сохранённую запись (после ядра — формат его). */
+    async geoTrailLoad() {
+        const trail = this.geoTrailInit();
+        if (trail.loaded) return;
+        trail.loaded = true;
+        if (!(await window.ZaliGeoCore?.ready())) return;
+        let raw = '';
+        try { raw = localStorage.getItem(this.geoTrailStorageKey()) || ''; } catch (e) {}
+        if (!raw) return;
+        let bytes;
+        try { bytes = this.bytesFromB64u(raw); } catch (e) { return; }
+        const pts = window.ZaliGeoCore.decode(bytes);
+        if (!pts) return;
+        // Записанное до перезапуска идёт раньше того, что успело прийти после.
+        trail.pts = Array.from(pts).concat(trail.pts);
+        this.geoTrailPrune();
+    }
+
+    geoTrailPrune() {
+        const trail = this.geo?.trail;
+        if (!trail?.pts.length) return;
+        const cutoff = Date.now() - GEO_TRAIL_DAY_MS;
+        let i = 0;
+        while (i < trail.pts.length && trail.pts[i + 2] < cutoff) i += 3;
+        if (i) trail.pts.splice(0, i);
+    }
+
+    /** Новая своя точка (из geoOnPosition). */
+    geoTrailRecord(pos) {
+        if (!this.geoTrailCircles().length) return;
+        const trail = this.geoTrailInit();
+        if (!trail.loaded) void this.geoTrailLoad();
+        const n = trail.pts.length;
+        if (n) {
+            const last = { lat: trail.pts[n - 3], lon: trail.pts[n - 2] };
+            const since = pos.at - trail.pts[n - 1];
+            if (since < 0) return;
+            const moved = window.ZaliGeoMap ? window.ZaliGeoMap.distance(last, pos) : Infinity;
+            if (moved < GEO_TRAIL_STEP_M && since < GEO_TRAIL_STEP_MS) return;
+        }
+        trail.pts.push(pos.lat, pos.lon, pos.at);
+        this.geoTrailPrune();
+        const now = Date.now();
+        if (now - trail.savedAt > GEO_TRAIL_SAVE_MS) this.geoTrailSave();
+        if (now - trail.sentAt > GEO_TRAIL_SEND_MS) void this.geoTrailSend();
+    }
+
+    geoTrailSave() {
+        const trail = this.geo?.trail;
+        const core = window.ZaliGeoCore;
+        if (!trail || !core?.isReady()) return;
+        trail.savedAt = Date.now();
+        try {
+            if (!trail.pts.length) {
+                localStorage.removeItem(this.geoTrailStorageKey());
+                return;
+            }
+            const bytes = core.encode(core.simplify(trail.pts, GEO_TRAIL_KEEP_TOL_M));
+            if (bytes) localStorage.setItem(this.geoTrailStorageKey(), this.b64uFromBytes(bytes));
+        } catch (e) { /* место кончилось — запись живёт в памяти */ }
+    }
+
+    /** След выключен во всех кругах — запись стереть (по желанию человека, не копить впрок). */
+    geoTrailSync() {
+        if (this.geoTrailCircles().length) {
+            void this.geoTrailLoad();
+            return;
+        }
+        if (this.geo?.trail?.pts.length || this.geo?.trail?.loaded) {
+            this.geo.trail = null;
+            try { localStorage.removeItem(this.geoTrailStorageKey()); } catch (e) {}
+        }
+    }
+
+    /** Пересчитать и выложить след во все круги, где он включён. */
+    async geoTrailSend({ force = false } = {}) {
+        const trail = this.geoTrailInit();
+        const circles = this.geoTrailCircles();
+        const core = window.ZaliGeoCore;
+        if (!circles.length || trail.sending || !(await core?.ready())) return;
+        if (!force && Date.now() - trail.sentAt < GEO_TRAIL_SEND_MS) return;
+        await this.geoTrailLoad();
+        this.geoTrailPrune();
+        if (trail.pts.length < 6) return;
+        trail.sending = true;
+        trail.sentAt = Date.now();
+        try {
+            const bytes = core.encode(core.simplify(trail.pts, GEO_TRAIL_SEND_TOL_M));
+            const dwells = (core.dwells(trail.pts, GEO_DWELL_RADIUS_M, GEO_DWELL_MIN_MS) || []).map(d => ({
+                lat: Math.round(d.lat * 1e5) / 1e5, lon: Math.round(d.lon * 1e5) / 1e5, start: d.start, end: d.end,
+            }));
+            const payload = { v: 1, track: this.b64uFromBytes(bytes), dwells, at: Date.now() };
+            const me = String(this.myName() || '').toLowerCase();
+            for (const circle of circles) {
+                const blobs = {};
+                for (const m of circle.members || []) {
+                    if (m.status !== 'active' || String(m.username).toLowerCase() === me) continue;
+                    const blob = await this.geoEncrypt(m.username, 'track', circle.id, payload);
+                    if (blob) blobs[m.username] = blob;
+                }
+                if (!Object.keys(blobs).length) continue;
+                try {
+                    await this.geoApi('/api/geo/tracks', { method: 'PUT', body: { circleId: circle.id, blobs }, interactive: false });
+                } catch (e) {
+                    this.trace?.(`geo: след в ${circle.id}: ${e?.message || e}`);
+                }
+            }
+        } finally {
+            trail.sending = false;
+        }
+        this.geoTrailSave();
+    }
+
+    /** Включить или выключить свой след в круге (только пока я делюсь). */
+    async geoSetTrail(circleId, on) {
+        const share = this.geoMyShare(this.geoCircle(circleId));
+        if (!share) throw new Error('Сначала включите «Делиться».');
+        await this.geoApi(`/api/geo/circles/${encodeURIComponent(circleId)}/share`, {
+            method: 'PUT', body: { until: share.until ?? null, trail: !!on },
+        });
+        await this.geoRefresh();
+        this.geoTrailSync();
+        if (on) {
+            const pos = this.geo?.myPos;
+            if (pos) this.geoTrailRecord(pos);
+            void this.geoTrailSend({ force: true });
+        }
+    }
+
+    // ---- Чужие следы ---------------------------------------------------------------------
+
+    /** Из GET /api/geo/state: какие следы есть и когда обновлены; изменившиеся — скачать. */
+    async geoAcceptTracks(meta) {
+        const geo = this.geoInit();
+        if (!geo.trails) geo.trails = new Map();
+        const live = new Map((meta || []).map(t => [`${t.circleId}|${t.from}`, t]));
+        for (const key of [...geo.trails.keys()]) if (!live.has(key)) geo.trails.delete(key);
+        const stale = [...live.entries()].filter(([key, t]) => (geo.trails.get(key)?.at || 0) < t.at);
+        if (!stale.length || !(await window.ZaliGeoCore?.ready())) return;
+        let res;
+        try {
+            res = await this.geoApi('/api/geo/tracks', { interactive: false });
+        } catch (e) {
+            this.trace?.(`geo: следы: ${e?.message || e}`);
+            return;
+        }
+        const wanted = new Set(stale.map(([key]) => key));
+        await Promise.all((res?.tracks || []).map(async (t) => {
+            const key = `${t.circleId}|${t.from}`;
+            if (!wanted.has(key)) return;
+            const value = await this.geoDecrypt(t.from, 'track', t.circleId, t.blob);
+            if (!value?.track) return;
+            let pts = null;
+            try { pts = window.ZaliGeoCore.decode(this.bytesFromB64u(value.track)); } catch (e) {}
+            if (!pts) return;
+            const dwells = (Array.isArray(value.dwells) ? value.dwells : [])
+                .filter(d => Number.isFinite(d?.lat) && Number.isFinite(d?.lon) && Number.isFinite(d?.start) && Number.isFinite(d?.end))
+                .slice(0, 200);
+            geo.trails.set(key, { from: t.from, pts, dwells, at: t.at });
+        }));
+    }
+
+    /** Следы для отрисовки: по одному на человека (самый свежий), плюс мой, если я его включил. */
+    geoVisibleTrails() {
+        const geo = this.geo;
+        const byUser = new Map();
+        for (const t of geo?.trails?.values() || []) {
+            const prev = byUser.get(t.from);
+            if (!prev || t.at > prev.at) byUser.set(t.from, t);
+        }
+        const list = [...byUser.values()];
+        if (this.geoTrailCircles().length && geo?.trail?.pts.length >= 6 && window.ZaliGeoCore?.isReady()) {
+            // Свои стоянки пересчитываем не на каждый кадр — раз в минуту хватает.
+            const now = Date.now();
+            // Новая точка — не повод пересчитывать сутки сразу: на слабом железе это десятки мс
+            // на каждую позицию; хватает раз в 15 с (и раз в минуту без новых точек).
+            const view = geo.myTrailView;
+            if (!view || now - view.at > 60000 || (view.n !== geo.trail.pts.length && now - view.at > 15000)) {
+                const core = window.ZaliGeoCore;
+                geo.myTrailView = {
+                    at: now,
+                    n: geo.trail.pts.length,
+                    pts: core.simplify(geo.trail.pts, GEO_TRAIL_KEEP_TOL_M) || new Float64Array(0),
+                    dwells: core.dwells(geo.trail.pts, GEO_DWELL_RADIUS_M, GEO_DWELL_MIN_MS) || [],
+                };
+            }
+            list.push({ from: this.myName(), mine: true, pts: geo.myTrailView.pts, dwells: geo.myTrailView.dwells });
+        }
+        return list;
+    }
+
+    // ---- Отрисовка -------------------------------------------------------------------------
+
+    /** Цвета «горячего» и «холодного» конца линии из темы (кешируются до смены темы). */
+    geoTrailColors() {
+        const root = document.documentElement;
+        const sig = `${root.getAttribute('data-appearance') || ''}|${root.getAttribute('data-theme') || ''}`;
+        // Схема (акцент) меняется без атрибута — заодно перечитываем раз в 5 с.
+        if (this._geoTrailColors?.sig === sig && Date.now() - this._geoTrailColors.at < 5000) return this._geoTrailColors;
+        const css = getComputedStyle(root);
+        const parse = (value, fallback) => {
+            const v = String(value || '').trim();
+            const m = v.match(/^#([0-9a-f]{6})$/i);
+            if (m) return [0, 2, 4].map(i => parseInt(m[1].slice(i, i + 2), 16));
+            const nums = v.match(/\d+(\.\d+)?/g);
+            return nums && nums.length >= 3 ? nums.slice(0, 3).map(Number) : fallback;
+        };
+        this._geoTrailColors = {
+            sig,
+            at: Date.now(),
+            hot: parse(css.getPropertyValue('--lime'), [198, 244, 50]),
+            cold: parse(css.getPropertyValue('--ink-rgb'), [255, 255, 255]),
+            halo: parse(css.getPropertyValue('--surface-rgb'), [20, 20, 24]),
+        };
+        return this._geoTrailColors;
+    }
+
+    /**
+     * Подпись всего, от чего зависит рисунок следов: карта перерисовывает холст линий только
+     * при её смене (geo_map.js: invalidatePaths), а не на каждом кадре. Остывание — ступенями
+     * по 5 минут.
+     */
+    geoTrailSignature() {
+        const geo = this.geo;
+        if (!geo) return '';
+        const parts = [geo.selected || '', this.geoTrailColors().sig, Math.floor(Date.now() / 300000)];
+        for (const [key, t] of geo.trails || []) parts.push(`${key}:${t.at}`);
+        if (geo.myTrailView) parts.push(`me:${geo.myTrailView.at}:${this.geoTrailCircles().length}`);
+        return parts.join('|');
+    }
+
+    /** Рисовалка слоя линий движка карты (geo_map.js: setPathRenderer). false — рисовать нечего. */
+    geoDrawTrails({ ctx, zoom, originX, originY }) {
+        const core = window.ZaliGeoCore;
+        if (!core?.isReady()) return false;
+        const trails = this.geoVisibleTrails();
+        if (!trails.length) return false;
+        const { hot, cold, halo } = this.geoTrailColors();
+        const now = Date.now();
+        const selected = this.geo?.selected || '';
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        let drew = false;
+        for (const trail of trails) {
+            // Проекция и раскладка по возрасту — в Rust за один заход (geo/wasm: zali_track_age_runs).
+            const res = core.projectRuns(trail.pts, zoom, originX, originY, 1.5, now, GEO_TRAIL_DAY_MS, GEO_TRAIL_STEPS);
+            const xy = res?.xy;
+            if (!xy || xy.length < 6) continue;
+            drew = true;
+            const focus = selected && selected === trail.from;
+            const dim = selected && !focus ? 0.45 : 1;
+            const width = focus ? 5 : 3.5;
+            // Подложка под всей линией — читается на любой подложке карты.
+            ctx.beginPath();
+            ctx.moveTo(xy[0], xy[1]);
+            for (let i = 3; i < xy.length; i += 3) ctx.lineTo(xy[i], xy[i + 1]);
+            ctx.strokeStyle = `rgba(${halo.join(',')},${(0.55 * dim).toFixed(3)})`;
+            ctx.lineWidth = width + 3;
+            ctx.stroke();
+            // Остывание: ломаные по ступеням возраста (корень от доли суток: первые часы остывают
+            // заметно, дальше — медленнее), свежие — акцент, суточные — бледные чернила.
+            // Прогоны отсортированы по ступени: один штрих на ступень.
+            ctx.lineWidth = width;
+            const runs = res.runs;
+            for (let r = 0; r < runs.length;) {
+                const step = runs[r];
+                const k = step / (GEO_TRAIL_STEPS - 1);
+                const rgb = hot.map((h, j) => Math.round(h + (cold[j] - h) * Math.min(1, k * 1.25)));
+                const alpha = (0.95 - 0.75 * k) * dim;
+                ctx.beginPath();
+                for (; r < runs.length && runs[r] === step; r += 3) {
+                    const a = runs[r + 1];
+                    const b = runs[r + 2];
+                    ctx.moveTo(xy[(a - 1) * 3], xy[(a - 1) * 3 + 1]);
+                    for (let i = a; i <= b; i++) ctx.lineTo(xy[i * 3], xy[i * 3 + 1]);
+                }
+                ctx.strokeStyle = `rgba(${rgb.join(',')},${alpha.toFixed(3)})`;
+                ctx.stroke();
+            }
+        }
+        return drew;
+    }
+
+    /** Маркеры стоянок (из renderGeoMarkers). */
+    renderGeoDwellMarkers(map, wanted) {
+        const geo = this.geo;
+        const selected = geo.selected || '';
+        for (const trail of this.geoVisibleTrails()) {
+            const focus = selected === trail.from;
+            trail.dwells.slice(-40).forEach((d, i) => {
+                const id = `d:${trail.from}:${i}`;
+                wanted.add(id);
+                const el = this.geoMarkerEl(id, () => {
+                    const node = document.createElement('div');
+                    node.className = 'gm-dwell';
+                    node.setAttribute('role', 'img');
+                    return node;
+                });
+                const span = this.geoSpan(d.end - d.start);
+                // Форматтер — один на все стоянки: toLocaleTimeString создаёт его заново на каждый вызов.
+                const fmt = this._geoTimeFmt || (this._geoTimeFmt = new Intl.DateTimeFormat('ru-RU', { hour: '2-digit', minute: '2-digit' }));
+                const time = (ms) => fmt.format(ms);
+                const who = trail.mine ? 'Вы' : trail.from;
+                el.classList.toggle('is-focus', focus);
+                el.classList.toggle('is-mine', !!trail.mine);
+                const html = `<span class="gm-dwell-ring" aria-hidden="true"></span><span class="gm-dwell-label"><strong>${this.esc(`здесь ${span}`)}</strong><span>${this.esc(`${who} · ${time(d.start)}–${time(d.end)}`)}</span></span>`;
+                this.setHTMLIfChanged ? this.setHTMLIfChanged(el, html) : (el.innerHTML = html);
+                el.setAttribute('aria-label', `${who}: здесь ${span}, ${time(d.start)}–${time(d.end)}`);
+                map.setMarker(id, d.lat, d.lon, el);
+            });
+        }
+    }
+
+    /** Подключить слой линий к карте (из geoEnsureMap). */
+    geoAttachTrailLayer(map) {
+        map?.setPathRenderer?.((view) => this.geoDrawTrails(view));
+    }
+});

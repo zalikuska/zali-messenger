@@ -28,6 +28,8 @@ run "точечное обновление"   node scripts/perf_doctor/check_inc
 run "политика кеша"         node scripts/perf_doctor/check_cache_policy.mjs
 run "анимации звонка"       node scripts/perf_doctor/check_compositor_animations.mjs
 run "слои CSS"             python3 scripts/check_css_layers.py
+run "ядро карты (Rust/WASM)" node scripts/perf_doctor/check_geo_core.mjs
+run "geo_wasm.js = сборка"   python3 scripts/build_geo_wasm.py --check
 
 echo ""
 if [ "$FAILED" = "0" ]; then echo "perf-doctor: all checks passed"; else echo "perf-doctor: FAILURES"; fi

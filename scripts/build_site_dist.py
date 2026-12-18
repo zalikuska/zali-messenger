@@ -30,7 +30,9 @@ MARKER = "const APP_ROOT = './'; // @app-root"
 WEB_FILES = ["index.html", "app.js", "style.css", "manifest.json", "icon.svg",
              "icon-192.png", "icon-512.png", "apple-touch-icon.png"]
 WASM_FILES = ["zali_core.js", "zali_core_bg.wasm"]
-SITE_FILES = ["index.html", "logo.svg", "icon-192.png", "apple-touch-icon.png"]
+SITE_FILES = ["index.html", "logo.svg", "icon-192.png", "apple-touch-icon.png",
+              # Кнопка «Войти через Zali» для сторонних сайтов (docs/OAUTH.md) → msg.zalikus.org/signin-button/
+              "signin-button/index.html", "signin-button/zali-signin.css", "signin-button/zali-mark.svg"]
 
 
 def main() -> int:
@@ -58,6 +60,7 @@ def main() -> int:
         shutil.rmtree(out)
     (out / "web" / "wasm-pkg").mkdir(parents=True)
     for f in SITE_FILES:
+        (out / f).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(site / f, out / f)
     for f in WEB_FILES:
         shutil.copy2(web / f, out / "web" / f)

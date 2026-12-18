@@ -92,6 +92,17 @@ mod addon_store;
 mod raffles;
 mod referral;
 mod spaces;
+mod oauth;
+pub use oauth::OAuthSettings;
+mod geo;
+pub use geo::TileSettings;
+
+/// Одна уборка карты (истёкший шаринг, следы, метки) — для интеграционных тестов:
+/// тестовый сервер фоновых задач `main` не запускает.
+#[doc(hidden)]
+pub async fn run_geo_sweep(state: &std::sync::Arc<AppState>) {
+    geo::sweep(state).await;
+}
 mod hub;
 mod event_live;
 mod fcm;
@@ -215,6 +226,12 @@ pub struct Config {
     // в профиле остаётся плитка с первой буквой. `steamgriddb_base` меняют только тесты.
     steamgriddb_key: Option<String>,
     steamgriddb_base: String,
+    // Прокси подложки карты (geo.rs): ZALI_TILE_UPSTREAM (шаблон {z}/{x}/{y}, `off` —
+    // выключен; по умолчанию OSM) и ZALI_TILE_CACHE_MB (предел дискового кеша).
+    tiles: geo::TileSettings,
+    // «Войти через Zali» (oauth.rs): OAUTH_ISSUER — публичный адрес API, OAUTH_WEB_CLIENT_URL —
+    // веб-клиент с экраном согласия.
+    oauth: oauth::OAuthSettings,
 }
 
 impl Config {
@@ -256,6 +273,18 @@ impl Config {
     pub fn with_steamgriddb(mut self, base: &str, key: &str) -> Self {
         self.steamgriddb_base = base.trim_end_matches('/').to_string();
         self.steamgriddb_key = Some(key.to_string());
+        self
+    }
+
+    /// Для интеграционных тестов входа через Zali: issuer — адрес тестового сервера.
+    pub fn with_oauth(mut self, oauth: oauth::OAuthSettings) -> Self {
+        self.oauth = oauth;
+        self
+    }
+
+    /// Для интеграционных тестов карты: подложка — локальная заглушка.
+    pub fn with_tiles(mut self, tiles: geo::TileSettings) -> Self {
+        self.tiles = tiles;
         self
     }
 
@@ -506,6 +535,8 @@ impl Config {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty()),
             steamgriddb_base: game_art::DEFAULT_API_BASE.to_string(),
+            tiles: geo::TileSettings::from_env(),
+            oauth: oauth::OAuthSettings::from_env(),
         }
     }
 }
@@ -694,6 +725,8 @@ pub struct AppState {
     // Закрытый ключ «свободной» подписи аддонов (addons.rs). Живёт в data_dir и
     // не покидает сервер: клиентам отдаётся только публичная часть.
     addon_signer: addons::AddonSigner,
+    // Ключ подписи id_token «Войти через Zali» (oauth.rs) — создаётся при первом обращении.
+    oidc_signer: tokio::sync::OnceCell<Arc<oauth::OidcSigner>>,
     voice_rooms: DashMap<String, VoiceRoom>,
     user_voice_rooms: DashMap<String, String>,
     // Voice rooms (DM: room id; channel: room id + username) that were ended by an
@@ -2373,6 +2406,8 @@ async fn init_db(data_dir: &std::path::Path) -> SqlitePool {
     antifraud::init_tables(&pool).await;
     referral::init_tables(&pool).await;
     spaces::init_tables(&pool).await;
+    geo::init_tables(&pool).await;
+    oauth::init_tables(&pool).await;
 
     // Две зеркальные строки пришлось бы держать согласованными при каждом
     // удалении, а рассинхрон дал бы "друг у одного, не друг у другого".
@@ -2550,6 +2585,7 @@ pub async fn build_app_state(data_dir: PathBuf, config: Config) -> Arc<AppState>
         device_activity,
         focus_pending: DashMap::new(),
         addon_signer,
+        oidc_signer: tokio::sync::OnceCell::new(),
         voice_rooms: DashMap::new(),
         user_voice_rooms: DashMap::new(),
         ended_voice_rooms: DashMap::new(),
@@ -2916,6 +2952,27 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/raffles/:id/join", post(raffles::join_raffle))
         .route("/api/raffles/:id/cancel", post(raffles::cancel_raffle))
         .route("/api/spaces", post(spaces::create_space))
+        .route("/oauth/authorize", get(oauth::authorize_entry))
+        .route("/api/oauth/authorize/info", get(oauth::authorize_info))
+        .route("/api/oauth/authorize", post(oauth::authorize_decision))
+        .route("/api/oauth/clients", get(oauth::list_clients).post(oauth::create_client))
+        .route("/api/oauth/clients/:client_id", put(oauth::update_client).delete(oauth::delete_client))
+        .route("/api/oauth/clients/:client_id/secret", post(oauth::rotate_client_secret))
+        .route("/api/oauth/grants", get(oauth::list_grants))
+        .route("/api/oauth/grants/:client_id", axum::routing::delete(oauth::revoke_grant))
+        .route("/api/geo/state", get(geo::get_state))
+        .route("/api/geo/circles", post(geo::create_circle))
+        .route("/api/geo/circles/:circle_id", put(geo::rename_circle).delete(geo::delete_circle))
+        .route("/api/geo/circles/:circle_id/members", post(geo::invite_members))
+        .route("/api/geo/circles/:circle_id/members/:username", axum::routing::delete(geo::kick_member))
+        .route("/api/geo/circles/:circle_id/accept", post(geo::accept_invite))
+        .route("/api/geo/circles/:circle_id/leave", post(geo::leave_circle))
+        .route("/api/geo/circles/:circle_id/share", put(geo::put_share).delete(geo::delete_share))
+        .route("/api/geo/positions", post(geo::post_positions))
+        .route("/api/geo/tracks", get(geo::get_tracks).put(geo::put_track))
+        .route("/api/geo/marks", post(geo::create_mark))
+        .route("/api/geo/marks/:mark_id", put(geo::update_mark).delete(geo::delete_mark))
+        .route("/api/geo/tiles/:z/:x/:y", get(geo::get_tile))
         .route("/api/referral", get(referral::get_referral))
         .route("/api/referral/claim", post(referral::claim_referral))
         .route("/api/coins/treasuries/managed", get(get_managed_treasuries))
@@ -3028,6 +3085,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(middleware::from_fn(rewrite_api_v1))
         .layer(DefaultBodyLimit::max(max_upload))
         .layer(cors)
+        // Discovery, JWKS, token, userinfo «Войти через Zali»: свой CORS (любой сайт, без
+        // cookie) — снаружи общего, иначе его preflight отвечал бы чужим сайтам отказом.
+        .merge(oauth::public_router())
+        // Векторная подложка: MapLibre качает её сам из фонового потока, в оболочках — со
+        // страницы http://localhost / zali:// / file:// (Origin: null). Свой CORS — любой источник,
+        // без cookie: доступ по заголовку Authorization, ответ — общедоступная карта.
+        .merge(geo::basemap_router())
         .layer(middleware::from_fn(security_headers))
         .layer(middleware::from_fn(request_id_middleware))
         .with_state(state)
@@ -3208,6 +3272,23 @@ pub async fn run() {
             loop {
                 interval.tick().await;
                 referral::sweep(&referral_state).await;
+            }
+        });
+    }
+
+    // Карта (geo.rs): истёкший шаринг, старые следы и метки — раз в минуту; кеш тайлов — раз в час.
+    {
+        let geo_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            let mut ticks: u64 = 0;
+            loop {
+                interval.tick().await;
+                geo::sweep(&geo_state).await;
+                if ticks % 60 == 0 {
+                    geo::sweep_tile_cache(&geo_state).await;
+                }
+                ticks += 1;
             }
         });
     }

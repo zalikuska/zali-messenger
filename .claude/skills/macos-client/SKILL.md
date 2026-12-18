@@ -73,6 +73,11 @@ description: Основной macOS Swift-клиент (apps/macos/) и эксп
   `client_id`.
 - **App Nap выключен** (`appNapOptOut`, `beginActivity(.userInitiatedAllowingIdleSystemSleep)`):
   свёрнутое окно иначе душило таймеры WebKit — heartbeat сокета и очередь отправки.
+- **Геопозиция «Карты» — CoreLocation, не WKWebView** (`Services/GeoLocationService.swift`,
+  `GEO_WATCH`, возможность `nativeGeo`, 2026-12-18). Точки — в `window.receiveNativeGeo`, JSON только
+  через `zaliJSONString`. Ключи `NSLocationUsageDescription`/`NSLocationWhenInUseUsageDescription` —
+  в heredoc `Info.plist` в `build_app.sh`; без них TCC не покажет диалог. Живьём не проверено (тестовую
+  копию приложения не запускать) — не проверено, как TCC запоминает разрешение при ad-hoc подписи.
 - Разрешение камеры/микрофона (`requestMediaCapturePermissionFor`) выдаётся
   только для `localhost`/`127.0.0.1` origin из главного фрейма.
 - Резолв Tenor-URL проверяет HTTPS + хост `tenor.com` до запроса.

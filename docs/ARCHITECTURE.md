@@ -135,13 +135,40 @@ One public format, built by `web/src/interface/deep_links.js` and `server/src/se
   the id of a public server. Joining by id is refused for private servers (403);
   an invite is the only way into those.
 - `https://msg.zalikus.org/profile/<username>` — opens that person's profile.
+- `https://msg.zalikus.org/g/<handle>` — public group by its address (`server_link` for groups).
+- `https://msg.zalikus.org/c/@<handle>` — public channel by its address (`/c/@…` for channels).
 
 The base is `ZALI_PUBLIC_WEB_URL` on the server (default above); the client keeps the
 same constant. Old `zali://server/<id>` and `zali://invite/<code>` are still accepted
 on input but never produced. There is no way to add a member directly: managers can
 only change a member's role or remove them, people come in by invite or public link.
-The standalone web host must serve `index.html` for `/server/*` and `/profile/*`
+The standalone web host must serve `index.html` for `/server/*`, `/profile/*`, `/c/*` and `/g/*`
 (`index.html` sets `<base href="/">` for such paths so assets still load).
+
+## 5b. Map: location sharing (`server/src/geo.rs`)
+
+Circles (`personal` = one per pair, `group` ≤ 50) with explicit consent: an invited member
+gets nothing until they accept. The server never sees coordinates: every point, 24 h trail
+and mark arrives as a `recipient → ciphertext` map, encrypted per recipient on the device.
+Plaintext is only what delivery needs — membership, who shares, `until`, whether the trail
+is on (the sharer's own switch), a mark's `expiresAt`. Stopping, expiry, leaving or being
+removed deletes that person's points and trail immediately; a minute sweep catches the rest
+(`until`, a week of silence for open-ended sharing, 24 h trails, expired marks). WS:
+`geo_position` (ciphertext inline), `geo_track`, `geo_changed` (re-read `GET /api/geo/state`).
+The basemap is vector by default: OpenFreeMap (`ZALI_VECTOR_UPSTREAM`, `off` to disable) proxied as `/api/geo/vt/:z/:x/:y.pbf`, `/api/geo/glyphs/:stack/:range`, `/api/geo/sprite/:name` (same disk cache) — a separate router with `Access-Control-Allow-Origin: *` and no credentials, so MapLibre's worker fetches them directly (bearer token in the header) from any shell page, drawn by MapLibre (vendored, lazy group of `web/src/manifest.json`, styles from `scripts/build_geo_styles.py`) under our own camera, markers and trails; no WebGL or no vector upstream → raster. Raster tiles go through `/api/geo/tiles/:z/:x/:y` (auth only, disk cache, 2 upstream
+connections, per-user miss budget) so the tile provider sees our server, not the user.
+Client: `web/src/modules/geo_map.js` (own slippy map, tiles via `apiFetch` → blob URLs so it works
+the same in all four shells; a frame of panning/zooming only rewrites the `transform` of a few layers —
+tile level, marker overlay, trail canvas — and tiles are fetched through a bounded priority queue), `interface/geo.js` (AES-GCM key = HKDF of the derived DM send key with
+info `zali-geo-v1`, AAD `zali-geo-v1|kind|circle|from|to`), `interface/geo_view.js` (the «Карта» tab), `interface/geo_marks.js` (marks: own copy under
+HKDF(account DEK, `zali-geo-self-v1`), shared copies under the geo DM key; local reminders).
+Heavy map math is Rust: `geo/wasm` (raw wasm32 exports, embedded as `web/src/modules/geo_wasm.js` by
+`scripts/build_geo_wasm.py`, wrapper `modules/geo_core.js`) — trail simplification, dwell points,
+track codec v1, polyline projection — so all four shells run the same code with no bridge changes.
+Position source in shells (capability `nativeGeo`): bridge message `GEO_WATCH {active, background}`,
+fixes come back via `window.receiveNativeGeo` — Android `GeoLocation.kt` (LocationManager + a
+`location` foreground service while sharing, while-in-use permission only), macOS
+`Services/GeoLocationService.swift` (CoreLocation), Windows `native/geo.rs` (Geolocator).
 
 ## 6. Known risk areas / where bugs cluster
 

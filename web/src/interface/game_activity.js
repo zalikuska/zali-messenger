@@ -324,6 +324,8 @@ ZaliMixin(ZaliInterface, class {
         this.settingsSyncOnConnected?.();
         // Что прочитано на других устройствах (read_marks_sync.js).
         this.readMarksOnConnected?.();
+        // Карта: круги и последние точки (geo.js).
+        this.geoOnConnected?.();
         // Удаления, пропущенные, пока устройство было офлайн (deleted_sync.js).
         this.deletedMessagesOnConnected?.();
         // Событие хаба (hub_event.js): пакет скачивается заранее, после обрыва —

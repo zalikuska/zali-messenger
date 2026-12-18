@@ -2756,6 +2756,13 @@ struct WebView {
                     self.downloadMessageAttachment(dict)
                 }
 
+                case .geoWatch:
+                    // «Карта»: точки от CoreLocation → window.receiveNativeGeo (geo.js).
+                    GeoLocationService.shared.emit = { [weak self] json in
+                        DispatchQueue.main.async { self?.runJavaScript("window.receiveNativeGeo && window.receiveNativeGeo(\(json));") }
+                    }
+                    GeoLocationService.shared.sync(active: (dict["active"] as? Bool) ?? false)
+
                 case .callState, .screenRotation, .clearNotifications, .stageAttachment:
                     // Android-only: сервис переднего плана на время звонка
                     // (OngoingCallService.kt), поворот экрана только для медиа на весь
@@ -3065,6 +3072,8 @@ struct WebView {
             "addonProcess": true,
             // Управление из терминала по токену (Services/ControlServer.swift, CONTROL_REQUEST).
             "controlServer": true,
+            // Геопозиция «Карты» от CoreLocation (GEO_WATCH, Services/GeoLocationService.swift).
+            "nativeGeo": true,
         ]
         // nativeMic/nativeCamera/nativeScreen/nativeScreenAudio — только если мост кадров
         // поднялся; без флага веб идёт в getUserMedia/getDisplayMedia.
