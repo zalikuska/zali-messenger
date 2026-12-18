@@ -191,7 +191,14 @@
             el.setAttribute('aria-hidden', 'true');
             this.root.insertBefore(el, this.root.firstChild);
             this.vector = { el, ml: null, camera: '', dirty: true };
-            const giveUp = setTimeout(() => this.fallbackToRaster('не дождались подложки'), VECTOR_WAIT_MS);
+            // Не дождались `load` (все тайлы первого вида): если стиль уже разобран и MapLibre
+            // рисует, остаёмся на векторе — медленный тайл с холодного кеша сервера догрузится
+            // сам (2026-12-19: на проде векторная показывалась и через 8 с сменялась растром).
+            const giveUp = setTimeout(() => {
+                const ml = this.vector?.ml;
+                if (ml && this.basemap === 'pending' && ml.style?._loaded) this.becomeVector();
+                else this.fallbackToRaster('не дождались подложки');
+            }, VECTOR_WAIT_MS);
             try {
                 await vector.load();
                 if (this.destroyed || this.basemap !== 'pending') return;
@@ -227,19 +234,23 @@
                 ml.on('webglcontextlost', () => this.fallbackToRaster('потерян контекст WebGL'));
                 ml.once('load', () => {
                     clearTimeout(giveUp);
-                    if (this.destroyed || this.basemap !== 'pending') return;
-                    this.basemap = 'vector';
-                    this.root.classList.add('is-vector');
-                    for (const [z] of this.levels) this.dropLevel(z);
-                    this.queue = [];
-                    this.vector.camera = '';
-                    this.onBasemap?.('vector');
-                    this.schedule();
+                    this.becomeVector();
                 });
             } catch (e) {
                 clearTimeout(giveUp);
                 this.fallbackToRaster(e?.message || String(e));
             }
+        }
+
+        becomeVector() {
+            if (this.destroyed || this.basemap !== 'pending' || !this.vector) return;
+            this.basemap = 'vector';
+            this.root.classList.add('is-vector');
+            for (const [z] of this.levels) this.dropLevel(z);
+            this.queue = [];
+            this.vector.camera = '';
+            this.onBasemap?.('vector');
+            this.schedule();
         }
 
         fallbackToRaster(reason) {
