@@ -876,6 +876,14 @@ class MainActivity : ComponentActivity() {
         val nativeBridge = bridge ?: return
         if (!webPageReady) return
         pendingNotificationIntent = null
+        // Ссылка Zali из браузера (zalimsg://… или https://msg.zalikus.org/c|server|profile/…):
+        // разбирает и подтверждает её веб, здесь — только проверка, что адрес наш.
+        if (intent.action == Intent.ACTION_VIEW) {
+            val uri = intent.data
+            val ours = uri != null && (uri.scheme == "zalimsg" || (uri.scheme == "https" && uri.host == "msg.zalikus.org"))
+            if (ours) nativeBridge.openExternalLink(uri.toString())
+            return
+        }
         // «Принять» в уведомлении-звонке (IncomingCall.kt): веб дождётся звонка из снимка
         // комнаты после подключения сокета и ответит на него.
         // Действие звонка — только из нашего же уведомления (секрет установки): иначе

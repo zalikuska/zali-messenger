@@ -1351,7 +1351,7 @@ ZaliMixin(ZaliInterface, class {
         if (document.getElementById('viewHub')?.classList.contains('active')) return 'hub';
         if (document.getElementById('viewSettings')?.classList.contains('active')) return 'settings';
         if (document.getElementById('viewZaliCoin')?.classList.contains('active')) return 'zalicoin';
-        return this.S.navMode === 'servers' ? 'servers' : 'dm';
+        return this.uiNavMode() === 'servers' ? 'servers' : 'dm';
     }
 
     handleHubSegment(segmentId) {
@@ -1412,7 +1412,7 @@ ZaliMixin(ZaliInterface, class {
         // Первая отрисовка: прежнего раздела нет, берём по режиму навигации.
         let active = wanted;
         if (!items.some(item => item.id === active)) {
-            const fallback = this.S.navMode === 'servers' ? 'servers' : 'dm';
+            const fallback = this.uiNavMode() === 'servers' ? 'servers' : 'dm';
             active = items.some(item => item.id === fallback) ? fallback : (items[0]?.id || active);
         }
         nav.innerHTML = '<span class="hub-segment-indicator" aria-hidden="true"></span>' + items.map(item => `
@@ -1433,11 +1433,13 @@ ZaliMixin(ZaliInterface, class {
     // buttons themselves, which previously showed no indicator at all. Other
     // segments (ZaliCoin, Хаб) have no unread concept and stay at 0.
     hubSegmentUnreadCount(id) {
+        // Группы и каналы лежат во вкладке «Чаты»: их непрочитанное считается там, а не у «Серверов» (spaces.js).
         if (id === 'dm') {
-            return Object.values(this.S.unread || {}).reduce((sum, value) => sum + Number(value || 0), 0);
+            return Object.values(this.S.unread || {}).reduce((sum, value) => sum + Number(value || 0), 0)
+                + this.spaceUnreadSplit().spaces;
         }
         if (id === 'servers') {
-            return Object.values(this.S.channelUnread || {}).reduce((sum, value) => sum + Number(value || 0), 0);
+            return this.spaceUnreadSplit().servers;
         }
         return 0;
     }
@@ -1479,7 +1481,7 @@ ZaliMixin(ZaliInterface, class {
         if (ids.includes(active)) return active;
         const current = nav.querySelector('.hub-segment-btn.active');
         if (current) return String(current.getAttribute('data-hub-segment') || '');
-        const fallback = this.S.navMode === 'servers' ? 'servers' : 'dm';
+        const fallback = this.uiNavMode() === 'servers' ? 'servers' : 'dm';
         return ids.includes(fallback) ? fallback : (ids[0] || active);
     }
 

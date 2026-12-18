@@ -97,6 +97,9 @@
             download: (id) => apiRoute(`/download/${encodeURIComponent(id)}`),
             upload: apiRoute('/upload'),
         },
+        spaces: {
+            create: apiRoute('/spaces'),
+        },
         servers: {
             list: apiRoute('/servers'),
             join: apiRoute('/servers/join'),

@@ -33,6 +33,16 @@ pub(crate) fn server_link(token: &str) -> String {
     format!("{}/server/{}", public_link_base(), token)
 }
 
+/// Публичная ссылка группы или канала: `<base>/c/@<адрес>` (server/src/spaces.rs).
+pub(crate) fn channel_link(handle: &str) -> String {
+    format!("{}/c/@{}", public_link_base(), handle)
+}
+
+/// Публичная ссылка группы: `<base>/g/<адрес>` (у канала — `/c/@<адрес>`).
+pub(crate) fn group_link(handle: &str) -> String {
+    format!("{}/g/{}", public_link_base(), handle)
+}
+
 /// Достаёт токен (id сервера, код приглашения или своя ссылка) из любой формы:
 /// `https://…/server/<t>`, `zali://server/<t>`, `zali://invite/<t>`, `server/<t>`, `<t>`.
 pub(crate) fn link_token(raw: &str) -> String {
@@ -41,12 +51,12 @@ pub(crate) fn link_token(raw: &str) -> String {
         value = &value[..pos];
     }
     let value = value.trim_end_matches('/');
-    for marker in ["/server/", "/invite/", "zali://server/", "zali://invite/"] {
+    for marker in ["/server/", "/invite/", "/c/", "/g/", "zali://server/", "zali://invite/", "zali://c/", "zali://g/"] {
         if let Some(pos) = value.rfind(marker) {
             return value[pos + marker.len()..].trim().to_string();
         }
     }
-    for prefix in ["server/", "invite/"] {
+    for prefix in ["server/", "invite/", "c/", "g/"] {
         if let Some(rest) = value.strip_prefix(prefix) {
             return rest.trim().to_string();
         }
@@ -109,6 +119,13 @@ pub(crate) async fn build_server_response(
             .await
             .unwrap_or(false);
     let join_link = display_join_link(server.join_link.clone(), &server.id);
+    let space = crate::spaces::load_space(pool, &server.id).await;
+    // Владелец канала не раскрывается подписчикам: посты выходят от имени канала.
+    let owner = if !can_manage && server.owner != viewer && matches!(&space, Some(s) if s.kind == "channel") {
+        crate::spaces::ANON_SENDER.to_string()
+    } else {
+        server.owner.clone()
+    };
     Ok(ServerResponse {
         id: server.id,
         name: server.name,
@@ -116,7 +133,7 @@ pub(crate) async fn build_server_response(
         icon: server.icon,
         color: crate::util::hex_color_or_default(&server.color),
         join_link,
-        owner: server.owner,
+        owner,
         is_public: server.is_public != 0,
         my_role,
         can_invite,
@@ -125,6 +142,7 @@ pub(crate) async fn build_server_response(
         member_count,
         online_count: None,
         channels,
+        space,
     })
 }
 
@@ -285,6 +303,7 @@ pub(crate) async fn build_server_responses_batch(
             .insert(role, (can_view != 0, can_send != 0, can_manage != 0));
     }
 
+    let mut spaces = crate::spaces::load_spaces(pool, &server_ids).await;
     let mut responses = Vec::with_capacity(records.len());
     for server in records {
         let server_id = server.id.clone();
@@ -341,6 +360,14 @@ pub(crate) async fn build_server_responses_batch(
                 Vec::new()
             };
 
+        let owner = if !can_manage
+            && server.owner != viewer
+            && matches!(spaces.get(&server_id), Some(s) if s.kind == "channel")
+        {
+            crate::spaces::ANON_SENDER.to_string()
+        } else {
+            server.owner.clone()
+        };
         responses.push(ServerResponse {
             id: server_id.clone(),
             name: server.name,
@@ -348,7 +375,7 @@ pub(crate) async fn build_server_responses_batch(
             icon: server.icon,
             color: crate::util::hex_color_or_default(&server.color),
             join_link: display_join_link(server.join_link, &server_id),
-            owner: server.owner,
+            owner,
             is_public: server.is_public != 0,
             my_role,
             can_invite,
@@ -357,6 +384,7 @@ pub(crate) async fn build_server_responses_batch(
             member_count: member_counts.get(&server_id).copied().unwrap_or(0),
             online_count: None,
             channels,
+            space: spaces.remove(&server_id),
         });
     }
 
@@ -732,6 +760,7 @@ pub(crate) async fn get_public_servers(
          FROM servers
          WHERE is_public = 1
            AND owner != ?
+           AND NOT EXISTS (SELECT 1 FROM spaces WHERE spaces.server_id = servers.id)
            AND NOT EXISTS (
                SELECT 1 FROM server_members
                WHERE server_members.server_id = servers.id
@@ -1138,8 +1167,24 @@ pub(crate) async fn get_server_members(
     }
 
     crate::revalidate_server_voice(&state, &server_id).await;
+    let hide_staff = crate::spaces::is_channel_space(&state.db, &server_id).await
+        && !can_manage_server(&state.db, &server_id, &auth_user)
+            .await
+            .unwrap_or(false);
     match load_server_members(&state.db, &server_id).await {
-        Ok(members) => Json(serde_json::json!({ "members": members })).into_response(),
+        Ok(mut members) => {
+            if hide_staff {
+                // Подписчик видит всех участников «обычными»: кто администратор канала, по списку не узнать
+                // (сам список нужен — по нему раздаются ключи канала). Порядок — по имени, а не по роли.
+                for member in members.iter_mut() {
+                    if member.username != auth_user {
+                        member.role = "member".to_string();
+                    }
+                }
+                members.sort_by(|a, b| a.username.cmp(&b.username));
+            }
+            Json(serde_json::json!({ "members": members })).into_response()
+        }
         Err(e) => {
             error!("Ошибка загрузки участников сервера {}: {}", server_id, e);
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -1711,6 +1756,11 @@ pub(crate) async fn join_server_invite(
         }
     }
 
+    if crate::spaces::group_is_full(&state.db, &invite.server_id).await {
+        let _ = tx.rollback().await;
+        return (StatusCode::CONFLICT, crate::spaces::GROUP_FULL_MESSAGE).into_response();
+    }
+
     let updated = match sqlx::query(
         "UPDATE server_invites
          SET uses = uses + 1
@@ -1780,7 +1830,7 @@ pub(crate) async fn join_server_link(
     let Some(attempt) = invite_attempt_reserve(&state, &auth_user) else {
         return (StatusCode::TOO_MANY_REQUESTS, "Слишком много неверных ссылок. Повторите через минуту.").into_response();
     };
-    let token = link_token(raw);
+    let token = link_token(raw).trim_start_matches('@').to_string();
     // Ищем только среди публичных: приватный сервер по ссылке не находится вовсе, и
     // ответ «приватный» больше не выдаёт, что такой id или своя ссылка существуют.
     // Сначала по сохранённой ссылке, потом по id — двумя запросами, без `OR`.
@@ -1792,10 +1842,12 @@ pub(crate) async fn join_server_link(
         .await;
     let lookup = match by_id {
         Ok(None) => {
-            sqlx::query_as::<_, ServerRecord>(&format!("{SELECT_PUBLIC}join_link IN (?, ?, ?) LIMIT 1"))
+            sqlx::query_as::<_, ServerRecord>(&format!("{SELECT_PUBLIC}join_link IN (?, ?, ?, ?, ?) LIMIT 1"))
                 .bind(raw)
                 .bind(format!("zali://server/{}", token))
                 .bind(server_link(&token))
+                .bind(channel_link(&token))
+                .bind(group_link(&token))
                 .fetch_optional(&state.db)
                 .await
         }
@@ -1809,6 +1861,16 @@ pub(crate) async fn join_server_link(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
+
+    let already_in = get_server_member_role(&state.db, &server.id, &auth_user)
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+    if !already_in && crate::spaces::group_is_full(&state.db, &server.id).await {
+        invite_attempt_release(&state, &auth_user, attempt);
+        return (StatusCode::CONFLICT, crate::spaces::GROUP_FULL_MESSAGE).into_response();
+    }
 
     if let Err(e) = ensure_server_member(&state.db, &server.id, &auth_user, "member").await {
         error!(

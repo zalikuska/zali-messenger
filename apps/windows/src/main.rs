@@ -77,6 +77,10 @@ fn ensure_single_instance_or_focus_existing() {
     if std::env::args().any(|arg| arg == native::START_MINIMIZED_ARG) {
         std::process::exit(0);
     }
+    // Запуск ссылкой: отдаём её первому экземпляру (он прочтёт её по событию ниже).
+    if let Some(link) = link_from_args() {
+        save_pending_link(&link);
+    }
     unsafe { AllowSetForegroundWindow(u32::MAX) };
     let event_name: Vec<u16> = OsStr::new(SHOW_EVENT_NAME).encode_wide().chain(Some(0)).collect();
     let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr()) };
@@ -205,6 +209,106 @@ fn register_windows_app_user_model_id() {
             error!("AUMID registration failed: RegSetValueExW status={}", status);
         }
         RegCloseKey(key);
+    }
+}
+
+/// Ссылки Zali из браузера: схема `zalimsg://` (c/@тег, server/<код>, profile/<имя>). Windows
+/// запускает `Zali.exe "zalimsg://…"`; второй экземпляр кладёт ссылку в файл и зовёт первый
+/// событием «покажи окно» (`ensure_single_instance_or_focus_existing`), тот отдаёт её веб-интерфейсу
+/// (`deep_links.js: openZaliLink`), который сам спрашивает подтверждение. Файл вместо
+/// общей памяти: одна короткая строка, живёт секунды, формат — только наша схема.
+const URL_SCHEME_PREFIX: &str = "zalimsg://";
+
+fn pending_link_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("zali-pending-link.txt")
+}
+
+fn link_from_args() -> Option<String> {
+    std::env::args().skip(1).find(|arg| arg.to_ascii_lowercase().starts_with(URL_SCHEME_PREFIX))
+}
+
+fn save_pending_link(link: &str) {
+    if link.len() > 512 || link.chars().any(char::is_control) {
+        return;
+    }
+    let _ = std::fs::write(pending_link_path(), link);
+}
+
+/// Прочитать и удалить ожидающую ссылку; чужое содержимое файла отбрасывается.
+fn take_pending_link() -> Option<String> {
+    let path = pending_link_path();
+    let text = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let link = text.trim().to_string();
+    (link.to_ascii_lowercase().starts_with(URL_SCHEME_PREFIX) && link.len() <= 512).then_some(link)
+}
+
+/// Отдать ссылку странице: она сама ждёт интерфейс и вход, как на macOS и Android.
+fn dispatch_pending_link(webview: &wry::WebView) {
+    let Some(link) = take_pending_link() else { return };
+    let Ok(literal) = serde_json::to_string(&link) else { return };
+    let script = format!(
+        "(function go(n){{var ui=window.__ZALI_INTERFACE;if(ui&&ui.openZaliLink){{ui.openZaliLink({literal});}}else if(n<60){{setTimeout(function(){{go(n+1)}},250);}}}})(0);"
+    );
+    if let Err(error) = webview.evaluate_script(&script) {
+        error!("open link script failed: {}", error);
+    }
+}
+
+/// Регистрирует `zalimsg://` для текущего пользователя (HKCU, права не нужны): без этого
+/// браузер не знает, чем открыть ссылку. Переписывается на каждом запуске — путь к exe мог смениться.
+#[cfg(target_os = "windows")]
+fn register_url_scheme() {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(Some(0)).collect()
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let command = format!("\"{}\" \"%1\"", exe.display());
+    // (подраздел, имя значения; None — значение по умолчанию, данные)
+    let entries: [(&str, Option<&str>, String); 3] = [
+        ("Software\\Classes\\zalimsg", None, "URL:Zali Messenger".to_string()),
+        ("Software\\Classes\\zalimsg", Some("URL Protocol"), String::new()),
+        ("Software\\Classes\\zalimsg\\shell\\open\\command", None, command),
+    ];
+    for (subkey, name, data) in entries {
+        let subkey_w = wide(subkey);
+        let name_w = name.map(wide);
+        let data_w = wide(&data);
+        let mut key: HKEY = std::ptr::null_mut();
+        unsafe {
+            let status = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut key,
+                std::ptr::null_mut(),
+            );
+            if status != ERROR_SUCCESS {
+                error!("URL scheme registration failed: RegCreateKeyExW {} status={}", subkey, status);
+                return;
+            }
+            let status = RegSetValueExW(
+                key,
+                name_w.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
+                0,
+                REG_SZ,
+                data_w.as_ptr() as *const u8,
+                (data_w.len() * std::mem::size_of::<u16>()) as u32,
+            );
+            if status != ERROR_SUCCESS {
+                error!("URL scheme registration failed: RegSetValueExW {} status={}", subkey, status);
+            }
+            RegCloseKey(key);
+        }
     }
 }
 
@@ -731,6 +835,10 @@ fn main() -> wry::Result<()> {
     // checkbox used to be the only thing that ever wrote it.
     #[cfg(target_os = "windows")]
     native::register_autostart_on_launch();
+    #[cfg(target_os = "windows")]
+    register_url_scheme();
+    // Первый запуск ссылкой: страница ещё не загружена, ссылку отдадим после старта.
+    let launched_with_link = link_from_args().map(|link| save_pending_link(&link)).is_some();
     // Set by that autostart entry so a login-triggered launch doesn't flash a window
     // before dropping to tray.
     let start_minimized = std::env::args().any(|arg| arg == native::START_MINIMIZED_ARG);
@@ -959,6 +1067,14 @@ fn main() -> wry::Result<()> {
     };
 
     let webview = webview_builder.build()?;
+    if launched_with_link {
+        // Дать странице подняться; `TrayShow` заодно покажет окно и отдаст ссылку.
+        let proxy_for_link = proxy.clone();
+        let _ = std::thread::Builder::new().name("zali-open-link".into()).spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2500));
+            let _ = proxy_for_link.send_event(AppEvent::TrayShow);
+        });
+    }
 
     // Window focus (window.set_focus()) and WebView2's own child-HWND focus are
     // tracked separately on Windows — the OS window can be active while the
@@ -1054,6 +1170,7 @@ fn main() -> wry::Result<()> {
                 window.set_visible(true);
                 window.set_focus();
                 webview.focus();
+                dispatch_pending_link(&webview);
             }
             Event::UserEvent(AppEvent::SetWindowBackground((r, g, b))) => {
                 let _ = webview.set_background_color((r, g, b, 255));

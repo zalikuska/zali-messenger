@@ -3,6 +3,7 @@
 //
 // Один формат на все случаи:
 //   https://msg.zalikus.org/server/<код приглашения или id публичного сервера>
+//   https://msg.zalikus.org/g/<адрес группы или /c/@<адрес публичной группы или канала>
 //   https://msg.zalikus.org/profile/<имя пользователя>
 // Раньше жили `zali://server/<id>` и `zali://invite/<код>` — они по-прежнему
 // принимаются, но показывать и копировать мы больше их не будем.
@@ -51,14 +52,16 @@ ZaliMixin(ZaliInterface, class {
             }
             return false;
         });
-        if (!stripped) rest = rest.replace(/^zali:\/\/(?:localhost\/)?/i, '').replace(/^\/+/, '');
-        const match = rest.match(/^(server|invite|profile)\/([^\s?#\/]+)\/?(?:[?#].*)?$/i);
+        if (!stripped) rest = rest.replace(/^(?:zalimsg|zali):\/\/(?:localhost\/)?/i, '').replace(/^\/+/, '');
+        const match = rest.match(/^(server|invite|c|g|profile)\/([^\s?#\/]+)\/?(?:[?#].*)?$/i);
         if (!match) return null;
         let token = match[2];
         try { token = decodeURIComponent(token); } catch (e) { /* оставляем как есть */ }
         token = token.trim();
+        if (match[1].toLowerCase() === 'c' || match[1].toLowerCase() === 'g') token = token.replace(/^@/, '');
         if (!token || token.length > 128) return null;
-        return { kind: match[1].toLowerCase() === 'profile' ? 'profile' : 'server', token };
+        const via = match[1].toLowerCase();
+        return { kind: via === 'profile' ? 'profile' : 'server', token, via };
     }
 
     /** Ссылка, с которой открыли страницу (msg.zalikus.org/server/…): запоминаем и чистим адрес. */
@@ -73,8 +76,43 @@ ZaliMixin(ZaliInterface, class {
             parsed = this.parseZaliLink(`${location.origin}/${rel}`);
             if (!parsed) return;
             sessionStorage.setItem(ZALI_PENDING_LINK_KEY, JSON.stringify(parsed));
+            // Ссылку открыли в браузере: если приложение установлено, предлагаем открыть её там.
+            if (!this.hasNativeBridge?.()) setTimeout(() => { void this.offerOpenInApp(parsed); }, 900);
             history.replaceState(null, '', `${base}${location.search || ''}`);
         } catch (e) { /* без sessionStorage/history ссылка просто не откроется сама */ }
+    }
+
+    /** Адрес для приложения: `zalimsg://c/@тег`, `zalimsg://server/<код>`, `zalimsg://profile/<имя>` (регистрируют macOS, Windows, Android). */
+    appLinkFor(parsed) {
+        const token = encodeURIComponent(String(parsed?.token || ''));
+        if (parsed?.kind === 'profile') return `zalimsg://profile/${token}`;
+        if (parsed?.via === 'c') return `zalimsg://c/@${token}`;
+        if (parsed?.via === 'g') return `zalimsg://g/${token}`;
+        return `zalimsg://${parsed?.via === 'invite' ? 'invite' : 'server'}/${token}`;
+    }
+
+    /**
+     * Страницу открыли по ссылке в браузере — спросить, открыть ли её в приложении.
+     * Браузер не говорит, установлено ли оно: без приложения переход по схеме ничего не
+     * делает, и человек остаётся на странице (вход продолжается здесь).
+     */
+    async offerOpenInApp(parsed) {
+        const key = 'zali_open_app_offered';
+        try {
+            if (sessionStorage.getItem(key)) return;
+            sessionStorage.setItem(key, '1');
+        } catch (e) { /* без хранилища спросим один раз за загрузку */ }
+        const ok = await this.confirmAction({
+            title: 'Открыть в приложении Zali?',
+            message: 'Если приложение установлено, ссылка откроется в нём.',
+            confirmLabel: 'Открыть',
+            cancelLabel: 'Остаться здесь',
+            danger: false,
+        });
+        if (!ok) return;
+        // Ссылку отработает приложение: здесь её не повторяем после входа.
+        this.takePendingLink();
+        location.href = this.appLinkFor(parsed);
     }
 
     takePendingLink() {

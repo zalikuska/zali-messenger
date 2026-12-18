@@ -126,7 +126,12 @@ ZaliMixin(ZaliInterface, class {
         if (storedServer && servers.some(s => s.id === storedServer)) {
             this.S.activeServer = storedServer;
         } else if (!this.S.activeServer || !servers.some(s => s.id === this.S.activeServer)) {
-            this.S.activeServer = servers[0].id;
+            // По умолчанию — настоящий сервер: группы и каналы живут во вкладке «Чаты» (spaces.js).
+            this.S.activeServer = servers.find(s => !s.space)?.id || null;
+        }
+        if (!this.S.activeServer) {
+            this.S.activeChannel = null;
+            return;
         }
 
         const server = this.currentServer();
@@ -136,6 +141,10 @@ ZaliMixin(ZaliInterface, class {
                 this.S.activeChannel = storedChannel;
             } else if (!this.S.activeChannel || !(server.channels || []).some(ch => ch.id === this.S.activeChannel)) {
                 this.S.activeChannel = server.channels?.[0]?.id || null;
+            }
+            // Канал комментариев без выбранного поста — не место для старта: открываем ленту постов (spaces.js).
+            if (server.space?.kind === 'channel' && this.S.activeChannel === server.space.commentChannelId && !this.S.spaceThread) {
+                this.S.activeChannel = server.space.postChannelId || this.S.activeChannel;
             }
         }
     }
@@ -686,7 +695,7 @@ ZaliMixin(ZaliInterface, class {
         const channel = this.currentChannel();
         const isServers = this.S.navMode === 'servers';
 
-        if (chatHdr) chatHdr.classList.toggle('server-mode', isServers);
+        if (chatHdr) chatHdr.classList.toggle('server-mode', this.uiNavMode() === 'servers');
         // Servers are the rail of avatars; it hides itself outside servers mode.
         this.renderServerRails();
         if (chatCallBtn) {
@@ -699,6 +708,11 @@ ZaliMixin(ZaliInterface, class {
         // сервера (ПКМ / долгое нажатие) — теперь у них есть и видимая кнопка.
         const serverMenuBtn = document.getElementById('serverMenuBtn');
         if (serverMenuBtn) serverMenuBtn.hidden = !(isServers && server);
+        if (serverMenuBtn && server) {
+            const label = server.space ? (server.space.kind === 'channel' ? 'Управление каналом' : 'Управление группой') : 'Управление сервером: казна, настройки, участники';
+            serverMenuBtn.title = label.split(':')[0];
+            serverMenuBtn.setAttribute('aria-label', label);
+        }
         // Точка «в сети» на аватарке шапки — только у лички (presence.js).
         this.updateChatHeaderPresence?.();
         if (!isServers) {
@@ -761,21 +775,33 @@ ZaliMixin(ZaliInterface, class {
         if (chatHdrName) {
             const isVoice = !!channel && this.isVoiceChannel(channel);
             const members = Number(server.memberCount || 0);
+            const isSpace = !!server.space;
+            const memberWords = server.space?.kind === 'channel' ? ['подписчик', 'подписчика', 'подписчиков'] : ['участник', 'участника', 'участников'];
             const countText = isVoice
                 ? 'Голосовой канал'
-                : (members > 0 ? `${members} ${this.ruPlural(members, 'участник', 'участника', 'участников')}` : '');
-            const title = channel
+                : (members > 0 ? `${members} ${this.ruPlural(members, ...memberWords)}` : '');
+            const title = isSpace
+                ? `<span class="chat-hdr-channel-icon space-hdr-glyph" aria-hidden="true">${this.uiIcon(server.space.kind === 'channel' ? 'megaphone' : 'users')}</span><span>${this.esc(server.name)}</span>`
+                : channel
                 ? `${this.channelKindIcon(channel.kind, 'chat-hdr-channel-icon')}<span>${this.esc(channel.name)}</span>`
                 : `${this.esc(server.name)}${this.badgeHTML('server', server.id)}`;
             this.setHTMLIfChanged(chatHdrName, `<span class="chat-hdr-title">${title}</span>${countText ? `<span class="chat-hdr-count">${this.esc(countText)}</span>` : ''}`);
         }
         const chatHdrSub = document.getElementById('chatHdrSub');
         if (chatHdrSub) {
-            const sub = channel
-                ? `${server.name}${channel.topic ? ` · ${channel.topic}` : ''}`
-                : (server.description || 'Сервер');
+            const sub = server.space
+                ? (server.space.commentChannelId && channel?.id === server.space.commentChannelId ? 'Комментарии' : (server.description || ''))
+                : (channel
+                    ? `${server.name}${channel.topic ? ` · ${channel.topic}` : ''}`
+                    : (server.description || 'Сервер'));
+            if (server.space && this.activeSpaceThread?.()) {
+                const html = '<button type="button" class="space-thread-back" data-space-thread-close>← К постам</button>';
+                if (chatHdrSub.__badgeHtml !== html) chatHdrSub.innerHTML = html;
+                chatHdrSub.__badgeHtml = html;
+                return;
+            }
             // С галочкой сервера строка — разметка (название + значок), иначе обычный текст.
-            const subBadge = channel ? this.badgeHTML('server', server.id) : '';
+            const subBadge = channel && !server.space ? this.badgeHTML('server', server.id) : '';
             if (subBadge) {
                 // Один <span>: .chat-hdr-sub — flex-колонка, и голая галочка встала бы отдельной строкой.
                 const html = `<span>${this.esc(server.name)}${subBadge}${channel.topic ? ` · ${this.esc(channel.topic)}` : ''}</span>`;
@@ -818,6 +844,7 @@ ZaliMixin(ZaliInterface, class {
         // running and follows the user as the strip at the top of the window
         // (renderVoiceCallStrip). Leaving is an explicit «Покинуть».
         this.cancelComposerContext();
+        if (this.S.spaceThread && next !== server.space?.commentChannelId) this.S.spaceThread = null;
         this.S.activeChannel = next;
         // Selecting the channel makes it visible again — clear whatever unread
         // counter it accrued while it wasn't the active one, mirroring switchChat's
@@ -855,6 +882,9 @@ ZaliMixin(ZaliInterface, class {
 
     setNavMode(mode, { persist = true, refresh = true } = {}) {
         const next = mode === 'servers' ? 'servers' : 'dm';
+        // Из открытой группы или канала на вкладку «Сервера»: выбор уходит на настоящий сервер.
+        const leavingSpace = next === 'servers' && this.inSpaceView();
+        if (leavingSpace) this.clearActiveServerSelection({ persist });
         this.S.activeConversationType = next;
         if (next === 'servers') {
             this.ensureServersState();
@@ -862,7 +892,7 @@ ZaliMixin(ZaliInterface, class {
         } else {
             this.clearActiveServerSelection({ persist });
         }
-        if (this.S.navMode === next) {
+        if (this.S.navMode === next && !leavingSpace) {
             this.updateNavModeButtons();
             if (next === 'dm') {
                 this.renderServerInterface();

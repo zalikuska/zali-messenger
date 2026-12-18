@@ -7,7 +7,12 @@ ZaliMixin(ZaliInterface, class {
     getCurrentMessages() {
         if (this.S.navMode === 'servers') {
             const key = this.currentServerChatKey();
-            return this.withoutBlockedMessages(this.S.serverChats[key] || []);
+            const thread = this.activeSpaceThread?.();
+            const list = this.S.serverChats[key] || [];
+            // Ветка комментариев под постом: только ответы на этот пост (spaces.js).
+            return this.withoutBlockedMessages(thread
+                ? list.filter(msg => this.normalizeReplyQuote(msg.reply)?.id === thread.postId)
+                : list);
         }
         return this.withoutBlockedMessages(this.S.chats[this.S.current] || []);
     }
@@ -351,7 +356,9 @@ ZaliMixin(ZaliInterface, class {
             }
         }
 
-        if (isServers && (!Array.isArray(msgs) || msgs.length === 0) && !this.S.loading) {
+        // В ветке комментариев пустой список — это «комментариев пока нет», а не непрогруженная история:
+        // восстановление из кеша тут возвращало «восстановлено» вечно, и лента не перерисовывалась вовсе.
+        if (isServers && (!Array.isArray(msgs) || msgs.length === 0) && !this.S.loading && !this.activeSpaceThread?.()) {
             const restored = this.ensureServerConversationLoaded(this.S.activeServer, this.S.activeChannel);
             if (restored) {
                 this.trace(`renderMessages rerender restored server key=${this.currentServerChatKey()}`);
@@ -398,8 +405,8 @@ ZaliMixin(ZaliInterface, class {
                 </div>`
                     : `<div class="empty-state">
                     <div class="empty-art" aria-hidden="true"></div>
-                    <div class="empty-ttl">Нет сообщений в канале</div>
-                    <div class="empty-sub">#${this.esc(channel.name)}</div>
+                    <div class="empty-ttl">${this.activeSpaceThread?.() ? 'Комментариев пока нет' : 'Нет сообщений в канале'}</div>
+                    <div class="empty-sub">${this.activeSpaceThread?.() ? 'Напишите первый' : `#${this.esc(channel.name)}`}</div>
                 </div>`);
                 return;
             }
@@ -513,11 +520,14 @@ ZaliMixin(ZaliInterface, class {
             const hoverTimeLabel = this.messageHoverTimeLabel(msg);
             const showInlineTime = item.groupPos === 'single' || item.groupPos === 'end';
             const inlineTimeLabel = this.messageInlineTimeLabel(msg);
-            const dir = isCall ? (isOut ? 'out' : 'in') : (isOut ? 'out' : 'in');
+            // Посты канала выходят от имени канала: у всех они «чужие» — одного цвета и с аватаркой канала,
+            // а не лаймовые у того администратора, который их написал (spaces.js).
+            const channelFeed = !!this.spacePostFeedServer?.();
+            const dir = (isOut && !channelFeed) ? 'out' : 'in';
             // «Все сообщения с одной стороны» (prefs.js, msgOneSide): свои встают в колонку
             // чужих, поэтому им тоже нужен аватар — иначе слева не оказывается «моего кружка».
             const oneSide = this.msgOneSide === true;
-            const hasAvatarSlot = !isOut || oneSide;
+            const hasAvatarSlot = !isOut || oneSide || channelFeed;
             const showAvatar = hasAvatarSlot && (item.groupPos === 'single' || item.groupPos === 'end');
             if (dateStr && dateStr !== lastDate) {
                 rows.push(`<div class="date-sep"><span>${this.esc(dateStr)}</span></div>`);
@@ -546,7 +556,7 @@ ZaliMixin(ZaliInterface, class {
             if (coinCard) {
                 let html = `<div class="msg ${dir} coin-card-msg group-${item.groupPos} ${isSending ? 'sending' : ''}"${messageId ? ` data-message-id="${this.esc(messageId)}"` : ''}>`;
                 if (showAvatar) {
-                    html += `<div class="msg-ava"${this.profileOpenAttrs(msg.sender)}>${this.renderAvatarHTML(msg.sender, 'avatar-img', msg.sender)}</div>`;
+                    html += this.messageAvatarBlock(msg);
                 } else if (hasAvatarSlot) {
                     html += `<div class="msg-ava msg-ava-spacer" aria-hidden="true"></div>`;
                 }
@@ -595,14 +605,14 @@ ZaliMixin(ZaliInterface, class {
                 const mediaHtml = attachments.map(att => this.renderAttachmentPreview(att)).join('');
                 let html = `<div class="msg ${dir} image-caption group-${item.groupPos} ${isSending ? 'sending' : ''}${isFailed ? ' failed' : ''} ${showInlineTime ? 'time-visible' : 'time-hidden'}"${messageId ? ` data-message-id="${this.esc(messageId)}"` : ''}>`;
                 if (showAvatar) {
-                    html += `<div class="msg-ava"${this.profileOpenAttrs(msg.sender)}>${this.renderAvatarHTML(msg.sender, 'avatar-img', msg.sender)}</div>`;
+                    html += this.messageAvatarBlock(msg);
                 } else if (hasAvatarSlot) {
                     html += `<div class="msg-ava msg-ava-spacer" aria-hidden="true"></div>`;
                 }
                 html += `<div class="bwrap image-caption-wrap">
                     ${senderLabelHtml}
                     <div class="image-caption-media">${mediaHtml}</div>
-                    <div class="bubble image-caption-text msg-time-anchor"${hoverTimeLabel ? ` title="${this.esc(hoverTimeLabel)}"` : ''}>${this.renderReplyQuote(msg) || ''}${this.renderMessageText(msg.text)}${inlineTimeLabel ? `<span class="msg-time" aria-hidden="true">${this.esc(inlineTimeLabel)}</span>` : ''}</div>
+                    <div class="bubble image-caption-text msg-time-anchor"${hoverTimeLabel ? ` title="${this.esc(hoverTimeLabel)}"` : ''}>${this.renderReplyQuote(msg) || ''}${this.renderMessageText(msg.text)}${this.spaceCommentsFooter?.(msg) || ''}${inlineTimeLabel ? `<span class="msg-time" aria-hidden="true">${this.esc(inlineTimeLabel)}</span>` : ''}</div>
                     ${this.renderMessageState(msg, isOut)}
                     ${this.renderMessageReactions(msg)}</div></div>`;
                 rows.push(html);
@@ -615,13 +625,13 @@ ZaliMixin(ZaliInterface, class {
 
             let html = `<div class="msg ${dir} ${isCall ? 'call-msg ' : ''}group-${item.groupPos} ${isSending ? 'sending' : ''}${isFailed ? ' failed' : ''} ${gifOnly ? 'gif-only' : ''}${stickerOnly ? ' sticker-only' : ''} ${showInlineTime ? 'time-visible' : 'time-hidden'}"${messageId ? ` data-message-id="${this.esc(messageId)}"` : ''}>`;
             if (showAvatar) {
-                html += `<div class="msg-ava"${this.profileOpenAttrs(msg.sender)}>${this.renderAvatarHTML(msg.sender, 'avatar-img', msg.sender)}</div>`;
+                html += this.messageAvatarBlock(msg);
             } else if (hasAvatarSlot) {
                 html += `<div class="msg-ava msg-ava-spacer" aria-hidden="true"></div>`;
             }
             html += `<div class="bwrap ${isCall ? 'call-wrap' : ''}">
                 ${senderLabelHtml}
-                ${`<div class="${bubbleClass}"${hoverTimeLabel ? ` title="${this.esc(hoverTimeLabel)}"` : ''}>${this.renderMessageBody(msg)}${inlineTimeLabel ? `<span class="msg-time" aria-hidden="true">${this.esc(inlineTimeLabel)}</span>` : ''}</div>`}
+                ${`<div class="${bubbleClass}"${hoverTimeLabel ? ` title="${this.esc(hoverTimeLabel)}"` : ''}>${this.renderMessageBody(msg)}${this.spaceCommentsFooter?.(msg) || ''}${inlineTimeLabel ? `<span class="msg-time" aria-hidden="true">${this.esc(inlineTimeLabel)}</span>` : ''}</div>`}
                 ${this.renderMessageState(msg, isOut)}
                 ${!isCall ? this.renderMessageReactions(msg) : ''}</div></div>`;
             rows.push(html);

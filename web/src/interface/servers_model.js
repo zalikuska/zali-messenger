@@ -47,14 +47,15 @@ ZaliMixin(ZaliInterface, class {
     updateSidebarModeLabel() {
         const label = document.querySelector('.nav-label');
         if (label) {
-            label.textContent = this.S.navMode === 'servers' ? 'Каналы' : 'Диалоги';
+            label.textContent = this.uiNavMode() === 'servers' ? 'Каналы' : 'Диалоги';
         }
     }
 
     updateNavModeButtons() {
         const dmBtn = document.getElementById('modeDmBtn');
         const serversBtn = document.getElementById('modeServersBtn');
-        const isServers = this.S.navMode === 'servers';
+        // Группа или канал открыты — это вкладка «Чаты», хотя внутри режим серверов (spaces.js).
+        const isServers = this.uiNavMode() === 'servers';
         if (dmBtn) {
             dmBtn.classList.toggle('active', !isServers);
             dmBtn.setAttribute('aria-pressed', String(!isServers));
@@ -63,9 +64,9 @@ ZaliMixin(ZaliInterface, class {
             serversBtn.classList.toggle('active', isServers);
             serversBtn.setAttribute('aria-pressed', String(isServers));
         }
-        document.body?.setAttribute('data-nav-mode', this.S.navMode);
+        document.body?.setAttribute('data-nav-mode', this.uiNavMode());
         const viewChat = document.getElementById('viewChat');
-        if (viewChat) viewChat.classList.toggle('server-mode', isServers);
+        if (viewChat) viewChat.classList.toggle('server-mode', this.S.navMode === 'servers');
         this.updateSidebarModeLabel();
         this.renderHubSegmentNav();
     }

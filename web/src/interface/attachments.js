@@ -619,6 +619,8 @@ ZaliMixin(ZaliInterface, class {
     }
 
     renderMessageText(text) {
+        // Посты канала — с разметкой Markdown (spaces.js: renderPostMarkdown).
+        if (this.spacePostFeedServer?.()) return this.renderPostMarkdown(text);
         const urls = this.extractUrls(text);
         if (!urls.length) {
             return this.esc(text).replace(/\n/g, '<br>');

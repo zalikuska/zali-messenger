@@ -126,7 +126,11 @@ ZaliMixin(ZaliInterface, class {
                 kind: 'server',
                 title: String(server?.name || 'Настройки сервера'),
                 caption: 'Настройки сервера',
-                items: this.serverModalSectionsForMode('edit').map(id => ({ id, label: labels[id][0], icon: labels[id][1] })),
+                items: this.serverModalSectionsForMode('edit').map(id => ({
+                    id,
+                    label: labels[id][0],
+                    icon: labels[id][1],
+                })),
                 active: this.serverModalActiveSection('edit'),
                 footer: { id: 'close-server', label: 'Закрыть настройки' },
             };

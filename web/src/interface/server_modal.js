@@ -41,6 +41,7 @@ ZaliMixin(ZaliInterface, class {
 
     serverModalSectionsForMode(mode = this.S.serverModal.mode) {
         if (mode === 'discover') return ['discover'];
+        // У группы и канала нет каналов и ролей сервера (spaces.js) — только обзор и участники.
         if (mode === 'edit') return ['overview', 'channels', 'roles', 'members'];
         return ['overview', 'channels', 'roles', 'members'];
     }
@@ -834,6 +835,10 @@ ZaliMixin(ZaliInterface, class {
         const server = sid ? (this.S.servers || []).find(item => item.id === sid) : null;
         if (nextMode === 'edit' && (!server || !this.canManageServer(server))) {
             return;
+        }
+        // Группа и канал управляются своим окном (space_admin.js), а не окном сервера.
+        if (nextMode === 'edit' && server.space) {
+            return this.openSpaceAdmin(server.id, String(section || '') !== 'members' ? 'main' : (server.space.kind === 'channel' ? 'admins' : 'members'));
         }
         const selectedChannelId = nextMode === 'edit'
             ? ((this.S.activeServer === sid ? this.S.activeChannel : null) || server?.channels?.[0]?.id || null)

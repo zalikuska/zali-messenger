@@ -125,6 +125,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNoti
         coordinator?.webView?.evaluateJavaScript(script, completionHandler: nil)
     }
 
+    // Ссылка из браузера (`zalimsg://c/@тег`, `…/server/<код>`, `…/profile/<имя>`): схема
+    // объявлена в Info.plist (scripts/build_app.sh). Разбирает и подтверждает её веб
+    // (openZaliLink в deep_links.js): вступление всё равно спрашивает «Вступить?».
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls where url.scheme?.lowercased() == "zalimsg" {
+            showMainWindow()
+            openAppLink(url.absoluteString)
+        }
+    }
+
+    /// Веб может быть ещё не загружен (запуск ссылкой): ждём вебвью, затем страница сама
+    /// ждёт `__ZALI_INTERFACE`, как и Android (openConversationFromNotification).
+    private func openAppLink(_ link: String, attempt: Int = 0) {
+        guard let webView = coordinator?.webView else {
+            if attempt < 40 { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.openAppLink(link, attempt: attempt + 1) } }
+            return
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: [link]), let literal = String(data: data, encoding: .utf8) else { return }
+        let script = "(function go(n){var ui=window.__ZALI_INTERFACE;if(ui&&ui.openZaliLink){ui.openZaliLink(\(literal)[0]);}else if(n<60){setTimeout(function(){go(n+1)},250);}})(0);"
+        webView.evaluateJavaScript(script, completionHandler: nil)
+    }
+
     // Closing the window does not quit. Whether an incoming message deserves a
     // notification is decided inside the WebView (receiveMessage → SHOW_NOTIFICATION),
     // so an app that exits on the red button stopped notifying the moment the user did

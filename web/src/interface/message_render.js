@@ -534,9 +534,18 @@ ZaliMixin(ZaliInterface, class {
         return true;
     }
 
+    /** Аватарка слева от сообщения; в постах канала — аватарка канала, а не автора (spaces.js). */
+    messageAvatarBlock(msg) {
+        const anon = this.spacePostFeedServer?.();
+        if (anon) return `<div class="msg-ava" data-space-profile="${this.esc(anon.id)}" role="button">${this.renderServerAvatarHTML(anon, 'avatar-img')}</div>`;
+        return `<div class="msg-ava"${this.profileOpenAttrs(msg.sender)}>${this.renderAvatarHTML(msg.sender, 'avatar-img', msg.sender)}</div>`;
+    }
+
     renderMessageSenderLabel(msg) {
         const sender = String(msg?.sender || '').trim();
         if (!sender) return '';
+        const anon = this.spacePostFeedServer?.();
+        if (anon) return `<button type="button" class="msg-sender" data-space-profile="${this.esc(anon.id)}">${this.esc(anon.name || 'Канал')}</button>`;
         const label = this.messageSenderLabel(sender);
         const title = label === sender ? `Профиль: ${sender}` : `${label} (@${sender})`;
         return `<button type="button" class="msg-sender" data-profile-open="${this.esc(sender)}" title="${this.esc(title)}">${this.esc(label)}${this.badgeHTML('user', sender)}</button>`;

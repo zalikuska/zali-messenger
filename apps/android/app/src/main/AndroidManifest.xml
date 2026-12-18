@@ -73,6 +73,24 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Ссылки Zali из браузера и других приложений: zalimsg://c/@тег и
+                 https://msg.zalikus.org/{c,server,profile}/… Без проверки домена (assetlinks)
+                 система спросит, чем открыть; разбирает и подтверждает ссылку веб. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="zalimsg" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="msg.zalikus.org" android:pathPrefix="/c/" />
+                <data android:scheme="https" android:host="msg.zalikus.org" android:pathPrefix="/g/" />
+                <data android:scheme="https" android:host="msg.zalikus.org" android:pathPrefix="/server/" />
+                <data android:scheme="https" android:host="msg.zalikus.org" android:pathPrefix="/profile/" />
+            </intent-filter>
         </activity>
 
         <!-- Hosts the MediaProjection/VirtualDisplay capture loop for screen

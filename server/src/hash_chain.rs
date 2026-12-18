@@ -739,6 +739,20 @@ pub(crate) struct ChainQuery {
 /// themselves — the chain reveals message *counts and timings*, which is not
 /// something to hand to a non-participant.
 async fn can_view_chain(state: &Arc<AppState>, scope: &str, user: &str) -> bool {
+    // Посты канала анонимны: в записях цепочки есть автор (`actor`, он входит в хеш и убрать его нельзя),
+    // поэтому цепочку постов видят только те, кто управляет каналом (spaces.rs).
+    if let ["server", server_id, channel_id] = scope.split(':').collect::<Vec<_>>().as_slice() {
+        if crate::spaces::is_anonymous_post_channel(&state.db, server_id, channel_id).await {
+            return crate::servers::can_manage_server(&state.db, server_id, user)
+                .await
+                .unwrap_or(false);
+        }
+    }
+    can_read_scope(state, scope, user).await
+}
+
+/// Может ли `user` читать саму переписку (а не её цепочку): стороны ЛС или тот, кому виден канал.
+async fn can_read_scope(state: &Arc<AppState>, scope: &str, user: &str) -> bool {
     let parts: Vec<&str> = scope.split(':').collect();
     match parts.as_slice() {
         ["dm", a, b] => *a == user || *b == user,
@@ -779,7 +793,7 @@ async fn can_see_deletion(state: &Arc<AppState>, scope: &str, user: &str) -> boo
     let parts: Vec<&str> = scope.split(':').collect();
     match parts.as_slice() {
         ["dm", a, b] => a.eq_ignore_ascii_case(user) || b.eq_ignore_ascii_case(user),
-        _ => can_view_chain(state, scope, user).await,
+        _ => can_read_scope(state, scope, user).await,
     }
 }
 

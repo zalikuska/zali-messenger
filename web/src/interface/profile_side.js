@@ -517,6 +517,8 @@ ZaliMixin(ZaliInterface, class {
     }
 
     renderProfileSideBody(state) {
+        // Профиль группы или канала — та же колонка, свои секции (spaces.js).
+        if (state.spaceId) return this.renderSpaceProfileBody(state);
         const login = state.username;
         const data = state.data;
         const isSelf = !!data?.isSelf || login.toLowerCase() === String(this.myName?.() || '').toLowerCase();
@@ -647,6 +649,7 @@ ZaliMixin(ZaliInterface, class {
     }
 
     handleProfileSideAction(action, element) {
+        if (String(action || '').startsWith('sp-')) { this.handleSpaceProfileAction(action, element); return; }
         const state = this.profileSideState();
         switch (action) {
             case 'close': this.closeProfileSide(); break;

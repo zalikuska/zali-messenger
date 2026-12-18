@@ -1,0 +1,655 @@
+// --- ZaliInterface: Группы и каналы «как в Telegram». ---
+// Часть класса ZaliInterface (см. web/src/interface.js). Сервер держит их как сервер с
+// одним-двумя каналами (server/src/spaces.rs), а ответ сервера несёт `space`
+// ({kind, handle, postChannelId, commentChannelId}). Здесь — то, что делает их отдельной
+// сущностью в списке чатов: строки среди диалогов, окно создания, правило «в канале пишут
+// только админы». Лента серверов группы и каналы не показывает (server_rail.js).
+ZaliMixin(ZaliInterface, class {
+
+    /** Открыта группа или канал: внутри режим серверов, но для человека это вкладка «Чаты». */
+    inSpaceView() {
+        return this.S.navMode === 'servers' && !!this.currentServer()?.space;
+    }
+
+    /** Режим, который видит человек: настоящие «Сервера» или «Чаты» (диалоги, группы, каналы). */
+    uiNavMode() {
+        return this.S.navMode === 'servers' && !this.inSpaceView() ? 'servers' : 'dm';
+    }
+
+    /** Непрочитанное по каналам, разложенное: группы/каналы (вкладка «Чаты») и настоящие серверы. */
+    spaceUnreadSplit() {
+        const ids = (this.S.servers || []).filter(s => s?.space).map(s => `${s.id}:`);
+        let spaces = 0;
+        let servers = 0;
+        for (const [key, value] of Object.entries(this.S.channelUnread || {})) {
+            const n = Number(value || 0);
+            if (ids.some(prefix => key.startsWith(prefix))) spaces += n;
+            else servers += n;
+        }
+        return { spaces, servers };
+    }
+
+    /**
+     * Подпись автора в посте канала — не логин, а общая «@channel»: так её подставляет и сервер, и клиент
+     * внутри архива (иначе подписчик с ключом канала прочёл бы имя автора из самого архива).
+     */
+    static get SPACE_ANON_SENDER() { return '@channel'; }
+
+    /** Автор, которого кладём внутрь архива: в постах канала — «@channel», везде в остальном — свой логин. */
+    spacePackSender(serverId, channelId, fallback) {
+        const space = (this.S.servers || []).find(s => s.id === serverId)?.space;
+        return space?.kind === 'channel' && channelId && channelId === space.postChannelId
+            ? ZaliInterface.SPACE_ANON_SENDER
+            : fallback;
+    }
+
+    /**
+     * Сервер, если открыта лента постов канала, иначе null. В ней посты выходят от имени канала (подпись и
+     * аватарка канала, один цвет у всех, Markdown). Зовётся на каждое сообщение при отрисовке — ответ
+     * запоминается, пока не сменились сервер, канал или список серверов.
+     */
+    spacePostFeedServer() {
+        const servers = this.S.servers;
+        const sid = this.S.activeServer;
+        const cid = this.S.activeChannel;
+        const memo = this._spaceFeedMemo;
+        if (memo && memo.servers === servers && memo.sid === sid && memo.cid === cid) return memo.value;
+        const server = this.currentServer?.();
+        const space = server?.space;
+        const value = space?.kind === 'channel' && cid === space.postChannelId ? server : null;
+        this._spaceFeedMemo = { servers, sid, cid, value };
+        return value;
+    }
+
+    // ---- Профиль группы и канала: колонка справа, как у человека (profile_side.js) ----
+
+    async openSpaceProfile(serverId) {
+        const server = (this.S.servers || []).find(s => s.id === serverId && s.space);
+        if (!server) return;
+        this.setProfileSideState({
+            ...ZaliInterface.emptyProfileSideState,
+            open: true,
+            spaceId: server.id,
+            members: [],
+            copied: false,
+        });
+        try {
+            const members = await this.loadServerMembers(server.id);
+            if (this.profileSideState().spaceId === server.id) this.setProfileSideState({ members });
+        } catch (e) {
+            // Список участников видят не все — профиль без него остаётся полным.
+        }
+    }
+
+    renderSpaceProfileBody(state) {
+        const server = (this.S.servers || []).find(s => s.id === state.spaceId);
+        if (!server?.space) return '<p class="ps-empty">Не найдено</p>';
+        const isChannel = server.space.kind === 'channel';
+        const canManage = !!server.canManage;
+        const handle = server.space.handle ? `@${server.space.handle}` : '';
+        const link = server.joinLink || '';
+        const actions = canManage ? '<button class="ps-btn ps-btn-main" type="button" data-ps-action="sp-edit">Редактировать</button>' : '';
+        const hero = `<div class="ps-cover">
+                <button class="ps-close" type="button" data-ps-action="close" title="Закрыть" aria-label="Закрыть профиль">×</button>
+            </div>
+            <div class="ps-hero">
+                <div class="ps-ava">${this.renderServerAvatarHTML(server, 'avatar-img')}</div>
+                <div class="ps-name">${this.esc(server.name || 'Без названия')}</div>
+                ${handle && link ? `<button class="ps-login" type="button" data-ps-action="sp-copy-link" title="Скопировать ссылку">${state.copied ? 'Ссылка скопирована' : this.esc(handle)}</button>` : (handle ? `<div class="ps-login">${this.esc(handle)}</div>` : '')}
+                <div class="ps-status">${this.esc(this.spaceSummary(server))}</div>
+                ${actions ? `<div class="ps-hero-actions">${actions}</div>` : ''}
+            </div>`;
+        const about = String(server.description || '').trim();
+        const cards = [];
+        if (about) cards.push(`<section class="ps-card"><h3 class="ps-title">${isChannel ? 'О канале' : 'О группе'}</h3><p class="ps-bio">${this.esc(about)}</p></section>`);
+        const members = Array.isArray(state.members) ? state.members : [];
+        if (isChannel) {
+            // Администраторы канала анонимны: подписчику имена не показываем, управляющему — только число
+            // и вход в настройки, где их назначают.
+            const staff = members.filter(m => ['owner', 'admin'].includes(this.normalizeMemberRole(m.role)));
+            if (canManage && staff.length) {
+                cards.push(`<section class="ps-card"><h3 class="ps-title">Администраторы</h3><p class="ps-bio">${staff.length} ${this.ruPlural(staff.length, 'администратор', 'администратора', 'администраторов')}. Подписчики их не видят: посты выходят от имени канала.</p><button class="ps-link-btn" type="button" data-ps-action="sp-members">Назначить администраторов</button></section>`);
+            }
+        } else {
+            // В группе не больше 25 участников — показываем всех.
+            if (members.length) {
+                const rows = members.map(m => {
+                    const name = String(m.username || m.name || '').trim();
+                    return `<div class="ps-row">
+                    <span class="ps-member-ava">${this.renderAvatarHTML(name, 'avatar-img', name)}</span>
+                    <span class="ps-row-body"><span class="ps-value">${this.esc(this.messageSenderLabel(name))}</span><span class="ps-hint">${this.esc(this.roleLabel(m.role))}</span></span>
+                </div>`;
+                }).join('');
+                const more = canManage ? '<button class="ps-link-btn" type="button" data-ps-action="sp-members">Управлять участниками</button>' : '';
+                cards.push(`<section class="ps-card"><h3 class="ps-title">Участники</h3>${rows}${more}</section>`);
+            }
+        }
+        return `<div class="ps-scroll">${hero}<div class="ps-content">${cards.join('')}</div></div>`;
+    }
+
+    handleSpaceProfileAction(action) {
+        const state = this.profileSideState();
+        const server = (this.S.servers || []).find(s => s.id === state.spaceId);
+        if (!server) return;
+        if (action === 'sp-edit') this.openSpaceAdmin(server.id, 'main');
+        else if (action === 'sp-members') this.openSpaceAdmin(server.id, server.space.kind === 'channel' ? 'admins' : 'members');
+        else if (action === 'sp-copy-link' && server.joinLink) {
+            Promise.resolve(navigator.clipboard?.writeText(server.joinLink)).then(() => {
+                this.setProfileSideState({ copied: true });
+                setTimeout(() => { if (this.profileSideState().copied) this.setProfileSideState({ copied: false }); }, 1400);
+            }).catch(() => {});
+        }
+    }
+
+    // ---- Markdown в постах канала (включён в ленте постов — spacePostFeedServer) ----
+
+    /**
+     * Подмножество Markdown для поста: **жирный**, *курсив*, ~~зачёркнутый~~, `код`, блок ```код```,
+     * [текст](https://адрес), «> цитата», «# заголовок», «- пункт». Весь текст сначала экранируется,
+     * разметка строится поверх — HTML из поста попасть в страницу не может; ссылки только http(s).
+     */
+    renderPostMarkdown(text) {
+        const keep = [];
+        const hold = (html) => `\u0000${keep.push(html) - 1}\u0000`;
+        let src = String(text ?? '');
+        // Блоки кода и строчный код — до всего остального: внутри них разметка не работает.
+        src = src.replace(/```[^\n`]*\n?([\s\S]*?)```/g, (_, code) => hold(`<pre class="md-pre"><code>${this.esc(code.replace(/\n$/, ''))}</code></pre>`));
+        src = src.replace(/`([^`\n]+)`/g, (_, code) => hold(`<code class="md-code">${this.esc(code)}</code>`));
+        // Ссылки [текст](адрес): адрес — только http(s).
+        src = src.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/gi, (_, label, url) =>
+            hold(`<a href="${this.esc(url)}" target="_blank" rel="noopener noreferrer">${this.esc(label)}</a>`));
+        src = this.esc(src);
+        // Голые адреса.
+        src = src.replace(/https?:\/\/[^\s<>()"\u0000]+/gi, (match) => {
+            const raw = match.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"');
+            return hold(`<a href="${this.esc(raw)}" target="_blank" rel="noopener noreferrer">${match}</a>`);
+        });
+        const inline = (line) => line
+            .replace(/\*\*(?=\S)([^\n]*?\S)\*\*/g, '<strong>$1</strong>')
+            .replace(/~~(?=\S)([^\n]*?\S)~~/g, '<s>$1</s>')
+            .replace(/(^|[\s(])\*(?=\S)([^*\n]*?\S)\*(?=$|[\s).,!?:;])/g, '$1<em>$2</em>')
+            .replace(/(^|[\s(])_(?=\S)([^_\n]*?\S)_(?=$|[\s).,!?:;])/g, '$1<em>$2</em>');
+        // Блоки по строкам: цитата, заголовок, список — остальное склеивается через <br>.
+        const out = [];
+        let quote = [];
+        let list = [];
+        const flush = () => {
+            if (quote.length) out.push(`<blockquote class="md-quote">${quote.join('<br>')}</blockquote>`);
+            if (list.length) out.push(`<ul class="md-list">${list.map(item => `<li>${item}</li>`).join('')}</ul>`);
+            quote = [];
+            list = [];
+        };
+        let prevText = false;
+        for (const line of src.split('\n')) {
+            let m;
+            if ((m = line.match(/^&gt;\s?(.*)$/))) {
+                if (list.length) flush();
+                quote.push(inline(m[1]));
+                prevText = false;
+            } else if ((m = line.match(/^[-*•]\s+(.*)$/))) {
+                if (quote.length) flush();
+                list.push(inline(m[1]));
+                prevText = false;
+            } else if ((m = line.match(/^#{1,3}\s+(.*)$/))) {
+                flush();
+                out.push(`<strong class="md-h">${inline(m[1])}</strong>`);
+                prevText = false;
+            } else {
+                flush();
+                if (prevText) out.push('<br>');
+                out.push(inline(line));
+                prevText = true;
+            }
+        }
+        flush();
+        return out.join('').replace(/\u0000(\d+)\u0000/g, (_, i) => keep[Number(i)] ?? '');
+    }
+
+    // ---- Комментарии под постом (как в Telegram) ----
+    // Комментарий — обычное сообщение в канале «Комментарии» с цитатой-ответом на пост
+    // (reply.id = id поста): сервер связи не знает, группирует клиент. Под постом —
+    // кнопка «N комментариев»; она открывает ветку: тот же канал, но только ответы на этот пост,
+    // а поле ввода сразу отвечает на пост.
+
+    /** Канал-пост и канал-комментарии открытого канала, либо null. */
+    spaceThreadInfo() {
+        const server = this.currentServer();
+        const space = server?.space;
+        if (!space || space.kind !== 'channel' || !space.commentChannelId) return null;
+        return { server, space };
+    }
+
+    /** Комментарии канала, сгруппированные по посту. Строится один раз на список, а не на каждый пост. */
+    spaceCommentIndex(server) {
+        const list = this.S.serverChats?.[`${server.id}:${server.space.commentChannelId}`] || [];
+        const memo = this._spaceCommentMemo;
+        if (memo && memo.list === list && memo.size === list.length && memo.last === list[list.length - 1]) return memo.map;
+        const map = new Map();
+        for (const msg of list) {
+            const id = this.normalizeReplyQuote(msg.reply)?.id;
+            if (!id) continue;
+            if (!map.has(id)) map.set(id, []);
+            map.get(id).push(msg);
+        }
+        this._spaceCommentMemo = { list, size: list.length, last: list[list.length - 1], map };
+        return map;
+    }
+
+    spaceCommentsOf(server, postId) {
+        const id = String(postId || '').trim();
+        return id ? (this.spaceCommentIndex(server).get(id) || []) : [];
+    }
+
+    /**
+     * Строка комментариев внутри пузыря поста, как в Telegram: аватарки комментаторов,
+     * «N комментариев», стрелка. Пустая вне ленты постов канала с комментариями.
+     */
+    spaceCommentsFooter(msg) {
+        const server = this.spacePostFeedServer();
+        const postId = String(msg?.id || '').trim();
+        if (!server?.space.commentChannelId || !postId) return '';
+        const comments = this.spaceCommentsOf(server, postId);
+        const count = comments.length;
+        const senders = [...new Set(comments.map(c => String(c.sender || '').trim()).filter(Boolean))].slice(-3);
+        const faces = senders.map(name => `<span class="space-comments-ava">${this.renderAvatarHTML(name, 'avatar-img', name)}</span>`).join('');
+        const label = count > 0
+            ? `${count} ${this.ruPlural(count, 'комментарий', 'комментария', 'комментариев')}`
+            : 'Оставить комментарий';
+        return `<span class="space-comments" role="button" tabindex="0" data-space-comments="${this.esc(postId)}"><span class="space-comments-faces">${faces}</span><span class="space-comments-label">${this.esc(label)}</span><span class="space-comments-arrow" aria-hidden="true">›</span></span>`;
+    }
+
+    openSpaceThread(postId) {
+        const info = this.spaceThreadInfo();
+        const found = info ? this.findMessageById(postId) : null;
+        const quote = found ? this.buildReplyQuote(found.msg) : null;
+        if (!quote) return;
+        this.slideSpaceMessages('forward', () => {
+            this.S.spaceThread = { serverId: info.server.id, postId: quote.id, quote };
+            this.setActiveChannel(info.space.commentChannelId);
+            this.armSpaceThreadReply();
+            this.scheduleRenderMessages();
+        });
+    }
+
+    closeSpaceThread() {
+        const info = this.spaceThreadInfo();
+        this.slideSpaceMessages('back', () => {
+            this.S.spaceThread = null;
+            if (info) this.setActiveChannel(info.space.postChannelId);
+        });
+    }
+
+    /**
+     * Переход между лентой постов и комментариями: комментарии стоят справа от основного экрана и
+     * заезжают на него, посты уезжают влево; назад — наоборот. Прежняя лента остаётся «призраком»
+     * (клон #msgs) на время анимации: настоящий элемент уже показывает новый канал.
+     * Плавность: перерисовка ленты и прокрутка вниз происходят ДО старта (пока новая лента спрятана
+     * за краем), а сама анимация — только transform/opacity на отдельных слоях, без пересчёта вёрстки.
+     */
+    slideSpaceMessages(direction, change) {
+        const msgs = document.getElementById('msgs');
+        const parent = msgs?.parentElement;
+        const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+        if (!msgs || !parent || reduced || typeof msgs.animate !== 'function' || this._spaceSliding) {
+            change();
+            return;
+        }
+        this._spaceSliding = true;
+        const fwd = direction === 'forward';
+        const ghost = msgs.cloneNode(true);
+        ghost.removeAttribute('id');
+        ghost.setAttribute('aria-hidden', 'true');
+        Object.assign(ghost.style, {
+            position: 'absolute', left: `${msgs.offsetLeft}px`, top: `${msgs.offsetTop}px`,
+            width: `${msgs.offsetWidth}px`, height: `${msgs.offsetHeight}px`, pointerEvents: 'none', margin: '0',
+            willChange: 'transform, opacity',
+        });
+        const prev = { position: parent.style.position, overflow: parent.style.overflow };
+        if (getComputedStyle(parent).position === 'static') parent.style.position = 'relative';
+        parent.style.overflow = 'clip';
+        parent.appendChild(ghost);
+        ghost.scrollTop = msgs.scrollTop;
+        // Новая лента — за краем, пока перерисовывается: ни вспышки, ни прыжка прокрутки посреди движения.
+        const offscreen = `translateX(${fwd ? '100%' : '-100%'})`;
+        msgs.style.transform = offscreen;
+        msgs.style.willChange = 'transform';
+        change();
+        const finish = () => {
+            if (!this._spaceSliding) return;
+            this._spaceSliding = false;
+            ghost.remove();
+            msgs.style.transform = '';
+            msgs.style.willChange = '';
+            parent.style.position = prev.position;
+            parent.style.overflow = prev.overflow;
+        };
+        const start = () => {
+            const timing = { duration: 380, easing: 'cubic-bezier(.32,.72,0,1)', fill: 'both' };
+            const incoming = msgs.animate([{ transform: offscreen }, { transform: 'translateX(0)' }], timing);
+            ghost.animate([
+                { transform: 'translateX(0)', opacity: 1 },
+                { transform: `translateX(${fwd ? '-100%' : '100%'})`, opacity: .55 },
+            ], timing);
+            incoming.onfinish = finish;
+            incoming.oncancel = finish;
+        };
+        // Два кадра на перерисовку; в скрытом окне rAF стоит — тогда по таймеру.
+        let started = false;
+        const go = () => { if (!started) { started = true; start(); } };
+        requestAnimationFrame(() => requestAnimationFrame(go));
+        setTimeout(go, 200);
+    }
+
+    /** Поле ввода в ветке всегда отвечает на пост — и после отправки. */
+    armSpaceThreadReply() {
+        const thread = this.S.spaceThread;
+        if (!thread || this.S.editDraft) return;
+        this.S.replyDraft = thread.quote;
+        this.renderComposerContext();
+    }
+
+    /** Ветка открыта сейчас: комментарии именно этого поста. */
+    activeSpaceThread() {
+        const thread = this.S.spaceThread;
+        const info = this.spaceThreadInfo();
+        if (!thread || !info || thread.serverId !== info.server.id || this.S.activeChannel !== info.space.commentChannelId) return null;
+        return thread;
+    }
+
+    /** Группы и каналы пользователя — в порядке создания. */
+    spaceServers() {
+        return (this.S.servers || []).filter(server => server && server.space);
+    }
+
+    spaceKindLabel(space) {
+        return space?.kind === 'channel' ? 'Канал' : 'Группа';
+    }
+
+    /** «Канал · 12 подписчиков» / «Группа · 3 участника». */
+    spaceSummary(server) {
+        const space = server.space || {};
+        const n = Math.max(0, Number(server.memberCount) || 0);
+        if (space.maxMembers) return `${this.spaceKindLabel(space)} · ${n} из ${space.maxMembers}`;
+        const word = space.kind === 'channel'
+            ? this.ruPlural(n, 'подписчик', 'подписчика', 'подписчиков')
+            : this.ruPlural(n, 'участник', 'участника', 'участников');
+        return `${this.spaceKindLabel(space)} · ${n} ${word}`;
+    }
+
+    /** Непрочитанное по всем текстовым каналам группы или канала. */
+    spaceUnread(server) {
+        return (server.channels || []).reduce((sum, ch) => (
+            this.normalizeChannelKind(ch.kind) === 'voice'
+                ? sum
+                : sum + Number(this.S.channelUnread?.[`${server.id}:${ch.id}`] || 0)
+        ), 0);
+    }
+
+    /** Последнее сообщение группы или канала: свежее среди текстовых каналов (посты — первыми). */
+    spaceLastMessage(server) {
+        let best = null;
+        for (const ch of server.channels || []) {
+            // В строке канала — последний пост, а не последний комментарий.
+            if (server.space?.kind === 'channel' && ch.id === server.space.commentChannelId) continue;
+            const list = this.S.serverChats?.[`${server.id}:${ch.id}`];
+            const last = Array.isArray(list) ? list[list.length - 1] : null;
+            if (!last) continue;
+            if (!best || this.messageTimestampValue(last.timestamp) > this.messageTimestampValue(best.timestamp)) best = last;
+        }
+        return best;
+    }
+
+    /** Превью под названием: «Вы: текст» / «имя: текст» в группе, просто текст в канале. */
+    spacePreview(server) {
+        const last = this.spaceLastMessage(server);
+        if (!last) {
+            // Историю подтягиваем один раз на сервер, чтобы в списке было, что показать.
+            this._spacePreviewAsked = this._spacePreviewAsked || new Set();
+            const post = server.space?.postChannelId;
+            if (post && !this._spacePreviewAsked.has(server.id)) {
+                this._spacePreviewAsked.add(server.id);
+                Promise.resolve(this.loadServerMessages(server.id, post, { silent: true }))
+                    .then(() => { if (this.S.navMode !== 'servers') this.renderContacts(); })
+                    .catch(() => {});
+            }
+            return this.spaceSummary(server);
+        }
+        const mine = last.sender === this.myName();
+        const who = mine ? 'Вы: ' : (server.space.kind === 'group' && last.sender ? `${last.sender}: ` : '');
+        const summary = this.messageSummary(last);
+        // В строке канала — пост без разметки: «# Релиз **важно**» → «Релиз важно».
+        const plain = server.space.kind === 'channel'
+            ? String(summary).replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/^[#>\-*•]+\s*/gm, '').replace(/(\*\*|~~|`|(?<![\w])[*_]|[*_](?![\w]))/g, '')
+            : summary;
+        return who + plain;
+    }
+
+    /** Строки групп и каналов для списка чатов; `query` — тот же поиск, что у диалогов. */
+    spaceRowsHTML(query = '', onlyUnread = false) {
+        const activeId = this.inSpaceView() ? this.S.activeServer : '';
+        const q = String(query || '').trim().toLowerCase();
+        return this.spaceServers()
+            .filter(server => !q || String(server.name || '').toLowerCase().includes(q))
+            .filter(server => !onlyUnread || this.spaceUnread(server) > 0)
+            .map(server => {
+                const unread = this.spaceUnread(server);
+                const badge = unread > 0 ? `<div class="badge">${unread > 99 ? '99+' : unread}</div>` : '';
+                const isChannel = server.space.kind === 'channel';
+                return `<div class="contact space-row${server.id === activeId ? ' active' : ''}${unread > 0 ? ' has-unread' : ''}" data-space-id="${this.esc(server.id)}" data-space-kind="${this.esc(server.space.kind)}">
+                    <div class="ava">${this.renderServerAvatarHTML(server, 'avatar-img')}</div>
+                    <div class="contact-info">
+                        <div class="contact-name"><span class="space-kind-glyph" aria-hidden="true">${this.uiIcon(isChannel ? 'megaphone' : 'users')}</span>${this.esc(server.name || 'Без названия')}</div>
+                        <div class="contact-prev">${this.esc(this.spacePreview(server))}</div>
+                    </div>
+                    <div class="contact-actions">${badge}</div>
+                </div>`;
+            });
+    }
+
+    /** Открыть группу или канал: сервер с этим id, канал постов. */
+    openSpace(serverId) {
+        const server = (this.S.servers || []).find(item => item && item.id === serverId && item.space);
+        if (!server) return;
+        this.S.spaceThread = null;
+        this.setActiveServer(server.id, { persist: true });
+        const post = server.space.postChannelId;
+        if (post && (server.channels || []).some(ch => ch.id === post) && this.S.activeChannel !== post) {
+            this.setActiveChannel(post);
+        }
+        // Счётчики «N комментариев» под постами считаются по каналу комментариев — подгрузить его.
+        const comments = server.space.commentChannelId;
+        if (comments && server.space.kind === 'channel') {
+            Promise.resolve(this.loadServerMessages(server.id, comments, { silent: true }))
+                .then(() => { if (this.S.activeServer === server.id) this.scheduleRenderMessages(); })
+                .catch(() => {});
+        }
+    }
+
+    /**
+     * Можно ли писать в этот канал сервера. В канале (не в группе) пост пишут только
+     * управляющие: подписчик читает и комментирует. Остальное решает сервер — 403 —
+     * но поле ввода не должно звать писать туда, куда писать нельзя.
+     */
+    canPostToChannel(server, channel) {
+        const space = server?.space;
+        if (!space || space.kind !== 'channel') return true;
+        if (!channel || channel.id !== space.postChannelId) return true;
+        return !!server.canManage;
+    }
+
+    /** Окно «Новая группа или канал». */
+    openSpaceCreateModal() {
+        if (!this.S.session?.token) return;
+        document.getElementById('spaceCreateOverlay')?._close?.();
+        document.getElementById('spaceCreateOverlay')?.remove();
+        const host = document.querySelector('.main') || document.body;
+        const previousFocus = document.activeElement;
+        const overlay = document.createElement('div');
+        overlay.id = 'spaceCreateOverlay';
+        overlay.className = 'coin-transfer-modal space-create-dialog';
+        overlay.innerHTML = `
+            <div class="coin-transfer-box" role="dialog" aria-modal="true" aria-labelledby="spaceCreateTitle">
+                <div class="coin-transfer-head">
+                    <h2 id="spaceCreateTitle">Новая группа или канал</h2>
+                    <button class="avatar-crop-close" type="button" data-space-close aria-label="Закрыть">×</button>
+                </div>
+                <div class="space-kind-pick" role="radiogroup" aria-label="Что создать">
+                    <button type="button" class="space-kind-card is-active" role="radio" aria-checked="true" data-space-kind-pick="group">
+                        <span class="space-kind-card-icon">${this.uiIcon('users')}</span>
+                        <span class="space-kind-card-title">Группа</span>
+                        <span class="space-kind-card-sub">Общий чат, пишут все участники</span>
+                    </button>
+                    <button type="button" class="space-kind-card" role="radio" aria-checked="false" data-space-kind-pick="channel">
+                        <span class="space-kind-card-icon">${this.uiIcon('megaphone')}</span>
+                        <span class="space-kind-card-title">Канал</span>
+                        <span class="space-kind-card-sub">Пишут только админы, подписчики читают</span>
+                    </button>
+                </div>
+                <label class="coin-transfer-field">
+                    <span>Название</span>
+                    <input type="text" id="spaceCreateName" maxlength="64" placeholder="Например, Семья" autocomplete="off" enterkeyhint="next">
+                </label>
+                <label class="coin-transfer-field">
+                    <span>Описание <i class="space-optional">необязательно</i></span>
+                    <input type="text" id="spaceCreateDescription" maxlength="240" placeholder="О чём этот чат" autocomplete="off" enterkeyhint="next">
+                </label>
+                <label class="space-check" id="spaceCommentsRow" hidden>
+                    <input type="checkbox" id="spaceCreateComments" checked>
+                    <span>Комментарии подписчиков</span>
+                </label>
+                <label class="space-check">
+                    <input type="checkbox" id="spaceCreatePublic">
+                    <span>Публичная ссылка: вступить может любой</span>
+                </label>
+                <label class="coin-transfer-field" id="spaceHandleRow" hidden>
+                    <span>Адрес</span>
+                    <input type="text" id="spaceCreateHandle" maxlength="32" placeholder="zali_news" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="go">
+                    <small class="space-handle-preview" id="spaceHandlePreview"></small>
+                </label>
+                <p class="coin-transfer-status" id="spaceCreateStatus" role="status"></p>
+                <div class="coin-transfer-actions">
+                    <button type="button" class="btn-flat" data-space-close>Отмена</button>
+                    <button type="button" class="auth-btn primary" id="spaceCreateSubmit" disabled>Создать</button>
+                </div>
+            </div>`;
+        host.appendChild(overlay);
+
+        const $ = (id) => overlay.querySelector(`#${id}`);
+        const nameInput = $('spaceCreateName');
+        const publicBox = $('spaceCreatePublic');
+        const handleRow = $('spaceHandleRow');
+        const handleInput = $('spaceCreateHandle');
+        const submitBtn = $('spaceCreateSubmit');
+        const status = $('spaceCreateStatus');
+        let kind = 'group';
+
+        const handleValue = () => handleInput.value.trim().replace(/^@/, '').toLowerCase();
+        const handleValid = (value) => /^[a-z][a-z0-9_]{3,31}$/.test(value);
+        const refresh = () => {
+            const isPublic = publicBox.checked;
+            handleRow.hidden = !isPublic;
+            $('spaceCommentsRow').hidden = kind !== 'channel';
+            const handle = handleValue();
+            const preview = $('spaceHandlePreview');
+            if (isPublic) {
+                preview.textContent = handle
+                    ? (handleValid(handle) ? `…/${kind === 'channel' ? 'c/@' : 'g/'}${handle}` : '4–32 символа: латиница, цифры и «_», первая — буква')
+                    : 'Ссылка появится здесь';
+            }
+            const ready = !!nameInput.value.trim() && (!isPublic || handleValid(handle));
+            submitBtn.disabled = !ready;
+        };
+        const setStatus = (text) => { status.textContent = text || ''; };
+
+        overlay.querySelectorAll('[data-space-kind-pick]').forEach(card => {
+            card.addEventListener('click', () => {
+                kind = card.getAttribute('data-space-kind-pick');
+                overlay.querySelectorAll('[data-space-kind-pick]').forEach(other => {
+                    const on = other === card;
+                    other.classList.toggle('is-active', on);
+                    other.setAttribute('aria-checked', String(on));
+                });
+                refresh();
+            });
+        });
+        // Адрес: недопустимое не вводится вовсе — только a–z, 0–9 и «_», первая — буква, до 32 знаков
+        // (то же правило, что на сервере: spaces.rs normalize_handle). Регистр приводится к нижнему.
+        const cleanHandle = (raw) => raw.toLowerCase().replace(/[^a-z0-9_]/g, '').replace(/^[^a-z]+/, '').slice(0, 32);
+        handleInput.addEventListener('input', () => {
+            const cleaned = cleanHandle(handleInput.value);
+            if (cleaned !== handleInput.value) {
+                const caret = Math.max(0, (handleInput.selectionStart ?? cleaned.length) - (handleInput.value.length - cleaned.length));
+                handleInput.value = cleaned;
+                try { handleInput.setSelectionRange(caret, caret); } catch (e) { /* поле без выделения */ }
+            }
+        });
+        [nameInput, handleInput].forEach(input => input.addEventListener('input', refresh));
+        publicBox.addEventListener('change', () => { refresh(); if (publicBox.checked && !this.isMobileLayout()) handleInput.focus(); });
+
+        const onKey = (e) => {
+            if (e.key !== 'Escape') return;
+            e.preventDefault();
+            e.stopPropagation();
+            close();
+        };
+        const close = () => {
+            document.removeEventListener('keydown', onKey, true);
+            overlay.remove();
+            try { previousFocus?.focus?.(); } catch (e) { /* элемента уже нет */ }
+        };
+        overlay._close = close;
+
+        const submit = async () => {
+            if (submitBtn.disabled) return;
+            submitBtn.disabled = true;
+            setStatus('Создаём…');
+            const isPublic = publicBox.checked;
+            const result = await this.createSpace({
+                kind,
+                name: nameInput.value.trim(),
+                description: $('spaceCreateDescription').value.trim(),
+                public: isPublic,
+                handle: isPublic ? handleValue() : undefined,
+                comments: kind === 'channel' ? $('spaceCreateComments').checked : undefined,
+            });
+            if (result.ok) {
+                close();
+                return;
+            }
+            setStatus(result.error);
+            refresh();
+        };
+        submitBtn.addEventListener('click', submit);
+        overlay.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.tagName === 'INPUT') { e.preventDefault(); submit(); } });
+        overlay.querySelectorAll('[data-space-close]').forEach(btn => btn.addEventListener('click', close));
+        overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+        document.addEventListener('keydown', onKey, true);
+        refresh();
+        // На телефоне клавиатура закрыла бы само окно (гайдлайны §6).
+        if (!this.isMobileLayout()) nameInput.focus();
+    }
+
+    /** POST /api/spaces; при успехе список серверов обновляется и новая группа открывается. */
+    async createSpace(payload) {
+        try {
+            const res = await this.apiFetch(this.apiRoutes.spaces.create, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            if (!res.ok) {
+                let message = '';
+                try { message = (await res.json())?.error || ''; } catch (e) { /* тело не JSON */ }
+                return { ok: false, error: message || (res.status === 409 ? 'Этот адрес уже занят' : 'Не удалось создать. Попробуйте ещё раз') };
+            }
+            const server = await res.json();
+            this.ensureServersState();
+            await this.loadServers({ silent: true });
+            if (server?.id) this.openSpace(server.id);
+            this.renderContacts();
+            return { ok: true, server };
+        } catch (e) {
+            return { ok: false, error: 'Нет связи с сервером' };
+        }
+    }
+});

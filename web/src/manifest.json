@@ -101,6 +101,8 @@
     "interface/shared_browser.js",
     "interface/screen_privacy.js",
     "interface/server_messages.js",
+    "interface/spaces.js",
+    "interface/space_admin.js",
     "interface/avatars.js",
     "interface/api.js",
     "interface/auth.js",

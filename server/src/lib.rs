@@ -91,6 +91,7 @@ mod addons;
 mod addon_store;
 mod raffles;
 mod referral;
+mod spaces;
 mod hub;
 mod event_live;
 mod fcm;
@@ -2371,6 +2372,7 @@ async fn init_db(data_dir: &std::path::Path) -> SqlitePool {
     badges::init_table(&pool).await;
     antifraud::init_tables(&pool).await;
     referral::init_tables(&pool).await;
+    spaces::init_tables(&pool).await;
 
     // Две зеркальные строки пришлось бы держать согласованными при каждом
     // удалении, а рассинхрон дал бы "друг у одного, не друг у другого".
@@ -2913,6 +2915,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/raffles/mine", get(raffles::my_raffles))
         .route("/api/raffles/:id/join", post(raffles::join_raffle))
         .route("/api/raffles/:id/cancel", post(raffles::cancel_raffle))
+        .route("/api/spaces", post(spaces::create_space))
         .route("/api/referral", get(referral::get_referral))
         .route("/api/referral/claim", post(referral::claim_referral))
         .route("/api/coins/treasuries/managed", get(get_managed_treasuries))

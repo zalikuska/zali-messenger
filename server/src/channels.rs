@@ -408,6 +408,9 @@ pub(crate) async fn create_channel(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if crate::spaces::is_space(&state.db, &server_id).await {
+        return (StatusCode::CONFLICT, "В группе и канале структура не меняется").into_response();
+    }
 
     let channel_name = payload.name.trim();
     if channel_name.is_empty() {
@@ -490,6 +493,9 @@ pub(crate) async fn update_channel(
         .unwrap_or(false)
     {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if crate::spaces::is_space(&state.db, &server_id).await {
+        return (StatusCode::CONFLICT, "В группе и канале структура не меняется").into_response();
     }
 
     let channel = match sqlx::query_as::<_, ChannelRecord>(
@@ -588,6 +594,9 @@ pub(crate) async fn delete_channel(
         .unwrap_or(false)
     {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if crate::spaces::is_space(&state.db, &server_id).await {
+        return (StatusCode::CONFLICT, "В группе и канале структура не меняется").into_response();
     }
 
     let channel = match sqlx::query_as::<_, ChannelRecord>(

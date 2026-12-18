@@ -32987,3 +32987,280 @@ html body[data-design-mode]:not([data-msg-side="one"]) #viewChat .msg.out:not(.s
     text-transform: none;
     letter-spacing: 0;
 }
+
+/* ── Группы и каналы «как в Telegram» (spaces.js) ──
+   Строки — обычные .contact в списке чатов; окно создания — каркас .coin-transfer-modal.
+   Правила без префикса режима: все цвета и радиусы — токены «Фокуса» с запасными значениями. */
+.space-add-btn .ui-icon {
+    width: 18px;
+    height: 18px;
+}
+.space-kind-glyph {
+    display: inline-flex;
+    vertical-align: -2px;
+    margin-right: 6px;
+    color: var(--text3);
+}
+.space-kind-glyph .ui-icon {
+    width: 14px;
+    height: 14px;
+}
+.space-create-dialog .coin-transfer-box {
+    gap: 12px;
+}
+.space-kind-pick {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+}
+.space-kind-card {
+    display: grid;
+    justify-items: start;
+    gap: 4px;
+    padding: 14px;
+    border: 0;
+    border-radius: var(--f-radius-l, 16px);
+    background: var(--f-fill, rgba(var(--ink-rgb), .065));
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+}
+.space-kind-card:hover {
+    background: var(--f-fill-hover, rgba(var(--ink-rgb), .095));
+}
+/* Выбор — кольцо через зазор, форма не меняется (принцип 5). */
+.space-kind-card.is-active {
+    box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px rgb(var(--accent-rgb));
+}
+.space-kind-card-icon {
+    display: grid;
+    place-items: center;
+    width: 36px;
+    height: 36px;
+    border-radius: var(--f-radius, 10px);
+    background: var(--f-fill-strong, rgba(var(--ink-rgb), .11));
+    color: var(--accent-fg);
+}
+.space-kind-card-icon .ui-icon {
+    width: 20px;
+    height: 20px;
+}
+.space-kind-card-title {
+    font-size: 15px;
+    font-weight: 700;
+}
+.space-kind-card-sub {
+    color: var(--text2);
+    font-size: 12px;
+    line-height: 1.35;
+}
+.space-optional {
+    margin-left: 6px;
+    color: var(--text3);
+    font-style: normal;
+    font-weight: 500;
+}
+.space-check {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-height: 44px;
+    padding: 0;
+    color: var(--text);
+    font-size: 14px;
+    cursor: pointer;
+}
+.space-check[hidden] {
+    display: none;
+}
+.space-check > span {
+    flex: 1;
+    min-width: 0;
+}
+/* Галочка — как у «Я принимаю Правила» (.auth-rules), но крупнее: квадрат 28 px, включённая — лайм с галкой. */
+.space-check > input[type="checkbox"] {
+    -webkit-appearance: none;
+    appearance: none;
+    position: relative;
+    flex: none;
+    width: 28px;
+    height: 28px;
+    margin: 0;
+    border: 2px solid rgba(var(--ink-rgb), .28);
+    border-radius: 9px;
+    background: transparent;
+    cursor: pointer;
+    transition: background .15s var(--ease-out), border-color .15s var(--ease-out);
+}
+.space-check > input[type="checkbox"]:checked {
+    border-color: var(--lime);
+    background:
+        url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23050505' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12.5l4.5 4.5L19 7.5'/%3E%3C/svg%3E") center / 19px no-repeat,
+        var(--lime);
+}
+.space-check > input[type="checkbox"]:focus-visible:where([data-kbd-focus] *) {
+    outline: 2px solid var(--lime);
+    outline-offset: 2px;
+}
+.space-handle-preview {
+    min-height: 16px;
+    color: var(--text3);
+    font-size: 12px;
+}
+
+.space-hdr-glyph .ui-icon {
+    width: 16px;
+    height: 16px;
+}
+
+/* Комментарии под постом канала (spaces.js: spaceCommentsFooter): строка внутри пузыря, как в Telegram —
+   аватарки комментаторов, «N комментариев», стрелка; сверху тонкая черта. Цвет — от пузыря. */
+.space-comments {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 200px;
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+}
+.space-comments-faces {
+    display: flex;
+}
+.space-comments-faces:empty {
+    display: none;
+}
+.space-comments-ava {
+    width: 24px;
+    height: 24px;
+    margin-left: -6px;
+    border-radius: 50%;
+    overflow: hidden;
+    background: color-mix(in srgb, currentColor 16%, transparent);
+}
+.space-comments-ava:first-child {
+    margin-left: 0;
+}
+.space-comments-ava .avatar-img {
+    width: 100%;
+    height: 100%;
+}
+.space-comments-label {
+    flex: 1;
+}
+.space-comments-arrow {
+    font-size: 20px;
+    line-height: 1;
+    opacity: .6;
+}
+.space-comments:hover .space-comments-arrow {
+    opacity: 1;
+}
+.space-thread-back {
+    align-self: flex-start;
+    text-align: left;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--lime);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+/* Markdown в постах канала (spaces.js: renderPostMarkdown). Цвет — от пузыря. */
+.md-code,
+.md-pre {
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    font-size: .92em;
+    background: color-mix(in srgb, currentColor 14%, transparent);
+    border-radius: 6px;
+}
+.md-code {
+    padding: 1px 5px;
+}
+.md-pre {
+    margin: 6px 0;
+    padding: 8px 10px;
+    overflow-x: auto;
+    white-space: pre;
+}
+.md-pre code {
+    font: inherit;
+}
+.md-quote {
+    margin: 4px 0;
+    padding-left: 10px;
+    border-left: 3px solid color-mix(in srgb, currentColor 45%, transparent);
+    opacity: .9;
+}
+.md-h {
+    display: block;
+    margin: 4px 0 2px;
+    font-size: 1.08em;
+}
+.md-list {
+    margin: 4px 0;
+    padding-left: 20px;
+}
+
+/* Профиль группы/канала в колонке справа (spaces.js: renderSpaceProfileBody): участники строками с аватаркой. */
+.ps-member-ava {
+    flex: none;
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    overflow: hidden;
+}
+.ps-member-ava .avatar-img {
+    width: 100%;
+    height: 100%;
+}
+.ps-ava .server-avatar {
+    display: grid;
+    place-items: center;
+    width: 100%;
+    height: 100%;
+    font-size: 36px;
+    font-weight: 700;
+}
+
+/* ---- Управление группой и каналом (space_admin.js): тот же слой, что у окна сервера ---- */
+.sa-tabs { display: flex; flex: none; gap: 8px; padding: 0 24px 14px; overflow-x: auto; }
+.sa-tab {
+    display: inline-flex; align-items: center; gap: 8px; flex: none; height: 40px; padding: 0 16px;
+    border: 0; border-radius: 12px; background: var(--sm-fill, rgba(var(--ink-rgb),.07));
+    color: var(--text2); font-size: 14px; font-weight: 600; cursor: pointer;
+}
+.sa-tab:hover { background: var(--sm-fill-hover, rgba(var(--ink-rgb),.11)); }
+.sa-tab.is-active { background: var(--lime); color: var(--on-accent); }
+.sa-tab.is-active .sm-count { background: rgba(var(--scrim-rgb),.14); color: var(--on-accent); }
+.sa-body {
+    display: grid; flex: 1; align-content: start; gap: 12px; width: 100%; max-width: 760px;
+    margin: 0 auto; padding: 0 24px 28px; overflow-y: auto;
+}
+.sa-error { padding: 12px 16px; border-radius: 14px; background: rgba(255,77,109,.1); color: var(--danger-fg); font-size: 13px; }
+.sa-avatar-row { display: flex; align-items: center; gap: 16px; }
+.sa-avatar-big { display: block; flex: none; width: 72px; height: 72px; border-radius: 22px; overflow: hidden; }
+.sa-avatar-big > *, .sa-avatar > * { width: 100%; height: 100%; object-fit: cover; }
+.sa-avatar-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.sa-file { display: inline-flex; align-items: center; cursor: pointer; }
+.sa-savebar { display: flex; justify-content: flex-end; }
+.sa-handle {
+    display: grid; gap: 2px; padding: 12px 16px; border: 0; border-radius: 14px;
+    background: var(--sm-fill, rgba(var(--ink-rgb),.07)); color: var(--text);
+    font-size: 16px; font-weight: 700; text-align: left; cursor: pointer;
+}
+.sa-handle small { color: var(--text2); font-size: 12px; font-weight: 500; }
+.sa-list { display: grid; gap: 8px; }
+.sa-row {
+    display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 14px;
+    background: var(--sm-fill, rgba(var(--ink-rgb),.07));
+}
+.sa-row-info { flex: 1; min-width: 0; }
+.sa-row-name { overflow: hidden; color: var(--text); font-size: 14px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.sa-row-meta { color: var(--text2); font-size: 12px; }
+.sa-empty { padding: 16px; color: var(--text2); font-size: 13px; text-align: center; }

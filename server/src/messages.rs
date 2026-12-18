@@ -178,11 +178,13 @@ pub(crate) async fn broadcast_reaction_event(state: &Arc<AppState>, message: &Me
             }
         };
 
+    let anonymous = crate::spaces::is_anonymous_post(&state.db, message).await;
     for viewer in viewers {
+        let sender = crate::spaces::mask_sender(anonymous, &viewer, &message.sender);
         let payload = serde_json::json!({
             "type": "reaction_updated",
             "messageId": message.id,
-            "sender": message.sender,
+            "sender": sender,
             "receiver": message.receiver,
             "serverId": message.server_id,
             "channelId": message.channel_id,
@@ -294,16 +296,19 @@ pub(crate) async fn get_server_messages(
             let reaction_states = load_reaction_states(&state, &ids, &auth_user)
                 .await
                 .unwrap_or_default();
+            // Посты канала выходят от имени канала: чужого автора подменяем (spaces.rs).
+            let anonymous = crate::spaces::is_anonymous_post_channel(&state.db, &server_id, &channel_id).await;
             let response: Vec<MessageResponse> = available_msgs
                 .into_iter()
                 .map(|msg| {
                     let (reactions, my_reactions) =
                         reaction_states.get(&msg.id).cloned().unwrap_or_default();
                     let inline_archive = inline_archives.remove(&msg.id);
+                    let sender = crate::spaces::mask_sender(anonymous, &auth_user, &msg.sender);
                     MessageResponse {
                         id: msg.id,
                         client_id: msg.client_id,
-                        sender: msg.sender,
+                        sender,
                         receiver: msg.receiver,
                         filename: msg.filename,
                         timestamp: msg.timestamp,
@@ -645,11 +650,16 @@ pub(crate) async fn set_message_reaction(
 
     broadcast_reaction_event(&state, &message).await;
 
+    let visible_sender = crate::spaces::mask_sender(
+        crate::spaces::is_anonymous_post(&state.db, &message).await,
+        &auth_user,
+        &message.sender,
+    );
     match load_reaction_state(&state, &id, &auth_user).await {
         Ok((reactions, my_reactions)) => Json(serde_json::json!({
             "type": "reaction_updated",
             "messageId": id,
-            "sender": message.sender,
+            "sender": visible_sender,
             "receiver": message.receiver,
             "serverId": message.server_id,
             "channelId": message.channel_id,
@@ -1645,6 +1655,16 @@ pub(crate) async fn deliver_server_message(state: &Arc<AppState>, msg: &Message)
         return;
     };
 
+    // Пост канала: всем, кроме самого автора, он приходит от имени канала (spaces.rs).
+    let anonymous = crate::spaces::is_anonymous_post_channel(&state.db, server_id, channel_id).await;
+    let masked_payload = if anonymous {
+        let mut masked = msg.clone();
+        masked.sender = crate::spaces::ANON_SENDER.to_string();
+        message_payload_with_inline_archive(state, &masked).await
+    } else {
+        None
+    };
+
     let viewers: Vec<String> = state
         .user_connections
         .iter()
@@ -1694,8 +1714,12 @@ pub(crate) async fn deliver_server_message(state: &Arc<AppState>, msg: &Message)
             .await;
             crate::send_notify_route(state, &viewer, &msg.id, &route).await;
         }
+        let viewer_payload = match &masked_payload {
+            Some(masked) if viewer != msg.sender => masked.clone(),
+            _ => payload.clone(),
+        };
         let sent =
-            send_payload_to_user(state, &viewer, payload.clone(), "deliver_server_message").await;
+            send_payload_to_user(state, &viewer, viewer_payload, "deliver_server_message").await;
         if sent > 0 {
             debug!(
                 "WS deliver_server_message sent viewer={} message_id={} conns={}",
@@ -1710,6 +1734,8 @@ pub(crate) async fn deliver_server_message(state: &Arc<AppState>, msg: &Message)
     let state = Arc::clone(state);
     let server = server.clone();
     let channel_id = channel_id.to_string();
+    // Автор в самом пуше не называется: вместо логина — название канала.
+    let push_sender = if anonymous { server.name.clone() } else { msg.sender.clone() };
     let sender = msg.sender.clone();
     let message_id = msg.id.clone();
     let sent_at = msg.timestamp;
@@ -1735,7 +1761,7 @@ pub(crate) async fn deliver_server_message(state: &Arc<AppState>, msg: &Message)
             targets.len()
         );
         let notification =
-            crate::PushNotification::channel_message(&sender, &server.id, &channel_id, &message_id)
+            crate::PushNotification::channel_message(&push_sender, &server.id, &channel_id, &message_id)
                 .with_sent_at(sent_at);
         // До 8 адресатов одновременно: по одному каждый пуш ждал полный HTTP-круг до
         // пуш-сервиса, и в большом канале последний участник узнавал о сообщении
@@ -1853,11 +1879,13 @@ pub(crate) async fn can_delete_message(
 /// worse experience for the DM peer or channel viewers who are mid-scroll.
 pub(crate) async fn broadcast_message_deleted_event(state: &Arc<AppState>, message: &Message) {
     let viewers = resolve_message_viewers(state, message).await;
+    let anonymous = crate::spaces::is_anonymous_post(&state.db, message).await;
     for viewer in viewers {
+        let sender = crate::spaces::mask_sender(anonymous, &viewer, &message.sender);
         let payload = serde_json::json!({
             "type": "message_deleted",
             "messageId": message.id,
-            "sender": message.sender,
+            "sender": sender,
             "receiver": message.receiver,
             "serverId": message.server_id,
             "channelId": message.channel_id,
@@ -2071,11 +2099,13 @@ pub(crate) async fn broadcast_message_edited_event(
     version: i64,
 ) {
     let viewers = resolve_message_viewers(state, message).await;
+    let anonymous = crate::spaces::is_anonymous_post(&state.db, message).await;
     for viewer in viewers {
+        let sender = crate::spaces::mask_sender(anonymous, &viewer, &message.sender);
         let payload = serde_json::json!({
             "type": "message_edited",
             "messageId": message.id,
-            "sender": message.sender,
+            "sender": sender,
             "receiver": message.receiver,
             "serverId": message.server_id,
             "channelId": message.channel_id,

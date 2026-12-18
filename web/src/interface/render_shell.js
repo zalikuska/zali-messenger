@@ -11,7 +11,7 @@ ZaliMixin(ZaliInterface, class {
         if (!el) return;
         this.updateSidebarModeLabel();
         this.bindMobileListChrome();
-        if (this.S.navMode === 'servers') {
+        if (this.uiNavMode() === 'servers') {
             this.renderChatFilter(null);
             this.renderServers(el);
             return;
@@ -40,7 +40,11 @@ ZaliMixin(ZaliInterface, class {
             .sort((a, b) => b.pinnedAt - a.pinnedAt || b.lastMessageAt - a.lastMessageAt || this.compareContactNames(a.name, b.name) || a.index - b.index)
             .map(item => item.name);
 
-        if (list.length === 0) {
+        // Группы и каналы — над диалогами, под тем же поиском (spaces.js). В фильтре
+        // «Непрочитанные» остаются только те, где есть непрочитанное.
+        const spaceRows = this.spaceRowsHTML(q, onlyUnread);
+
+        if (list.length === 0 && spaceRows.length === 0) {
             // contacts-empty-art — иллюстрация «найти → добавить → написать»
             // (оформление «Фокус»); при пустом поиске она не к месту.
             const filtered = q || onlyUnread;
@@ -59,7 +63,7 @@ ZaliMixin(ZaliInterface, class {
             }
             const cnt = this.S.unread[contact] || 0;
             const badge = cnt > 0 ? `<div class="badge">${cnt > 99 ? '99+' : cnt}</div>` : '';
-            const active = contact === this.S.current ? 'active' : '';
+            const active = contact === this.S.current && !this.inSpaceView() ? 'active' : '';
             const muted = this.isPeerMuted(contact);
             const pinned = !!pinnedAt[contact];
             // Last-message time for the row's right column (hidden on desktop via
@@ -104,7 +108,7 @@ ZaliMixin(ZaliInterface, class {
                 </div>
             </div>`;
         });
-        this.commitListRows(el, 'contacts', rows);
+        this.commitListRows(el, 'contacts', [...spaceRows, ...rows]);
     }
 
     /**
@@ -542,6 +546,9 @@ ZaliMixin(ZaliInterface, class {
     }
 
     renderServers(el = null) {
+        // Без явного контейнера (аватарки, голосовая панель) список каналов рисуется только на вкладке «Сервера»:
+        // в группе или канале (вкладка «Чаты») он на секунду подменял строки чатов каналами «Посты»/«Комментарии».
+        if (!el && this.uiNavMode() !== 'servers') return;
         const target = el || document.getElementById('contacts');
         if (!target) return;
         // Пока человека тянут между каналами, список не перестраиваем: перерисовка

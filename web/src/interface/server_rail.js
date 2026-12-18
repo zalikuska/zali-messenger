@@ -13,7 +13,8 @@ ZaliMixin(ZaliInterface, class {
 
     serverRailHTML() {
         this.ensureServersState();
-        const servers = (this.S.servers || []).filter(Boolean);
+        // Группы и каналы живут в списке чатов (spaces.js), в ленте серверов их нет.
+        const servers = (this.S.servers || []).filter(server => server && !server.space);
         const items = servers.map(server => {
             const active = server.id === this.S.activeServer ? ' active' : '';
             // Same aggregate the old server list showed, minus voice channels: they
@@ -46,7 +47,7 @@ ZaliMixin(ZaliInterface, class {
     // 2026-11-18). Measuring after a show waits for the frame: wheel, pointerdown,
     // revealActive and the mobile server bar all measure for themselves first.
     renderServerRails() {
-        const isServers = this.S.navMode === 'servers';
+        const isServers = this.uiNavMode() === 'servers';
         const html = isServers ? this.serverRailHTML() : null;
         for (const rail of this.serverRailElements()) {
             const wasHidden = rail.hidden;
@@ -178,6 +179,12 @@ ZaliMixin(ZaliInterface, class {
         if (!server) return;
         const canManage = this.canManageServer(server);
         const isOwner = this.normalizeMemberRole(server.myRole || server.my_role || '') === 'owner';
+        // Группа и канал — не сервер: без казны, свои названия пунктов (spaces.js).
+        const space = server.space || null;
+        const isChannel = space?.kind === 'channel';
+        const settingsLabel = space ? (isChannel ? 'Управление каналом' : 'Управление группой') : 'Настройки сервера';
+        const membersLabel = isChannel ? 'Администраторы' : 'Список участников';
+        const leaveLabel = isChannel ? 'Покинуть канал' : (space ? 'Покинуть группу' : 'Покинуть сервер');
 
         const menu = document.createElement('div');
         menu.id = 'serverRailContextMenu';
@@ -185,23 +192,23 @@ ZaliMixin(ZaliInterface, class {
         menu.setAttribute('role', 'menu');
         menu.tabIndex = -1;
         menu.innerHTML = `
-            <button type="button" class="peer-context-menu-item" role="menuitem" data-action="treasury">
+            ${space ? '' : `<button type="button" class="peer-context-menu-item" role="menuitem" data-action="treasury">
                 ${this.uiIcon('coin')}<span>Казна</span>
-            </button>
+            </button>`}
             ${server.canInvite || canManage ? `
             <button type="button" class="peer-context-menu-item" role="menuitem" data-action="invite">
                 ${this.uiIcon('user-plus')}<span>Пригласить</span>
             </button>` : ''}
             ${canManage ? `
             <button type="button" class="peer-context-menu-item" role="menuitem" data-action="settings">
-                ${this.uiIcon('gear')}<span>Настройки сервера</span>
+                ${this.uiIcon('gear')}<span>${this.esc(settingsLabel)}</span>
             </button>
             <button type="button" class="peer-context-menu-item" role="menuitem" data-action="members">
-                ${this.uiIcon('user')}<span>Список участников</span>
+                ${this.uiIcon('user')}<span>${this.esc(membersLabel)}</span>
             </button>` : ''}
             ${!isOwner ? `
             <button type="button" class="peer-context-menu-item is-danger" role="menuitem" data-action="leave">
-                ${this.uiIcon('close')}<span>Покинуть сервер</span>
+                ${this.uiIcon('close')}<span>${this.esc(leaveLabel)}</span>
             </button>` : ''}
         `;
         document.body.appendChild(menu);
@@ -240,9 +247,9 @@ ZaliMixin(ZaliInterface, class {
         menu.querySelector('[data-action="leave"]')?.addEventListener('click', async () => {
             this.closeServerRailContextMenu();
             const confirmed = await this.confirmAction({
-                title: 'Покинуть сервер?',
-                message: `Вы выйдете из сервера «${server.name}». Чтобы вернуться, понадобится новое приглашение.`,
-                confirmLabel: 'Покинуть сервер',
+                title: space ? (isChannel ? 'Покинуть канал?' : 'Покинуть группу?') : 'Покинуть сервер?',
+                message: `Вы выйдете из ${space ? (isChannel ? 'канала' : 'группы') : 'сервера'} «${server.name}». Чтобы вернуться, понадобится ${space && server.joinLink ? 'ссылка или ' : ''}новое приглашение.`,
+                confirmLabel: leaveLabel,
             });
             if (!confirmed) return;
             try {

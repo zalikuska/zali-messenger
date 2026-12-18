@@ -233,6 +233,10 @@ pub(crate) struct ServerResponse {
     #[serde(rename = "onlineCount", skip_serializing_if = "Option::is_none")]
     pub(crate) online_count: Option<i64>,
     pub(crate) channels: Vec<ChannelResponse>,
+    /// Есть у групп и каналов («как в Telegram»): их клиент показывает в списке чатов,
+    /// а не в колонке серверов (server/src/spaces.rs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) space: Option<crate::spaces::SpaceInfo>,
 }
 
 #[derive(Debug, Serialize)]

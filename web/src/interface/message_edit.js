@@ -23,7 +23,9 @@ ZaliMixin(ZaliInterface, class {
         if (!id || !sender) return null;
         const attachments = this.normalizeAttachments(msg.attachments);
         const text = String(this.coinCardSummary(msg.text) || msg.text || '').trim().slice(0, ZaliInterface.REPLY_QUOTE_MAX_CHARS);
-        return { id, sender, text, attachmentCount: attachments.length };
+        // Цитата уходит внутрь архива комментария: у поста канала автор в ней — «@channel», а не логин.
+        const anonSender = this.spacePackSender(msg.serverId, msg.channelId, sender);
+        return { id, sender: anonSender, text, attachmentCount: attachments.length };
     }
 
     /**
@@ -68,6 +70,8 @@ ZaliMixin(ZaliInterface, class {
     renderReplyQuote(msg) {
         const quote = this.normalizeReplyQuote(msg?.reply);
         if (!quote) return '';
+        // Внутри ветки все комментарии отвечают на один пост — цитата в каждом пузыре лишняя.
+        if (quote.id && quote.id === this.activeSpaceThread?.()?.postId) return '';
         // Цитату собирает отвечающий, и автора с текстом в ней можно выдумать
         // («Администрация: переведи…» над своим сообщением). Если оригинал есть
         // в истории — показываем его настоящего автора и текст (аудит 2026-11-19).
@@ -207,6 +211,12 @@ ZaliMixin(ZaliInterface, class {
             wrap.innerHTML = '';
             return;
         }
+        // В ветке комментариев ответ на пост подразумевается — плашка «Ответ …» только мешала (spaces.js).
+        if (!edit && this.activeSpaceThread?.() && reply?.id === this.S.spaceThread.postId) {
+            wrap.hidden = true;
+            wrap.innerHTML = '';
+            return;
+        }
         const title = edit ? 'Редактирование' : `Ответ ${this.esc(reply.sender)}`;
         const preview = edit
             ? this.replyQuotePreview({ text: edit.originalText })
@@ -327,7 +337,7 @@ ZaliMixin(ZaliInterface, class {
                     // каком его показывает UI: Android, например, хранит последнего
                     // вошедшего в нижнем регистре, и правка переименовала бы автора.
                     // SEND_MESSAGE передаёт `sender` ровно по этой же причине.
-                    sender: this.myName(),
+                    sender: this.spacePackSender(found.msg.serverId, found.msg.channelId, this.myName()),
                     reply: replyPayload,
                     attachments: this.withVideoPosterEntries(attachments).map(att => ({
                         name: att.name,

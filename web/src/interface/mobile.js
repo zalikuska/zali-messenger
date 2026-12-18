@@ -242,7 +242,7 @@ ZaliMixin(ZaliInterface, class {
         if (document.getElementById('viewSettings')?.classList.contains('active')) return 'hub';
         if (document.getElementById('viewZaliCoin')?.classList.contains('active')) return 'zalicoin';
         if (document.getElementById('viewHub')?.classList.contains('active')) return 'hub';
-        return this.S.navMode === 'servers' ? 'servers' : 'chats';
+        return this.uiNavMode() === 'servers' ? 'servers' : 'chats';
     }
 
     /** Раздел кнопки веб-дока: 'chats' | 'servers' | 'zalicoin' | 'hub'. */

@@ -18,6 +18,8 @@ ZaliMixin(ZaliInterface, class {
             ? options.attachments
             : null;
         const isDirectPost = isSystemPost || !!directAttachments;
+        // В канале «как в Telegram» подписчик не пишет посты (spaces.js).
+        if (this.S.navMode === 'servers' && !this.canPostToChannel(this.currentServer(), this.currentChannel())) return;
         // Editing takes over the composer, so the send control saves instead of
         // sending a new message.
         if (this.S.editDraft && !isDirectPost) {
@@ -191,7 +193,7 @@ ZaliMixin(ZaliInterface, class {
                 text,
                 key: effectiveCryptoKey,
                 keyVersion,
-                sender: this.myName(),
+                sender: this.spacePackSender(isServers ? server.id : '', isServers ? channel.id : '', this.myName()),
                 receiver: isServers ? channel.id : this.S.current,
                 serverId: isServers ? server.id : '',
                 channelId: isServers ? channel.id : '',
@@ -266,7 +268,7 @@ ZaliMixin(ZaliInterface, class {
             recipient: isServers ? channel.id : this.S.current,
             serverId: isServers ? server.id : '',
             channelId: isServers ? channel.id : '',
-            sender: this.myName(),
+            sender: this.spacePackSender(isServers ? server.id : '', isServers ? channel.id : '', this.myName()),
             key: effectiveCryptoKey,
             keyVersion,
             clientId,
@@ -298,6 +300,7 @@ ZaliMixin(ZaliInterface, class {
         }
         this.clearDraftAttachments();
         this.clearComposerReply(replyQuote);
+        this.armSpaceThreadReply?.();
         this.updateSendButtonState();
         inp && inp.focus();
     }
@@ -455,8 +458,9 @@ ZaliMixin(ZaliInterface, class {
             }
         }
 
+        const editing = this.findMessageById(id)?.msg;
         const archiveBytes = await window.ZaliWasm.packMessage(
-            this.myName(), text, key, keyVersion, wasmAttachments, '', reply || ''
+            this.spacePackSender(editing?.serverId, editing?.channelId, this.myName()), text, key, keyVersion, wasmAttachments, '', reply || ''
         );
         if (!archiveBytes || !archiveBytes.length) return false;
 
@@ -1133,15 +1137,20 @@ ZaliMixin(ZaliInterface, class {
         // канала тот честно отвечает 'dm', и поле осталось бы живым для чужого диалога.
         const servers = this.S.navMode === 'servers';
         const noTarget = servers ? !(this.currentServer() && channel) : !this.S.current;
+        // Канал «как в Telegram»: посты пишут только админы (spaces.js: canPostToChannel).
+        const readOnly = servers && !noTarget && !this.canPostToChannel(this.currentServer(), channel);
+        if (btn && readOnly) btn.disabled = true;
         if (inp) {
-            inp.disabled = noTarget;
-            inp.placeholder = noTarget
-                ? (servers ? 'Выберите канал, чтобы написать' : 'Выберите собеседника, чтобы написать')
-                : 'Сообщение...';
+            inp.disabled = noTarget || readOnly;
+            inp.placeholder = readOnly
+                ? 'Писать в канале могут только админы'
+                : (noTarget
+                    ? (servers ? 'Выберите канал, чтобы написать' : 'Выберите собеседника, чтобы написать')
+                    : 'Сообщение...');
         }
         for (const id of ['attachBtn', 'coinTransferBtn']) {
             const control = document.getElementById(id);
-            if (control) control.disabled = noTarget;
+            if (control) control.disabled = noTarget || readOnly;
         }
         this.syncGifButton?.();
     }

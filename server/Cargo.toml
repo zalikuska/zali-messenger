@@ -257,3 +257,7 @@ path = "../tests/guest_money.rs"
 [[test]]
 name = "antifraud"
 path = "../tests/antifraud.rs"
+
+[[test]]
+name = "spaces"
+path = "../tests/spaces.rs"

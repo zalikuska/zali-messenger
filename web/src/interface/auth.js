@@ -407,6 +407,8 @@ ZaliMixin(ZaliInterface, class {
         if (contactAddBtn) {
             contactAddBtn.disabled = !enabled;
         }
+        const spaceAddBtn = document.getElementById('spaceAddBtn');
+        if (spaceAddBtn) spaceAddBtn.disabled = !enabled;
         if (!enabled) {
             this.exitContactAddMode({ restoreSearch: false });
             this.setContactStatus('');

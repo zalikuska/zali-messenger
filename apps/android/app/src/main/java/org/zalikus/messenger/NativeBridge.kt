@@ -3659,6 +3659,21 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         mainHandler.post { webView.evaluateJavascript(js, null) }
     }
 
+    /** Ссылка из браузера: страница сама ждёт интерфейс и вход, затем открывает (deep_links.js). */
+    fun openExternalLink(link: String) {
+        val js = """
+            (function open(attempt) {
+              var ui = window.__ZALI_INTERFACE;
+              if (ui && ui.openZaliLink) {
+                ui.openZaliLink(${JSONObject.quote(link)});
+              } else if (attempt < 60) {
+                setTimeout(function () { open(attempt + 1); }, 250);
+              }
+            })(0);
+        """.trimIndent()
+        mainHandler.post { webView.evaluateJavascript(js, null) }
+    }
+
     private fun setConnectionStatusJs(connected: Boolean) {
         webView.evaluateJavascript("window.setConnectionStatus && window.setConnectionStatus($connected);", null)
     }

@@ -53,6 +53,12 @@ ZaliMixin(ZaliInterface, class {
     /** Списки контактов и каналов сервера. Вызывается только из bindEvents(). */
     bindContactListEvents() {
         this.bindEmptyActionEvents();
+        // «Новая группа или канал» рядом с «+» (spaces.js).
+        const spaceAddBtn = document.getElementById('spaceAddBtn');
+        if (spaceAddBtn) {
+            spaceAddBtn.innerHTML = this.uiIcon('users');
+            spaceAddBtn.addEventListener('click', () => this.openSpaceCreateModal());
+        }
         // 1. Click on contacts
         const contactsEl = document.getElementById('contacts');
         if (contactsEl) {
@@ -117,6 +123,12 @@ ZaliMixin(ZaliInterface, class {
                         void this.openProfile(name);
                         return;
                     }
+                }
+                const spaceRow = e.target.closest('.contact[data-space-id]');
+                if (spaceRow) {
+                    this.closeChatPanelModals();
+                    this.openSpace(spaceRow.dataset.spaceId);
+                    return;
                 }
                 const row = e.target.closest('.contact');
                 if (row && row.dataset.name) {
@@ -486,6 +498,8 @@ ZaliMixin(ZaliInterface, class {
         const chatHdrAva = document.getElementById('chatHdrAva');
         if (chatHdrAva) {
             chatHdrAva.addEventListener('click', () => {
+                // Группа или канал: профиль колонкой справа, как у человека (spaces.js).
+                if (this.inSpaceView?.()) { this.openSpaceProfile(this.S.activeServer); return; }
                 if (this.S.navMode === 'servers') return;
                 if (this.S.current) void this.openProfile(this.S.current);
             });
@@ -493,6 +507,14 @@ ZaliMixin(ZaliInterface, class {
 
         // Mobile chat app-bar back chevron: returns to the dialog list screen
         // via the same push-nav path a back-swipe uses.
+        // Шапка группы/канала целиком (аватарка, название, число участников) — вход в профиль; кнопки в ней
+        // (меню, звонок, «← К постам») работают сами по себе.
+        document.getElementById('chatHdr')?.addEventListener('click', (e) => {
+            if (!this.inSpaceView?.()) return;
+            if (e.target.closest('[data-space-thread-close]')) { this.closeSpaceThread(); return; }
+            if (e.target.closest('button') || e.target.closest('#chatHdrAva')) return;
+            this.openSpaceProfile(this.S.activeServer);
+        });
         const chatBackBtn = document.getElementById('chatBackBtn');
         if (chatBackBtn) {
             chatBackBtn.addEventListener('click', () => this.openChatView({ showList: true }));
@@ -608,6 +630,20 @@ ZaliMixin(ZaliInterface, class {
                     const href = fileLink.getAttribute('href') || '';
                     const filename = fileLink.getAttribute('download') || fileLink.textContent || 'attachment';
                     this.downloadAttachmentFromHref(href, filename, { anchor: fileLink });
+                    return;
+                }
+                const spaceProfile = e.target.closest('[data-space-profile]');
+                if (spaceProfile) {
+                    this.openSpaceProfile(spaceProfile.getAttribute('data-space-profile'));
+                    return;
+                }
+                const commentsBtn = e.target.closest('[data-space-comments]');
+                if (commentsBtn) {
+                    this.openSpaceThread(commentsBtn.getAttribute('data-space-comments'));
+                    return;
+                }
+                if (e.target.closest('[data-space-thread-close]')) {
+                    this.closeSpaceThread();
                     return;
                 }
                 const quote = e.target.closest('.msg-quote[data-reply-target]');
