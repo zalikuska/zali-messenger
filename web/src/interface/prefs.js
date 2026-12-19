@@ -1328,13 +1328,13 @@ ZaliMixin(ZaliInterface, class {
             next.push(id);
             if (next.length >= 4) break;
         }
-        return next.length ? next : ['dm', 'servers', 'zalicoin', 'map'];
+        return next.length ? next : ['dm', 'servers', 'map'];
     }
 
     loadUiV2Segments() {
         try {
             const raw = localStorage.getItem(this.uiV2SegmentsStorageKey());
-            let list = this.normalizeUiV2Segments(raw ? JSON.parse(raw) : ['dm', 'servers', 'zalicoin', 'map']);
+            let list = this.normalizeUiV2Segments(raw ? JSON.parse(raw) : ['dm', 'servers', 'map']);
             // «Карта» появилась, когда разделов было не больше трёх: у тех, кто уже выбирал,
             // она добавляется один раз, если есть место; убрать её потом можно в настройках.
             const flag = 'zali_ui_v2_map_added_v1';
@@ -1347,7 +1347,7 @@ ZaliMixin(ZaliInterface, class {
             }
             return list;
         } catch (e) {
-            return ['dm', 'servers', 'zalicoin', 'map'];
+            return ['dm', 'servers', 'map'];
         }
     }
 

@@ -496,7 +496,7 @@ function scrollAndRedeliveryDoNotRerender() {
     check('счётчик FPS выключен по умолчанию и без цикла в выключенном виде',
         /=== '1'/.test(fps) && /cancelAnimationFrame\(meter\.raf\)/.test(fps) && /observer\?\.disconnect\(\)/.test(fps) && /interface\/fps_meter\.js/.test(manifest)
         // Тумблер — в категории «Для разработчиков» (карточка без категории падала в «Приложение»).
-        && /id: 'dev'[^\n]*sections: \['perf'/.test(src('interface/sidebar_settings.js')),
+        && /id: 'dev'[^\n]*sections: \[[^\]]*'perf'/.test(src('interface/sidebar_settings.js')),
         'fps_meter.js включается без явного выбора или не останавливает rAF/наблюдатель');
 }
 

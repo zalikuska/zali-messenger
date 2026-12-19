@@ -310,7 +310,8 @@
     "GEO_WATCH": {
       "fields": [
         "active",
-        "background"
+        "background",
+        "prompt"
       ]
     },
     "SCREEN_ROTATION": {

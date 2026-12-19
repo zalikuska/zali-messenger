@@ -1101,6 +1101,7 @@ ZaliMixin(ZaliInterface, class {
         if (document.getElementById('viewMap')?.classList.contains('active')) {
             // Сначала меню «Делиться» и окно круга, потом сам экран.
             if (this.geoCloseMenu?.() || this.closeGeoCircleDialog?.() || this.geoStopPlacing?.()) return true;
+            if (this.geoSheetState && this.geoSheetState() !== 'closed') { this.geoSetSheet('closed'); return true; }
             this.openChatView({ showList: true });
             return true;
         }

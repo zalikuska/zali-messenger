@@ -2761,7 +2761,7 @@ struct WebView {
                     GeoLocationService.shared.emit = { [weak self] json in
                         DispatchQueue.main.async { self?.runJavaScript("window.receiveNativeGeo && window.receiveNativeGeo(\(json));") }
                     }
-                    GeoLocationService.shared.sync(active: (dict["active"] as? Bool) ?? false)
+                    GeoLocationService.shared.sync(active: (dict["active"] as? Bool) ?? false, prompt: (dict["prompt"] as? Bool) ?? true)
 
                 case .callState, .screenRotation, .clearNotifications, .stageAttachment:
                     // Android-only: сервис переднего плана на время звонка

@@ -12,6 +12,10 @@ const GEO_VIEW_KEY = 'zali_geo_view_v1';
 const GEO_PANEL_COLLAPSED_KEY = 'zali_geo_panel_collapsed_v1';
 /** Точка старше этого рисуется приглушённой: человек делится, но устройство молчит. */
 const GEO_STALE_MS = 5 * 60 * 1000;
+/** Устройства человека «вместе», если точки ближе этого (или их погрешностей). */
+const GEO_DEVICE_NEAR_M = 150;
+/** Устройство, молчащее на столько дольше самого свежего, на карте не показывается. */
+const GEO_DEVICE_STALE_MS = 2 * 60 * 60 * 1000;
 const GEO_SHARE_OPTIONS = [
     { label: '15 минут', ms: 15 * 60 * 1000 },
     { label: '1 час', ms: 60 * 60 * 1000 },
@@ -54,7 +58,25 @@ ZaliMixin(ZaliInterface, class {
         const view = document.getElementById('viewMap');
         if (!view?.classList.contains('active')) return;
         view.classList.remove('active');
+        this.geoPlacePanel();
         this.geoOnViewHidden();
+    }
+
+    /** Меню карты на компьютере — в левой колонке вместо списка диалогов (решение
+     *  пользователя 2026-12-19), на телефоне — шторка поверх карты, как раньше. */
+    geoPlacePanel() {
+        const panel = document.getElementById('geoPanel');
+        const sidebar = document.querySelector('.sidebar');
+        const home = document.querySelector('#viewMap .gm-view');
+        if (!panel || !sidebar || !home) return;
+        const inSidebar = this.geoViewActive() && !this.isMobileLayout?.();
+        if (inSidebar && panel.parentElement !== sidebar) {
+            sidebar.insertBefore(panel, document.getElementById('sidebarSettings')?.nextSibling || null);
+        } else if (!inSidebar && panel.parentElement !== home) {
+            home.appendChild(panel);
+        }
+        panel.classList.toggle('is-in-sidebar', inSidebar);
+        document.body.toggleAttribute('data-geo-sidebar', inSidebar);
     }
 
     /** Ушли с экрана карты — слежка за позицией остаётся только ради шаринга. */
@@ -137,7 +159,15 @@ ZaliMixin(ZaliInterface, class {
         const view = document.getElementById('viewMap');
         if (!view || view.dataset.geoBound) return;
         view.dataset.geoBound = '1';
-        view.addEventListener('click', (e) => this.onGeoViewClick(e));
+        // Панель на компьютере живёт в левой колонке (geoPlacePanel), вне #viewMap: свои
+        // обработчики, а у экрана карты клики изнутри панели не считаются второй раз.
+        const panel = document.getElementById('geoPanel');
+        panel?.addEventListener('click', (e) => this.onGeoViewClick(e));
+        if (panel) this.bindGeoSheetSwipe(panel);
+        view.addEventListener('click', (e) => {
+            if (panel && panel.contains(e.target)) return;
+            this.onGeoViewClick(e);
+        });
         view.addEventListener('keydown', (e) => {
             if (e.key === 'Escape' && (this.geo?.menu || this.geo?.placing)) {
                 e.preventDefault();
@@ -172,7 +202,8 @@ ZaliMixin(ZaliInterface, class {
             case 'zoom-out': geo.map?.zoomBy(-1); break;
             case 'locate': this.geoLocateMe(); break;
             case 'new': this.openGeoCircleDialog(); break;
-            case 'sheet': this.geoToggleSheet(); break;
+            case 'sheet-menu': this.geoSetSheet(this.geoSheetState() === 'closed' ? 'peek' : 'closed'); break;
+            case 'sheet': if (Date.now() - (this._geoSheetSwiped || 0) > 400) this.geoToggleSheet(); break;
             case 'collapse': this.geoTogglePanelCollapsed(); break;
             case 'toggle':
                 geo.expanded = geo.expanded === circleId ? '' : circleId;
@@ -240,7 +271,7 @@ ZaliMixin(ZaliInterface, class {
         const map = document.getElementById('geoMap')?.getBoundingClientRect();
         const panel = document.getElementById('geoPanel')?.getBoundingClientRect();
         const base = { top: 72, right: 72, bottom: 72, left: 72 };
-        if (!map || !panel || !panel.width) return base;
+        if (!map || !panel || !panel.width || panel.classList.contains('is-in-sidebar')) return base;
         if (this.isMobileLayout?.()) return { ...base, bottom: Math.max(72, map.bottom - panel.top + 72) };
         return { ...base, left: Math.max(72, panel.right - map.left + 48) };
     }
@@ -270,12 +301,51 @@ ZaliMixin(ZaliInterface, class {
         document.querySelector('#geoPanel [data-geo-act="collapse"]')?.focus({ preventScroll: true });
     }
 
-    geoToggleSheet() {
+    /** Телефон: лист меню карты — 'closed' (только заголовок), 'peek' (по умолчанию), 'open'.
+     *  Тап по ручке: peek ⇄ open, из closed — в peek; свайп по ручке или заголовку — шаг
+     *  вниз/вверх; «назад» — свернуть до заголовка (2026-12-19: лист нельзя было убрать). */
+    geoSheetState() {
+        const panel = document.getElementById('geoPanel');
+        if (!panel) return 'peek';
+        if (panel.classList.contains('is-open')) return 'open';
+        return panel.classList.contains('is-closed') ? 'closed' : 'peek';
+    }
+
+    geoSetSheet(state) {
         const panel = document.getElementById('geoPanel');
         if (!panel) return;
-        const open = !panel.classList.contains('is-open');
-        panel.classList.toggle('is-open', open);
-        panel.querySelector('[data-geo-act="sheet"]')?.setAttribute('aria-expanded', String(open));
+        panel.classList.toggle('is-open', state === 'open');
+        panel.classList.toggle('is-closed', state === 'closed');
+        panel.querySelector('[data-geo-act="sheet"]')?.setAttribute('aria-expanded', String(state === 'open'));
+    }
+
+    geoToggleSheet() {
+        this.geoSetSheet(this.geoSheetState() === 'peek' ? 'open' : 'peek');
+    }
+
+    geoStepSheet(dir) {
+        const order = ['closed', 'peek', 'open'];
+        const i = order.indexOf(this.geoSheetState());
+        this.geoSetSheet(order[Math.max(0, Math.min(2, i + dir))]);
+    }
+
+    bindGeoSheetSwipe(panel) {
+        let start = null;
+        panel.addEventListener('pointerdown', (e) => {
+            if (!this.isMobileLayout?.() || panel.classList.contains('is-in-sidebar')) return;
+            if (!e.target.closest('.gm-sheet-handle, .gm-head') || e.target.closest('.gm-head button')) return;
+            start = { y: e.clientY, id: e.pointerId };
+        });
+        const end = (e) => {
+            if (!start || e.pointerId !== start.id) return;
+            const dy = e.clientY - start.y;
+            start = null;
+            if (Math.abs(dy) < 28) return;
+            this._geoSheetSwiped = Date.now();
+            this.geoStepSheet(dy > 0 ? -1 : 1);
+        };
+        panel.addEventListener('pointerup', end);
+        panel.addEventListener('pointercancel', () => { start = null; });
     }
 
     // ---- Отрисовка -----------------------------------------------------------------------
@@ -290,19 +360,45 @@ ZaliMixin(ZaliInterface, class {
             geo.locateWanted = false;
             geo.map.fitPoints([geo.myPos], { padding: this.geoMapInsets(), animate: !!geo.userMoved });
         }
+        this.geoPlacePanel();
         this.renderGeoMarkers();
         if (!peopleOnly) this.renderGeoPanel();
         this.geoSyncTicker();
     }
 
-    /** Свежайшая точка человека по всем кругам. */
+    /** Свежайшая точка человека по всем кругам и устройствам. */
     geoPersonPoint(username) {
         let best = null;
         for (const [key, p] of this.geo?.people || []) {
-            if (key.slice(key.indexOf('|') + 1) !== username) continue;
+            if (key.split('|')[1] !== username) continue;
             if (!best || p.at > best.at) best = p;
         }
         return best;
+    }
+
+    /**
+     * Где показать человека: одна точка, если все его устройства рядом (или устройство одно),
+     * иначе — точка на каждое устройство со значком телефона/ноутбука/ПК (2026-12-19).
+     * Устройство, молчащее на 2 ч дольше самого свежего, не показывается: оставленный дома
+     * ноутбук не должен спорить с телефоном в кармане.
+     */
+    geoPersonPlaces(points) {
+        const list = [...points].sort((a, b) => b.at - a.at);
+        const fresh = list[0];
+        const live = list.filter(p => fresh.at - p.at <= GEO_DEVICE_STALE_MS);
+        const dist = window.ZaliGeoMap?.distance;
+        const together = live.length < 2 || !dist
+            || live.every(p => dist(fresh, p) <= Math.max(GEO_DEVICE_NEAR_M, (fresh.acc || 0) + (p.acc || 0)));
+        return together ? [{ p: fresh, split: false }] : live.map(p => ({ p, split: true }));
+    }
+
+    geoDeviceBadge(kind) {
+        const icons = {
+            phone: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="3" width="10" height="18" rx="2.5"/><path d="M11 17.5h2"/></svg>',
+            laptop: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="10" rx="1.5"/><path d="M3 19h18"/></svg>',
+            pc: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M9 20h6M12 16v4"/></svg>',
+        };
+        return icons[kind] ? `<span class="gm-dev" data-kind="${this.esc(kind)}">${icons[kind]}</span>` : '';
     }
 
     renderGeoMarkers() {
@@ -310,15 +406,23 @@ ZaliMixin(ZaliInterface, class {
         const map = geo?.map;
         if (!map) return;
         const wanted = new Set();
+        // человек → устройство → свежайшая точка по всем кругам
         const people = new Map();
         for (const [key, p] of geo.people) {
-            const user = key.slice(key.indexOf('|') + 1);
-            const prev = people.get(user);
-            if (!prev || p.at > prev.at) people.set(user, p);
+            const [, user = '', device = ''] = key.split('|');
+            if (!people.has(user)) people.set(user, new Map());
+            const devices = people.get(user);
+            const prev = devices.get(device);
+            if (!prev || p.at > prev.at) devices.set(device, p);
         }
         const now = Date.now();
-        for (const [user, p] of people) {
-            const id = `p:${user}`;
+        const places = [];
+        for (const [user, devices] of people) {
+            for (const place of this.geoPersonPlaces(devices.values())) places.push({ user, ...place });
+        }
+        for (const { user, p, split } of places) {
+            const id = split ? `p:${user}:${p.device}` : `p:${user}`;
+            const kindLabel = split ? ({ phone: 'телефон', laptop: 'ноутбук', pc: 'компьютер' })[p.kind] || 'устройство' : '';
             wanted.add(id);
             const el = this.geoMarkerEl(id, () => {
                 const node = document.createElement('div');
@@ -333,10 +437,10 @@ ZaliMixin(ZaliInterface, class {
             el.style.setProperty('--gm-acc', String(Math.min(p.acc || 0, 2000)));
             const html = `
                 <span class="gm-acc" aria-hidden="true"></span>
-                <span class="gm-pin">${this.renderAvatarHTML(user, 'gm-ava-img')}</span>
-                <span class="gm-label"><strong>${this.esc(user)}</strong><span>${this.esc(this.geoAgo(p.at))}</span></span>`;
+                <span class="gm-pin">${this.renderAvatarHTML(user, 'gm-ava-img')}</span>${split ? this.geoDeviceBadge(p.kind || 'phone') : ''}
+                <span class="gm-label"><strong>${this.esc(user)}</strong><span>${this.esc(kindLabel ? `${kindLabel} · ${this.geoAgo(p.at)}` : this.geoAgo(p.at))}</span></span>`;
             this.setHTMLIfChanged ? this.setHTMLIfChanged(el, html) : (el.innerHTML = html);
-            el.setAttribute('aria-label', `${user}, ${this.geoAgo(p.at)}`);
+            el.setAttribute('aria-label', `${user}${kindLabel ? `, ${kindLabel}` : ''}, ${this.geoAgo(p.at)}`);
             map.setMarker(id, p.lat, p.lon, el);
         }
         if (geo.myPos) {
@@ -420,7 +524,7 @@ ZaliMixin(ZaliInterface, class {
         const invites = circles.filter(c => c.myStatus === 'invited');
         const mine = circles.filter(c => c.myStatus === 'active');
         const status = this.geoStatusText();
-        const collapsed = this.geoPanelCollapsed();
+        const collapsed = this.geoPanelCollapsed() && !panel.classList.contains('is-in-sidebar');
         panel.classList.toggle('is-collapsed', collapsed);
 
         const inviteRows = invites.map((c) => `

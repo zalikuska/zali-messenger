@@ -624,3 +624,37 @@ async fn vector_basemap_is_proxied_and_cached() {
     let (status, _) = call(&off, &oleg, Method::GET, "/api/geo/vt/0/0/0.pbf", None).await;
     assert_eq!(status, 404, "без векторной подложки клиент берёт растровую");
 }
+
+#[tokio::test]
+async fn each_device_keeps_its_own_point() {
+    let app = spawn_app().await;
+    let anna = register_user(&app, "c7_anna", PASSWORD).await;
+    let boris = register_user(&app, "c7_boris", PASSWORD).await;
+    let id = create_group(&app, &anna, "Двое", &["c7_boris"]).await;
+    accept(&app, &boris, &id).await;
+    assert_eq!(share(&app, &anna, &id, None, false).await, 204);
+
+    let post = |device: &'static str, blob: &'static str| {
+        let body = json!({ "device": device, "items": [{ "circleId": id, "blobs": { "c7_boris": blob } }] });
+        call(&app, &anna, Method::POST, "/api/geo/positions", Some(body))
+    };
+    // Телефон и ноутбук шлют подряд — частота считается на устройство, точки не перетираются.
+    let (status, body) = post("phone-1", "UEhPTkU").await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = post("laptop-1", "TEFQVE9Q").await;
+    assert_eq!(status, 200, "{body}");
+    let (status, _) = post("phone-1", "UEhPTkU").await;
+    assert_eq!(status, 429);
+    let (status, _) = post("bad device!", "QUJD").await;
+    assert_eq!(status, 400);
+
+    let view = geo_state(&app, &boris).await;
+    let mut devices: Vec<String> = view["positions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["device"].as_str().unwrap().to_string())
+        .collect();
+    devices.sort();
+    assert_eq!(devices, vec!["laptop-1", "phone-1"], "{view}");
+}

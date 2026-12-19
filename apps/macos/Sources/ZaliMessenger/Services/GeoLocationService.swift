@@ -20,7 +20,9 @@ final class GeoLocationService: NSObject, CLLocationManagerDelegate {
     private var active = false
 
     /// GEO_WATCH. Вызывается с главного потока (обработчик моста).
-    func sync(active: Bool) {
+    /// `prompt: false` — системный запрос разрешения не показывать (вкладка «Карта» закрыта):
+    /// уже выданное разрешение работает сразу, невыданное ждёт открытия вкладки.
+    func sync(active: Bool, prompt: Bool = true) {
         self.active = active
         if !active {
             manager?.stopUpdatingLocation()
@@ -37,7 +39,7 @@ final class GeoLocationService: NSObject, CLLocationManagerDelegate {
         switch manager.authorizationStatus {
         case .notDetermined:
             // Ответ придёт в locationManagerDidChangeAuthorization — там и начнём.
-            manager.requestWhenInUseAuthorization()
+            if prompt { manager.requestWhenInUseAuthorization() }
         case .denied, .restricted:
             emitError("denied")
         default:

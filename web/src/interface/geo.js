@@ -86,7 +86,7 @@ ZaliMixin(ZaliInterface, class {
                 const state = await this.geoApi('/api/geo/state', { interactive: !quiet });
                 geo.state = state;
                 // Точки тех, кто перестал делиться, — вон с карты сразу.
-                const live = new Set((state.positions || []).map(p => `${p.circleId}|${p.from}`));
+                const live = new Set((state.positions || []).map(p => `${p.circleId}|${p.from}|${p.device || ''}`));
                 for (const key of [...geo.people.keys()]) if (!live.has(key)) geo.people.delete(key);
                 await Promise.all((state.positions || []).map(p => this.geoAcceptPosition(p)));
                 await this.geoAcceptMarks(state.marks);
@@ -224,7 +224,8 @@ ZaliMixin(ZaliInterface, class {
     async geoAcceptPosition(item) {
         const geo = this.geoInit();
         const value = await this.geoDecrypt(item.from, 'pos', item.circleId, item.blob);
-        const key = `${item.circleId}|${item.from}`;
+        // Ключ — круг|человек|устройство: телефон и ноутбук одного человека — разные точки.
+        const key = `${item.circleId}|${item.from}|${item.device || ''}`;
         if (!value || !Number.isFinite(value.lat) || !Number.isFinite(value.lon)) {
             this.trace?.(`geo: не расшифровал точку ${key}`);
             return false;
@@ -237,8 +238,36 @@ ZaliMixin(ZaliInterface, class {
             acc: Number(value.acc) || 0,
             at: Number(value.at) || Number(item.at) || Date.now(),
             recv: Number(item.at) || Date.now(),
+            device: String(item.device || ''),
+            kind: ['phone', 'laptop', 'pc'].includes(value.kind) ? value.kind : '',
         });
         return true;
+    }
+
+    /** Свой id устройства для точек (ключ на сервере). Отдельный от installId: его видят
+     *  участники круга, а installId — только сервер. */
+    geoDeviceId() {
+        if (this._geoDeviceId) return this._geoDeviceId;
+        const storageKey = 'zali_geo_device_v1';
+        let id = '';
+        try { id = String(localStorage.getItem(storageKey) || ''); } catch (e) {}
+        if (!/^[A-Za-z0-9_-]{8,40}$/.test(id)) {
+            try { id = this.randomBase64(18).replace(/[+/=]/g, '').slice(0, 20); } catch (e) { id = ''; }
+            try { if (id) localStorage.setItem(storageKey, id); } catch (e) {}
+        }
+        this._geoDeviceId = id;
+        return id;
+    }
+
+    /** Что за устройство — для значка в углу маркера: телефон, ноутбук или компьютер. */
+    geoDeviceKind() {
+        const platform = window.__ZALI_NATIVE_PLATFORM || '';
+        if (platform === 'android' || platform === 'ios') return 'phone';
+        if (platform === 'macos') return 'laptop';
+        if (platform === 'windows') return 'pc';
+        const ua = navigator.userAgent || '';
+        if (/Android|iPhone|iPad|Mobile/i.test(ua) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(ua))) return 'phone';
+        return /Macintosh/.test(ua) ? 'laptop' : 'pc';
     }
 
     // ---- Круги и шаринг ----------------------------------------------------------------
@@ -353,21 +382,34 @@ ZaliMixin(ZaliInterface, class {
     }
 
     /** Сказать оболочке, нужна ли позиция и нужна ли она за экраном (только если что-то изменилось). */
-    geoSyncNativeWatch(active, background) {
+    geoSyncNativeWatch(active, background, prompt = true) {
         const geo = this.geoInit();
-        const key = `${active ? 1 : 0}|${background ? 1 : 0}`;
+        const key = `${active ? 1 : 0}|${background ? 1 : 0}|${prompt ? 1 : 0}`;
         if (geo.nativeWatchKey === key) return;
         geo.nativeWatchKey = key;
-        this.postNativeMessage({ type: NativeMessageTypes.GEO_WATCH, active: !!active, background: !!background });
+        this.postNativeMessage({ type: NativeMessageTypes.GEO_WATCH, active: !!active, background: !!background, prompt: !!prompt });
     }
 
     /** Следить за позицией, пока она кому-то нужна: открыт экран карты или я делюсь. */
     geoSyncWatch() {
         const geo = this.geoInit();
+        // Системный запрос разрешения — только из вкладки «Карта» (2026-12-19). Включённый
+        // шаринг при уже выданном разрешении работает сразу; невыданное ждёт вкладки
+        // (оболочкам — `prompt: false`, браузеру — проверка Permissions API).
+        const viewActive = !!this.geoViewActive?.();
         const sharing = this.geoSharingCircles().length > 0;
-        const need = !!this.S?.session?.token && (this.geoViewActive?.() || sharing);
+        const need = !!this.S?.session?.token && (viewActive || sharing);
         if (this.geoNativeAvailable()) {
-            this.geoSyncNativeWatch(need, need && sharing);
+            this.geoSyncNativeWatch(need, need && sharing, viewActive);
+        } else if (need && !viewActive && geo.webGeoGranted !== true) {
+            // Браузер: без вкладки слежка только при уже выданном разрешении — иначе
+            // watchPosition показал бы запрос. Ответ асинхронный, затем повтор.
+            if (geo.webGeoGranted === undefined && navigator.permissions?.query) {
+                geo.webGeoGranted = null;
+                navigator.permissions.query({ name: 'geolocation' })
+                    .then((st) => { geo.webGeoGranted = st.state === 'granted'; if (geo.webGeoGranted) this.geoSyncWatch(); })
+                    .catch(() => { geo.webGeoGranted = false; });
+            }
         } else if (need && geo.watchId === null && this.geoSupported()) {
             try {
                 geo.watchId = navigator.geolocation.watchPosition(
@@ -428,7 +470,7 @@ ZaliMixin(ZaliInterface, class {
         geo.sending = true;
         try {
             const me = String(this.myName() || '').toLowerCase();
-            const payload = { lat: pos.lat, lon: pos.lon, acc: pos.acc, at: pos.at };
+            const payload = { lat: pos.lat, lon: pos.lon, acc: pos.acc, at: pos.at, kind: this.geoDeviceKind() };
             const items = [];
             for (const circle of circles) {
                 const blobs = {};
@@ -440,7 +482,7 @@ ZaliMixin(ZaliInterface, class {
                 if (Object.keys(blobs).length) items.push({ circleId: circle.id, blobs });
             }
             if (!items.length) return;
-            const res = await this.geoApi('/api/geo/positions', { method: 'POST', body: { items }, interactive: false });
+            const res = await this.geoApi('/api/geo/positions', { method: 'POST', body: { items, device: this.geoDeviceId() }, interactive: false });
             geo.lastSent = { lat: pos.lat, lon: pos.lon, at: now };
             // Шаринг погас на сервере (срок, вышли из круга) — обновить кнопки.
             if ((res?.rejected || []).length) void this.geoRefresh({ quiet: true });

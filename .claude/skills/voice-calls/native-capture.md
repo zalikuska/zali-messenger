@@ -262,8 +262,15 @@ AGC поднимает шум в паузах), `gate_closed_ratio` / `gate_dept
 применяет мьют к новой дорожке. Проверка — `scripts/voice_doctor/check_mic_recovery.mjs`. **Жёлтая рамка WGC:**
 `Capture::start` (`screen.rs`) один раз на процесс просит `GraphicsCaptureAccess::Borderless` и пишет в `zali-win.log`
 итог (`borderless capture access = …`, `capture border cannot be disabled`) — раньше ошибка `SetIsBorderRequired`
-глоталась. Все сеансы WGC, включая превью в «Что показать», идут через `Capture::start`. Если рамка осталась —
-смотри эти строки; на Windows 10 до 21H1 убрать её нельзя.
+глоталась. Все сеансы захвата, включая превью в «Что показать», идут через `Capture::start`. `SetIsBorderRequired`
+появился в build 20348 (Windows 11), у Windows 10 потолок 19045 — **на Windows 10 рамку WGC убрать нельзя вообще**
+(жалоба 2026-12-19). Поэтому для экрана целиком (не окна) при отказе `SetIsBorderRequired` `Capture::start` берёт
+DXGI Desktop Duplication (`Duplication` в `screen.rs`): кадр копируется в кольцо из 4 текстур, указатель рисуется
+GDI-ем (`DrawIconEx` по `PointerPosition` без вычета горячей точки), при потере доступа дубликат пересоздаётся раз в
+500 мс. Строка журнала `capture border cannot be disabled (desktop duplication instead)`; если и дубликат не открылся —
+`desktop duplication unavailable, yellow frame stays` (второй монитор на другом GPU ноутбука, `DuplicateOutput` отказал).
+**Окна на Windows 10 по-прежнему с рамкой** (и превью окон в «Что показать» мигают рамкой). Собрано только
+`cargo xwin check`, на живой Windows 10 не проверено: повёрнутый монитор, UAC/экран блокировки, вид указателя.
 
 ### Где платформы расходятся (осознанно)
 

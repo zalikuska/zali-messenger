@@ -62,6 +62,8 @@ object GeoTracker {
     private var visible = true
     private var listeningMode: String? = null   // "fg" | "bg" | null
     private var asking = false
+    /** Можно ли показать системный запрос разрешения: только из открытой вкладки «Карта». */
+    private var mayPrompt = true
     private var lastGps: Location? = null
 
     private val listener = object : LocationListener {
@@ -78,8 +80,9 @@ object GeoTracker {
             ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
 
     /** GEO_WATCH из веба. */
-    fun sync(context: Context, active: Boolean, background: Boolean) = main.post {
+    fun sync(context: Context, active: Boolean, background: Boolean, prompt: Boolean = true) = main.post {
         appContext = context.applicationContext
+        mayPrompt = prompt
         wantActive = active
         wantBackground = active && background
         apply()
@@ -103,6 +106,7 @@ object GeoTracker {
             GeoShareService.stop(context)
             // Спрашиваем только с экрана: из фона системный диалог не покажется.
             val ask = requestPermission
+            if (!mayPrompt && !asking) return
             if (visible && ask != null && !asking) {
                 asking = true
                 ask { granted ->

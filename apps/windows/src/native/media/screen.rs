@@ -41,7 +41,7 @@ use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, IDXGISurface1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW, ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR, IWICImagingFactory,
@@ -55,8 +55,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetAncestor, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindow, IsWindowVisible, GA_ROOT, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+    DrawIconEx, EnumWindows, GetAncestor, GetCursorInfo, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, GA_ROOT, GWL_EXSTYLE, HICON, WS_EX_TOOLWINDOW,
 };
 
 const MONITORINFOF_PRIMARY: u32 = 1;
@@ -284,9 +284,23 @@ fn frame_texture(frame: &Direct3D11CaptureFrame) -> Result<ID3D11Texture2D> {
     unsafe { access.GetInterface::<ID3D11Texture2D>() }
 }
 
+/// Кадр захвата: текстура и размер содержимого. У WGC кадр держит поверхность пула
+/// (вернётся в пул, когда `Shot` отпустят), у Desktop Duplication — своя текстура из кольца.
+struct Shot {
+    texture: ID3D11Texture2D,
+    content: SizeInt32,
+    _frame: Option<Direct3D11CaptureFrame>,
+}
+
+enum Backend {
+    /// Windows.Graphics.Capture: рисует жёлтую рамку, если её нельзя отключить (Windows 10).
+    Wgc { pool: Direct3D11CaptureFramePool, session: GraphicsCaptureSession },
+    /// DXGI Desktop Duplication: рамки нет, только мониторы.
+    Dxgi(Box<Duplication>),
+}
+
 struct Capture {
-    pool: Direct3D11CaptureFramePool,
-    session: GraphicsCaptureSession,
+    backend: Backend,
     pool_size: SizeInt32,
 }
 
@@ -304,46 +318,79 @@ fn request_borderless_access() {
 }
 
 /// Рамку убрать не вышло — пишем в журнал один раз, чтобы по отчёту было видно причину.
-fn log_border_failure(error: &windows::core::Error) {
+fn log_border_failure(error: &windows::core::Error, fallback: &str) {
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if !LOGGED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("[ZALI][WIN] media screen: capture border cannot be disabled (yellow frame stays): {}", super::com::describe(error).1);
+        tracing::warn!("[ZALI][WIN] media screen: capture border cannot be disabled ({fallback}): {}", super::com::describe(error).1);
+    }
+}
+
+fn log_duplication_failure(error: &windows::core::Error) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::warn!("[ZALI][WIN] media screen: desktop duplication unavailable, yellow frame stays: {}", super::com::describe(error).1);
     }
 }
 
 impl Capture {
-    fn start(d3d: &D3d, item: &GraphicsCaptureItem, buffers: i32, cursor: bool) -> Result<Self> {
+    /// `monitor` — для экрана целиком: если рамку WGC отключить нельзя (Windows 10 — метода нет),
+    /// кадры берутся через Desktop Duplication, у которой рамки нет. Окна остаются на WGC.
+    fn start(d3d: &D3d, item: &GraphicsCaptureItem, buffers: i32, cursor: bool, monitor: Option<HMONITOR>) -> Result<Self> {
         let size = item.Size()?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, buffers, size)?;
         let session = pool.CreateCaptureSession(item)?;
         let _ = session.SetIsCursorCaptureEnabled(cursor);
         // Жёлтая рамка вокруг захватываемого: на Windows 11 её можно убрать, на 10 —
-        // метод отсутствует или требует разрешения; ошибка не мешает захвату.
+        // метод отсутствует (появился в build 20348, у Windows 10 потолок 19045).
         // Без запроса доступа «без рамки» часть сборок Windows всё равно рисует рамку
         // (жалоба 2026-11-29: «иногда жёлтая рамка вокруг экрана»), поэтому доступ
         // запрашивается один раз на процесс, а итог пишется в журнал — раньше ошибка
         // проглатывалась и причину рамки было не узнать.
         request_borderless_access();
-        match session.SetIsBorderRequired(false) {
-            Ok(()) => {}
-            Err(error) => log_border_failure(&error),
+        if let Err(error) = session.SetIsBorderRequired(false) {
+            if let Some(monitor) = monitor {
+                match Duplication::open(d3d, monitor, cursor) {
+                    Ok(dup) => {
+                        log_border_failure(&error, "desktop duplication instead");
+                        let _ = session.Close();
+                        let _ = pool.Close();
+                        let pool_size = dup.size;
+                        return Ok(Self { backend: Backend::Dxgi(Box::new(dup)), pool_size });
+                    }
+                    Err(dup_error) => {
+                        log_border_failure(&error, "no fallback");
+                        log_duplication_failure(&dup_error);
+                    }
+                }
+            } else {
+                log_border_failure(&error, "window capture, yellow frame stays");
+            }
         }
         session.StartCapture()?;
-        Ok(Self { pool, session, pool_size: size })
+        Ok(Self { backend: Backend::Wgc { pool, session }, pool_size: size })
     }
 
-    /// Самый свежий кадр из пула (старые выбрасываются).
-    fn latest(&self) -> Option<Direct3D11CaptureFrame> {
-        let mut last = None;
-        while let Ok(frame) = self.pool.TryGetNextFrame() {
-            last = Some(frame);
+    /// Самый свежий кадр (старые выбрасываются).
+    fn latest(&mut self) -> Option<Shot> {
+        match &mut self.backend {
+            Backend::Wgc { pool, .. } => {
+                let mut last = None;
+                while let Ok(frame) = pool.TryGetNextFrame() {
+                    last = Some(frame);
+                }
+                let frame = last?;
+                let content = frame.ContentSize().ok()?;
+                let texture = frame_texture(&frame).ok()?;
+                Some(Shot { texture, content, _frame: Some(frame) })
+            }
+            Backend::Dxgi(dup) => dup.latest(),
         }
-        last
     }
 
     fn resize_if_needed(&mut self, d3d: &D3d, content: SizeInt32) {
+        let Backend::Wgc { pool, .. } = &self.backend else { return };
         if content.Width > 0 && content.Height > 0 && (content.Width != self.pool_size.Width || content.Height != self.pool_size.Height) {
-            if self.pool.Recreate(&d3d.winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, content).is_ok() {
+            if pool.Recreate(&d3d.winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, content).is_ok() {
                 self.pool_size = content;
             }
         }
@@ -352,8 +399,175 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
+        if let Backend::Wgc { pool, session } = &self.backend {
+            let _ = session.Close();
+            let _ = pool.Close();
+        }
+    }
+}
+
+/// Захват монитора через DXGI Desktop Duplication — без жёлтой рамки Windows 10.
+/// Дубликат отдаёт кадр только при изменении картинки (как WGC); указатель мыши в кадр
+/// не входит, поэтому рисуется поверх копии кадра через GDI. Потеря доступа (смена
+/// разрешения, экран блокировки, UAC) — дубликат пересоздаётся раз в 500 мс.
+struct Duplication {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    monitor: HMONITOR,
+    dup: Option<IDXGIOutputDuplication>,
+    /// Последний кадр рабочего стола без указателя.
+    desktop: ID3D11Texture2D,
+    /// Выданные кадры: слой SFU держит прошлый кадр до следующего, поэтому кольцо.
+    ring: Vec<ID3D11Texture2D>,
+    next: usize,
+    size: SizeInt32,
+    cursor: bool,
+    /// Положение указателя на экране, `None` — скрыт.
+    pointer: Option<(i32, i32)>,
+    dirty: bool,
+    has_image: bool,
+    last_open: Instant,
+}
+
+const DUP_RING: usize = 4;
+
+impl Duplication {
+    fn open(d3d: &D3d, monitor: HMONITOR, cursor: bool) -> Result<Self> {
+        let mut dup = Self {
+            device: d3d.device.clone(),
+            context: d3d.context.clone(),
+            monitor,
+            dup: None,
+            desktop: d3d.create_texture(2, 2, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE.0 as u32, 0)?,
+            ring: Vec::new(),
+            next: 0,
+            size: SizeInt32 { Width: 0, Height: 0 },
+            cursor,
+            pointer: None,
+            dirty: false,
+            has_image: false,
+            last_open: Instant::now(),
+        };
+        dup.reopen()?;
+        Ok(dup)
+    }
+
+    fn reopen(&mut self) -> Result<()> {
+        self.last_open = Instant::now();
+        unsafe {
+            // Монитор ищем среди выходов адаптера нашего устройства: дубликат принимает только
+            // устройство того же адаптера (на ноутбуке с двумя GPU второй монитор — отказ, WGC).
+            let adapter = self.device.cast::<IDXGIDevice>()?.GetAdapter()?;
+            let mut index = 0;
+            let output = loop {
+                let output = adapter.EnumOutputs(index)?;
+                if output.GetDesc()?.Monitor == self.monitor {
+                    break output;
+                }
+                index += 1;
+            };
+            let duplication = output.cast::<IDXGIOutput1>()?.DuplicateOutput(&self.device)?;
+            let desc: DXGI_OUTDUPL_DESC = duplication.GetDesc();
+            let (w, h) = (desc.ModeDesc.Width, desc.ModeDesc.Height);
+            if w == 0 || h == 0 {
+                return Err(windows::core::Error::from(E_FAIL));
+            }
+            if self.ring.is_empty() || self.size.Width != w as i32 || self.size.Height != h as i32 {
+                self.desktop = self.gdi_texture(w, h)?;
+                self.ring = (0..DUP_RING).map(|_| self.gdi_texture(w, h)).collect::<Result<_>>()?;
+                self.next = 0;
+                self.size = SizeInt32 { Width: w as i32, Height: h as i32 };
+                self.has_image = false;
+            }
+            self.dup = Some(duplication);
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Текстура с доступом из GDI (`GetDC`) — на ней рисуется указатель.
+    fn gdi_texture(&self, width: u32, height: u32) -> Result<ID3D11Texture2D> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32,
+        };
+        let mut texture = None;
+        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+        texture.ok_or_else(|| windows::core::Error::from(E_FAIL))
+    }
+
+    fn latest(&mut self) -> Option<Shot> {
+        if self.dup.is_none() {
+            if self.last_open.elapsed() < Duration::from_millis(500) || self.reopen().is_err() {
+                return None;
+            }
+        }
+        // Забираем всё накопленное: берём последнюю картинку и последнее положение указателя.
+        for _ in 0..8 {
+            let Some(dup) = self.dup.as_ref() else { break };
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource: Option<IDXGIResource> = None;
+            match unsafe { dup.AcquireNextFrame(0, &mut info, &mut resource) } {
+                Ok(()) => {
+                    if info.LastPresentTime != 0 {
+                        if let Some(texture) = resource.as_ref().and_then(|r| r.cast::<ID3D11Texture2D>().ok()) {
+                            unsafe { self.context.CopyResource(&self.desktop, &texture) };
+                            self.has_image = true;
+                            self.dirty = true;
+                        }
+                    }
+                    if info.LastMouseUpdateTime != 0 {
+                        let p = info.PointerPosition;
+                        self.pointer = p.Visible.as_bool().then_some((p.Position.x, p.Position.y));
+                        self.dirty = true;
+                    }
+                    drop(resource);
+                    let _ = unsafe { dup.ReleaseFrame() };
+                }
+                Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => break,
+                // ACCESS_LOST и прочее: дубликат мёртв, пересоздадим на следующем опросе.
+                Err(_) => {
+                    self.dup = None;
+                    self.last_open = Instant::now();
+                    break;
+                }
+            }
+        }
+        if !self.dirty || !self.has_image {
+            return None;
+        }
+        self.dirty = false;
+        let texture = self.ring[self.next].clone();
+        self.next = (self.next + 1) % self.ring.len();
+        unsafe { self.context.CopyResource(&texture, &self.desktop) };
+        if self.cursor {
+            if let Some((x, y)) = self.pointer {
+                self.draw_cursor(&texture, x, y);
+            }
+        }
+        Some(Shot { texture, content: self.size, _frame: None })
+    }
+
+    /// Указатель поверх кадра. DXGI отдаёт положение уже за вычетом горячей точки.
+    fn draw_cursor(&self, texture: &ID3D11Texture2D, x: i32, y: i32) {
+        unsafe {
+            let mut info = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+            if GetCursorInfo(&mut info).is_err() || info.flags.0 & CURSOR_SHOWING.0 == 0 || info.hCursor.is_invalid() {
+                return;
+            }
+            let Ok(surface) = texture.cast::<IDXGISurface1>() else { return };
+            let Ok(hdc) = surface.GetDC(false) else { return };
+            let _ = DrawIconEx(hdc, x, y, HICON(info.hCursor.0), 0, 0, 0, None, DI_NORMAL);
+            let _ = surface.ReleaseDC(None);
+        }
     }
 }
 
@@ -627,7 +841,11 @@ fn encode_jpeg(bgra: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
 /// Один кадр источника → `data:image/jpeg;base64,…` шириной ≤ `thumb_width`.
 fn thumbnail(d3d: &D3d, source: Source, thumb_width: usize, timeout: Duration) -> Option<String> {
     let item = create_item(source).ok()?;
-    let capture = Capture::start(d3d, &item, 1, false).ok()?;
+    let monitor = match source {
+        Source::Display(h) => Some(hmonitor(h)),
+        Source::Window(_) => None,
+    };
+    let mut capture = Capture::start(d3d, &item, 1, false, monitor).ok()?;
     let started = Instant::now();
     let frame = loop {
         if let Some(frame) = capture.latest() {
@@ -638,8 +856,8 @@ fn thumbnail(d3d: &D3d, source: Source, thumb_width: usize, timeout: Duration) -
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let content = frame.ContentSize().ok()?;
-    let texture = frame_texture(&frame).ok()?;
+    let content = frame.content;
+    let texture = frame.texture.clone();
     let (bgra, w, h) = read_bgra(d3d, &texture, content.Width.max(0) as u32, content.Height.max(0) as u32).ok()?;
     drop(frame);
     drop(capture);
@@ -1669,7 +1887,11 @@ pub fn run(ctx: StartContext) {
             Ok(())
         }));
     }
-    let mut capture = match Capture::start(&d3d, &item, 3, cursor) {
+    let monitor = match source {
+        Source::Display(h) => Some(hmonitor(h)),
+        Source::Window(_) => None,
+    };
+    let mut capture = match Capture::start(&d3d, &item, 3, cursor, monitor) {
         Ok(capture) => capture,
         Err(error) => return ctx.fail_win(&error, "захват экрана"),
     };
@@ -1728,7 +1950,7 @@ pub fn run(ctx: StartContext) {
     let mut last_size = (0u16, 0u16);
     let mut last_sent = Instant::now();
     let mut seq = 0u32;
-    let mut _held_frame: Option<Direct3D11CaptureFrame> = None;
+    let mut _held_frame: Option<Shot> = None;
     let mut window = Instant::now();
     let mut captured = 0u64;
     let mut idle_repeats = 0u64;
@@ -1861,8 +2083,8 @@ pub fn run(ctx: StartContext) {
         let frame_at = Instant::now();
         last_frame_at = frame_at;
         captured += 1;
-        let Ok(content) = frame.ContentSize() else { continue };
-        let Ok(texture) = frame_texture(&frame) else { continue };
+        let content = frame.content;
+        let texture = frame.texture.clone();
         // Окно поменяло размер — следующие кадры в пуле нового размера (текущий
         // дорисовываем по ContentSize).
         capture.resize_if_needed(&d3d, content);

@@ -653,6 +653,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
                 context,
                 active = dict.optBoolean("active", false),
                 background = dict.optBoolean("background", false),
+                prompt = dict.optBoolean("prompt", true),
             )
             "CALL_STATE" -> OngoingCallService.sync(
                 context,

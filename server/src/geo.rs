@@ -13,7 +13,7 @@
 //! * **Шаринг** (`geo_shares`): человек делится точкой в конкретном круге до `until` (мс) или
 //!   «пока не выключит» (`null`, но не дольше [`SHARE_MAX_SILENCE_MS`] без новых точек — см.
 //!   [`sweep`]). `trail` — его собственное согласие показывать след; включить его за другого нельзя.
-//! * **Точка** (`geo_positions`): последняя на тройку круг/отправитель/получатель. Перестал
+//! * **Точка** (`geo_positions`): последняя на круг/отправитель/устройство/получатель. Перестал
 //!   делиться, вышел или был удалён из круга — точки и следы удаляются сразу, не по TTL.
 //! * **След** (`geo_tracks`): сжатый трек за сутки, целиком пере-выкладывается владельцем
 //!   (сервер его не дополняет — он его не видит). Живёт [`TRACK_TTL_MS`] от последней выкладки.
@@ -102,6 +102,23 @@ fn now_ms() -> i64 {
 }
 
 pub(crate) async fn init_tables(pool: &SqlitePool) {
+    // Таблица точек 0.2b118 — без устройства в ключе. В ней только последние точки (через
+    // минуты их перешлют снова), поэтому её не переносят, а пересоздают.
+    let has_device = sqlx::query("SELECT 1 FROM pragma_table_info('geo_positions') WHERE name = 'device'")
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+    let exists = sqlx::query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'geo_positions'")
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+    if exists && !has_device {
+        sqlx::query("DROP TABLE geo_positions").execute(pool).await.expect("Ошибка миграции geo_positions");
+    }
     let statements = [
         "CREATE TABLE IF NOT EXISTS geo_circles (
             id TEXT PRIMARY KEY,
@@ -129,13 +146,17 @@ pub(crate) async fn init_tables(pool: &SqlitePool) {
             last_seen INTEGER NOT NULL,
             PRIMARY KEY (circle_id, username)
         )",
+        // Точка — на устройство отправителя (2026-12-19): телефон и ноутбук одного человека
+        // больше не перетирают друг друга. `device` — непрозрачный id установки, '' у
+        // старых клиентов.
         "CREATE TABLE IF NOT EXISTS geo_positions (
             circle_id TEXT NOT NULL,
             sender TEXT NOT NULL,
+            device TEXT NOT NULL DEFAULT '',
             recipient TEXT NOT NULL,
             blob TEXT NOT NULL,
             at INTEGER NOT NULL,
-            PRIMARY KEY (circle_id, sender, recipient)
+            PRIMARY KEY (circle_id, sender, device, recipient)
         )",
         "CREATE INDEX IF NOT EXISTS idx_geo_positions_recipient ON geo_positions(recipient)",
         "CREATE TABLE IF NOT EXISTS geo_tracks (
@@ -379,7 +400,7 @@ async fn load_state(pool: &SqlitePool, me: &str) -> Result<Value, sqlx::Error> {
     }
 
     let positions: Vec<Value> = sqlx::query(
-        "SELECT p.circle_id, p.sender, p.blob, p.at FROM geo_positions p
+        "SELECT p.circle_id, p.sender, p.device, p.blob, p.at FROM geo_positions p
          JOIN geo_shares s ON s.circle_id = p.circle_id AND s.username = p.sender
          WHERE p.recipient = ?1 AND (s.until IS NULL OR s.until > ?2) ORDER BY p.at",
     )
@@ -392,6 +413,7 @@ async fn load_state(pool: &SqlitePool, me: &str) -> Result<Value, sqlx::Error> {
         json!({
             "circleId": r.get::<String, _>("circle_id"),
             "from": r.get::<String, _>("sender"),
+            "device": r.get::<String, _>("device"),
             "blob": r.get::<String, _>("blob"),
             "at": r.get::<i64, _>("at"),
         })
@@ -964,6 +986,13 @@ pub(crate) struct PositionItem {
 #[derive(Debug, Deserialize)]
 pub(crate) struct PositionsPayload {
     items: Vec<PositionItem>,
+    /// Id установки-отправителя (ключ точки). Нет — '' (старый клиент).
+    #[serde(default)]
+    device: String,
+}
+
+fn valid_device(device: &str) -> bool {
+    device.len() <= 64 && device.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Выложить свою точку сразу во все круги, где делюсь (фоновый сервис шлёт одним запросом).
@@ -976,15 +1005,21 @@ pub(crate) async fn post_positions(
     if payload.items.is_empty() || payload.items.len() > MAX_CIRCLES_PER_USER as usize {
         return fail(StatusCode::BAD_REQUEST, "Пустой или слишком длинный список");
     }
+    if !valid_device(&payload.device) {
+        return fail(StatusCode::BAD_REQUEST, "Неверный id устройства");
+    }
+    let device = payload.device.clone();
     {
+        // Частота — на устройство: два устройства одного человека шлют независимо.
         let gate = rate_gate();
         let now = Instant::now();
-        if let Some(last) = gate.get(&me) {
+        let key = format!("{me}\u{1f}{device}");
+        if let Some(last) = gate.get(&key) {
             if now.duration_since(*last) < POSITION_MIN_INTERVAL {
                 return fail(StatusCode::TOO_MANY_REQUESTS, "Слишком часто");
             }
         }
-        gate.insert(me.clone(), now);
+        gate.insert(key, now);
     }
     let pool = &state.db;
     let now = now_ms();
@@ -1024,11 +1059,12 @@ pub(crate) async fn post_positions(
         };
         for (recipient, blob) in &item.blobs {
             if let Err(e) = sqlx::query(
-                "INSERT INTO geo_positions (circle_id, sender, recipient, blob, at) VALUES (?, ?, ?, ?, ?)
-                 ON CONFLICT(circle_id, sender, recipient) DO UPDATE SET blob = excluded.blob, at = excluded.at",
+                "INSERT INTO geo_positions (circle_id, sender, device, recipient, blob, at) VALUES (?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(circle_id, sender, device, recipient) DO UPDATE SET blob = excluded.blob, at = excluded.at",
             )
             .bind(&item.circle_id)
             .bind(&me)
+            .bind(&device)
             .bind(recipient)
             .bind(blob)
             .bind(now)
@@ -1039,7 +1075,7 @@ pub(crate) async fn post_positions(
             }
             deliveries.push((
                 recipient.clone(),
-                json!({ "type": "geo_position", "circleId": item.circle_id, "from": me, "blob": blob, "at": now }),
+                json!({ "type": "geo_position", "circleId": item.circle_id, "from": me, "device": device, "blob": blob, "at": now }),
             ));
         }
         if let Err(e) = sqlx::query("UPDATE geo_shares SET last_seen = ? WHERE circle_id = ? AND username = ?")

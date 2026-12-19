@@ -33649,9 +33649,11 @@ html:not([data-appearance="light"]) .gm-tile {
     position: absolute;
     left: 0;
     top: 0;
-    /* Круг точности: радиус в метрах, переведённый в пиксели текущего масштаба. */
-    width: min(480px, calc(2px * var(--gm-acc, 0) / var(--gm-mpp, 1)));
-    height: min(480px, calc(2px * var(--gm-acc, 0) / var(--gm-mpp, 1)));
+    /* Круг точности: радиус в метрах, переведённый в пиксели текущего масштаба. Потолок —
+       только от бесконечно больших слоёв: прежний 480px на крупном масштабе рисовал круг
+       меньше настоящей погрешности, и место «промахивалось» мимо круга (2026-12-19). */
+    width: min(8000px, calc(2px * var(--gm-acc, 0) / var(--gm-mpp, 1)));
+    height: min(8000px, calc(2px * var(--gm-acc, 0) / var(--gm-mpp, 1)));
     border-radius: 50%;
     background: rgba(var(--ink-rgb),.08);
     box-shadow: inset 0 0 0 1px rgba(var(--ink-rgb),.16);
@@ -33687,6 +33689,37 @@ html:not([data-appearance="light"]) .gm-tile {
 }
 
 .gm-person.is-stale .gm-pin {
+    opacity: .55;
+}
+
+/* Значок устройства в углу маркера — когда устройства человека не вместе (geoPersonPlaces). */
+.gm-dev {
+    position: absolute;
+    left: calc(var(--gm-pin) * .36);
+    top: calc(var(--gm-pin) * .36);
+    display: grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    border-radius: 7px;
+    background: var(--lime);
+    color: var(--on-accent);
+    box-shadow: 0 0 0 2px rgb(var(--surface-rgb));
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+}
+
+.gm-dev svg {
+    width: 13px;
+    height: 13px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2.2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+.gm-person.is-stale .gm-dev {
     opacity: .55;
 }
 
@@ -33906,6 +33939,43 @@ html:not([data-appearance="light"]) .gm-tile {
     .gm-panel.is-collapsed .gm-collapse svg {
         transform: rotate(180deg);
     }
+}
+
+/* Кнопка меню в полоске управления нужна только телефону (лист можно закрыть совсем). */
+.gm-ctrl-menu {
+    display: none;
+}
+
+/* Компьютер: меню карты стоит в левой колонке вместо списка диалогов (geoPlacePanel). */
+body[data-geo-sidebar] .search-wrap,
+body[data-geo-sidebar] .contact-status,
+body[data-geo-sidebar] .contacts-suggest-wrap,
+body[data-geo-sidebar] .sidebar .nav-label,
+body[data-geo-sidebar] .sidebar .contacts,
+body[data-geo-sidebar] .sidebar .mode-switch,
+body[data-geo-sidebar] .sidebar-settings {
+    display: none;
+}
+
+.gm-panel.is-in-sidebar {
+    position: static;
+    flex: 1;
+    width: auto;
+    min-height: 0;
+    max-height: none;
+    overflow-y: auto;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+}
+
+.gm-panel.is-in-sidebar .gm-head {
+    padding: 6px 18px 0;
+}
+
+.gm-panel.is-in-sidebar .gm-collapse,
+.gm-panel.is-in-sidebar .gm-sheet-handle {
+    display: none;
 }
 
 .gm-status {
@@ -34683,11 +34753,31 @@ html:not([data-appearance="light"]) .gm-tile {
         max-height: calc(min(34%, 280px) + var(--gm-dock-room));
         padding-bottom: var(--gm-dock-room);
         border-radius: 24px 24px 0 0;
-        transition: max-height .26s var(--ease-out, ease-out);
+        transition: max-height .26s var(--ease-out, ease-out), transform .26s var(--ease-out, ease-out), visibility .26s;
     }
 
     .gm-panel.is-open {
         max-height: calc(100% - 64px);
+    }
+
+    /* Закрыт совсем — открывается кнопкой меню в полоске справа (.gm-ctrl-menu). */
+    .gm-panel.is-closed {
+        visibility: hidden;
+        transform: translateY(100%);
+    }
+
+    .gm-ctrl-menu {
+        display: grid;
+    }
+
+    /* Стрелка «свернуть» — компьютерная; на телефоне лист сворачивает ручка. */
+    .gm-collapse {
+        display: none;
+    }
+
+    .gm-sheet-handle,
+    .gm-head {
+        touch-action: none;
     }
 
     .gm-sheet-handle {
