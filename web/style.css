@@ -632,21 +632,29 @@ button {
        выходит за края дока ни у первого, ни у последнего пункта. */
     top: calc(6px - var(--tg, 0px));
     bottom: calc(6px - var(--tg, 0px));
-    left: 0;
+    /* «Рост» уводит левый край на -tg геометрией, а не через transform: transform
+       зависит только от --tx и едет на композиторе (см. transition ниже). */
+    left: calc(0px - var(--tg, 0px));
     width: calc(var(--tw, 0px) + 2 * var(--tg, 0px));
     border-radius: 999px;
     background: linear-gradient(180deg, rgba(var(--accent-rgb), 1), rgba(var(--accent-rgb), .82));
     box-shadow:
         0 8px 20px rgba(var(--accent-rgb),calc(.34 * var(--glow-k))),
         inset 0 1px 0 rgba(var(--hl-rgb),.4);
-    transform: translate3d(calc(var(--tx, 6px) - var(--tg, 0px)), 0, 0);
+    transform: translate3d(var(--tx, 6px), 0, 0);
     pointer-events: none;
     overflow: hidden;
     /* Над кнопками: капсула закрывает их светлые подписи, тёмные рисует копия внутри. */
     z-index: 1;
+    /* Переезд — transition САМОГО transform, а не зарегистрированной --tx: тот шёл в
+       главном потоке каждый кадр (стили капсулы + раскладка из-за width/left у копии)
+       ровно в те 360 мс, когда под ней перестраивается экран. Теперь капсула и её
+       тёмная копия (.mobile-dock-ink, едет на -tx с той же кривой и длительностью)
+       едут на композиторе и в сумме стоят на месте. Ширина (--tw) — равные пункты, меняется
+       только вместе с размером дока: без анимации. --tg (рост под пальцем, 3px) —
+       короткий, остаётся в главном потоке. */
     transition:
-        --tx .36s cubic-bezier(.2,.9,.25,1.06),
-        --tw .36s cubic-bezier(.2,.9,.25,1.06),
+        transform .36s cubic-bezier(.2,.9,.25,1.06),
         --tg .22s ease-out;
 }
 
@@ -657,7 +665,10 @@ button {
     --tg: inherit;
     position: absolute;
     top: calc(var(--ink-y, 0px) + var(--tg, 0px));
-    left: calc(var(--ink-x, 0px) - var(--tx, 0px) + var(--tg, 0px));
+    left: calc(var(--ink-x, 0px) + var(--tg, 0px));
+    /* Против сдвига капсулы: копия стоит на месте в координатах дока на каждом кадре. */
+    transform: translate3d(calc(-1 * var(--tx, 6px)), 0, 0);
+    transition: transform .36s cubic-bezier(.2,.9,.25,1.06);
     width: var(--ink-w, 0px);
     height: var(--ink-h, 100%);
     display: flex;
@@ -678,6 +689,9 @@ button {
 /* Во время пальца/мыши капсула едет без задержки за указателем. */
 .mobile-dock.is-dragging .mobile-dock-thumb {
     transition: --tg .18s ease-out;
+}
+.mobile-dock.is-dragging .mobile-dock-ink {
+    transition: none;
 }
 
 /* Раздел без кнопки в доке — капсулы нет (syncMobileDockThumb). */
@@ -1445,6 +1459,31 @@ body[data-nav-mode="servers"] .contacts {
    открывается мгновенно, как навигация по §5 гайдлайнов. */
 body.is-mobile-layout .view.active {
     animation: view-enter .24s cubic-bezier(.2,.8,.2,1) backwards;
+}
+
+/* Постоянные экраны (телефон). Хаб и ZaliCoin не гасятся display:none, а стоят в раскладке
+   за нижним краем: слой остаётся растеризованным, и открытие — чистая композиция. С
+   display:none каждый тап по доку заново считал стили/раскладку экрана и растеризовал его
+   на GPU одной задачей 30–60 мс (Adreno 610), то есть пропуск 2–4 кадров в начале
+   перехода при свободном главном потоке (трасса 2026-12-19). .main обрезает по краю
+   (overflow:hidden), а inert (mobile_pager.js) убирает экран из фокуса и скринридера. */
+body.is-mobile-layout :is(#viewHub, #viewZaliCoin):not(.active):not(.is-under) {
+    display: grid;
+    transform: translate3d(0, 115%, 0);
+    pointer-events: none;
+}
+
+/* Чат на телефоне тоже не гасится display:none, пока открыт другой экран (Хаб, ZaliCoin, настройки):
+   с display:none каждый возврат на «Чаты» заново пристёгивал к раскладке все пузыри ленты
+   (1902 «Added to layout» на 6 возвратов против 147 с этим правилом) и давал задачу ~60 мс в
+   первом кадре перехода. Раскладка остаётся готовой, но экран не рисуется (visibility:hidden,
+   значит и не растеризуется), стоит за правым краем и не ловит касания. */
+body.is-mobile-layout #viewChat:not(.active) {
+    display: flex;
+    flex-direction: column;
+    transform: translate3d(100%, 0, 0) !important;
+    visibility: hidden;
+    pointer-events: none;
 }
 
 #viewChat {
@@ -13288,13 +13327,11 @@ body[data-design-mode="focus"] #viewZaliCoin {
     mask-image: linear-gradient(to bottom, transparent 0, #000 var(--edge-fade-top, 0px), #000 calc(100% - var(--edge-fade-bottom, 0px)), transparent 100%);
 }
 
-/* На переходе между экранами телефона маска — лишний слой на каждом кадре
-   (стекло дока снимается там же, по той же причине). */
-body.mobile-nav-animating #viewHub > .hub-view,
-body.mobile-nav-animating #viewZaliCoin > .hub-view {
-    -webkit-mask-image: none;
-    mask-image: none;
-}
+/* Маску на время перехода по телефону НЕ снимаем (раньше снимали «как лишний слой»). Само
+   переключение маски перестраивало слой .hub-view (987x2847 и 987x4331) и растеризовало его
+   заново в первом кадре перехода: 30–60 мс на GPU Adreno 610 одной задачей, пропуск 2–4 кадров.
+   Постоянная маска — обычный композитный слой без перерисовки (замер на V2036 2026-12-19:
+   провалов >33 мс на 12 тапов 3–8 вместо 8–11, >50 мс — 2–4 вместо 5–10). */
 
 body[data-design-mode="focus"] .hub-view {
     gap: 12px;

@@ -2677,7 +2677,30 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
 
     /** `done` обязан прозвучать на любом пути выхода из `job` — иначе слот не
      * освободится, и история перестанет грузиться вовсе. Повторный вызов безвреден. */
+    // Очередь загрузок, ждущих своей очереди на ЭТОМ потоке. Если задача целиком отрабатывает
+    // синхронно (всё в кэше расшифровки), её done() раньше тут же запускало следующую — и так
+    // вложенно на всю очередь: StackOverflowError в OkHttp Dispatcher (20.12.2026, после серии
+    // перезагрузок страницы, каждая ставила свою загрузку). Теперь следующая задача встаёт в
+    // очередь потока и запускается циклом ниже, когда стек развернулся.
+    private val historyReloadTrampoline = ThreadLocal<ArrayDeque<(() -> Unit) -> Unit>?>()
+
     private fun startHistoryReload(job: (done: () -> Unit) -> Unit) {
+        val queued = historyReloadTrampoline.get()
+        if (queued != null) {
+            queued.addLast(job)
+            return
+        }
+        val local = ArrayDeque<(() -> Unit) -> Unit>()
+        local.addLast(job)
+        historyReloadTrampoline.set(local)
+        try {
+            while (true) runHistoryReloadJob(local.removeFirstOrNull() ?: break)
+        } finally {
+            historyReloadTrampoline.remove()
+        }
+    }
+
+    private fun runHistoryReloadJob(job: (done: () -> Unit) -> Unit) {
         val finished = java.util.concurrent.atomic.AtomicBoolean(false)
         val done: () -> Unit = release@{
             if (!finished.compareAndSet(false, true)) return@release
@@ -3063,7 +3086,12 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         // запись — любое фото крупнее ~380 КБ не кешировалось никогда и заново
         // скачивалось и расшифровывалось на каждом обновлении истории (зеркало
         // Windows native/cache.rs и macOS WebView.swift).
-        val size = decrypted.toString().length
+        // Размер считается по полям, а не decrypted.toString().length: тот собирал бы ещё одну
+        // копию вложений (до 24 М символов) только ради длины.
+        var size = decrypted.optString("text").length + 512
+        decrypted.optJSONArray("attachments")?.let { list ->
+            for (i in 0 until list.length()) size += list.optJSONObject(i)?.optString("dataUrl", "")?.length ?: 0
+        }
         if (size > DECRYPTED_CACHE_MAX_ENTRY_CHARS) return
         synchronized(decryptedMessageCache) {
             decryptedMessageCache.remove(id)
@@ -3122,25 +3150,92 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         channelId: String? = null,
         completion: (List<JSONObject>?) -> Unit,
     ) {
-        val rendered = mutableListOf<JSONObject>()
-        fun next(index: Int) {
-            // null = эту загрузку перебила более новая загрузка той же переписки.
-            // Молча выйти, как раньше, нельзя: completion освобождает слот
-            // scheduleHistoryReload.
-            if (!isCurrent()) {
-                completion(null)
+        // Идём от САМОГО НОВОГО сообщения к старому (records — по возрастанию времени): на всю
+        // пачку действует бюджет inline-вложений (HISTORY_INLINE_BUDGET_CHARS), и его должны
+        // получить те, что на экране. Что в бюджет не влезло, уходит в веб описанием без
+        // `dataUrl` — карточкой «нажми, чтобы скачать» (DOWNLOAD_MESSAGE_ATTACHMENT). Раньше
+        // 40–80 сообщений с вложениями до 16 МБ собирались в ОДНУ строку JSON: порядка 150 МБ
+        // при куче 256 МБ — OutOfMemoryError в этом самом месте (12 падений с 17.12.2026 на V2036),
+        // а до него — паузы сборщика мусора на главном потоке. Результат складывается по
+        // исходному индексу, порядок для веба прежний.
+        val slots = arrayOfNulls<JSONObject>(records.size)
+        val budget = longArrayOf(HISTORY_INLINE_BUDGET_CHARS)
+        // Не рекурсия: запись, найденная в кэше расшифровки, отдаёт результат синхронно, и вложенный
+        // вызов на каждую запись упёрся в StackOverflowError (OkHttp Dispatcher, 19–20.12.2026).
+        // Цикл ниже забирает синхронные завершения без роста стека; асинхронные просто запускают
+        // цикл заново из своего потока.
+        val running = java.util.concurrent.atomic.AtomicBoolean(false)
+        val again = java.util.concurrent.atomic.AtomicBoolean(false)
+        var step = 0
+        fun next() {
+            if (!running.compareAndSet(false, true)) {
+                again.set(true)
                 return
             }
-            if (index >= records.size) {
-                completion(rendered)
-                return
+            try {
+                do {
+                    again.set(false)
+                    // null = эту загрузку перебила более новая загрузка той же переписки.
+                    // Молча выйти, как раньше, нельзя: completion освобождает слот
+                    // scheduleHistoryReload.
+                    if (!isCurrent()) {
+                        completion(null)
+                        return
+                    }
+                    if (step >= records.size) {
+                        completion(slots.filterNotNull())
+                        return
+                    }
+                    val index = records.size - 1 - step
+                    step += 1
+                    renderHistoryRecord(records[index], peer, serverId, channelId) { result ->
+                        if (result != null) slots[index] = withinInlineBudget(result, budget)
+                        next()
+                    }
+                } while (again.getAndSet(false))
+            } finally {
+                running.set(false)
             }
-            renderHistoryRecord(records[index], peer, serverId, channelId) { result ->
-                if (result != null) rendered.add(result)
-                next(index + 1)
-            }
+            // Асинхронное завершение могло прийти в щель между проверкой цикла и снятием флага.
+            if (again.get()) next()
         }
-        next(0)
+        next()
+    }
+
+    /**
+     * Сообщение для веба с учётом оставшегося бюджета inline-вложений: вложение, чей `dataUrl`
+     * не влезает, отдаётся без него (имя, размер, тип, archivePath остаются). Исходный JSON
+     * (он лежит в кэше расшифровки) не трогается — копируются только затронутые уровни.
+     */
+    private fun withinInlineBudget(message: JSONObject, budget: LongArray): JSONObject {
+        val attachments = message.optJSONArray("attachments") ?: return message
+        var replaced: JSONArray? = null
+        for (i in 0 until attachments.length()) {
+            val attachment = attachments.optJSONObject(i) ?: continue
+            val length = attachment.optString("dataUrl", "").length
+            if (length == 0) continue
+            if (length <= budget[0]) {
+                budget[0] -= length.toLong()
+                continue
+            }
+            val array = replaced ?: JSONArray().also { copy ->
+                for (j in 0 until attachments.length()) copy.put(attachments.opt(j))
+                replaced = copy
+            }
+            array.put(i, shallowCopyWithout(attachment, "dataUrl"))
+        }
+        val array = replaced ?: return message
+        return shallowCopyWithout(message, "attachments").put("attachments", array)
+    }
+
+    private fun shallowCopyWithout(source: JSONObject, skip: String): JSONObject {
+        val copy = JSONObject()
+        val keys = source.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            if (key != skip) copy.put(key, source.opt(key))
+        }
+        return copy
     }
 
     /** archivePath comes from message.json INSIDE the (peer-authored) archive — the
@@ -3731,6 +3826,13 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
 
         /** Вложения до этого размера едут в веб inline (`renderedAttachments`), остальные нельзя скачать. */
         private const val INLINE_ATTACHMENT_MAX_BYTES = 16L * 1024 * 1024
+
+        /**
+         * Сколько символов inline `data:`-URL всего уходит в веб одной пачкой истории (≈12 МБ файлов).
+         * Строка пачки собирается трижды (JSONArray, toString, склейка с вызовом loadHistory), поэтому
+         * пик в куче — около 4× от этого числа; бюджет держит его заведомо ниже 256 МБ роста кучи.
+         */
+        private const val HISTORY_INLINE_BUDGET_CHARS = 16L * 1024 * 1024
 
         private const val REQUEST_CODE_NOTIFICATIONS = 4201
         private const val BATTERY_PROMPT_PREFS = "zali_battery_prompt"

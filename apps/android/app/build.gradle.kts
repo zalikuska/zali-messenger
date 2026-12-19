@@ -29,8 +29,8 @@ android {
         // (MAJOR.MINOR{a|b|r}BUILD) в него не укладывается — считаем как
         // MAJOR*10000 + MINOR*1000 + BUILD: 0.2b33 → 2033. Порядок сохраняется, пока
         // BUILD < 1000, чего с запасом хватает.
-        versionCode = 2121
-        versionName = "0.2b121"
+        versionCode = 2122
+        versionName = "0.2b122"
     }
 
     // Ключ подписи — debug.keystore разработчика: им подписаны все установленные копии,

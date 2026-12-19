@@ -24,7 +24,115 @@ const PAGER_EASING = 'cubic-bezier(.22,.72,.24,1)';
 ZaliMixin(ZaliInterface, class {
 
     mobilePagerState() {
-        return this._mPager || (this._mPager = { snaps: {}, active: null, captureTimer: null });
+        return this._mPager || (this._mPager = { snaps: {}, active: null, captureTimer: null, changedAt: 0, watching: false });
+    }
+
+    // Следим за тем, менялся ли DOM экранов-списков с момента снимка. Снимок тяжёлый (клон
+    // + getComputedStyle по дереву = принудительный пересчёт стилей, 25–40 мс на слабом
+    // телефоне, и делался на КАЖДОЕ касание дока). Если с последнего снимка этого раздела
+    // (он и так снимается в простое после перехода) ничего не менялось, повторно клонировать
+    // нечего — берём его же. Наблюдаем только за тем, что попадает в снимок: .sidebar и
+    // экраны .main кроме чата (чат на экранах-списках в снимке пустая оболочка, а именно в
+    // нём сотни мутаций в секунду); док и сцена аддонов в снимок не входят вовсе.
+    mobilePagerWatch() {
+        const state = this.mobilePagerState();
+        this.mobileParkedViewsInert();
+        if (state.watching || typeof MutationObserver !== 'function') return;
+        const app = document.querySelector('.app');
+        if (!app) return;
+        state.watching = true;
+        const mark = () => { state.changedAt = Date.now(); };
+        const observer = new MutationObserver((records) => {
+            for (const r of records) {
+                const t = r.target;
+                const el = t && t.nodeType === 1 ? t : t?.parentElement;
+                if (el?.closest?.('#mobileDock, #addonStage, #mobileBackdrop')) continue;
+                mark();
+                return;
+            }
+        });
+        const deep = { childList: true, subtree: true, characterData: true, attributes: true };
+        const targets = [app, ...app.querySelectorAll('.sidebar, .main > .view:not(#viewChat)')];
+        observer.observe(app, { childList: true, attributes: true });
+        for (const el of targets) if (el !== app) observer.observe(el, deep);
+        // Состояние body/html (тема, режим «ЛС/сервера», открыт ли список) красит снимок.
+        observer.observe(document.body, { attributes: true });
+        observer.observe(document.documentElement, { attributes: true });
+        state.observer = observer;
+        // Прокрутка и размер окна в снимке зашиты (scrolls, раскладка).
+        window.addEventListener('scroll', (e) => {
+            // Прокрутка внутри самой ленты снимков (rAF после вставки) и наша же доводка
+            // списка после перерисовки «на месте» — не изменение экрана.
+            if (state.muteScrollUntil && Date.now() < state.muteScrollUntil) return;
+            if (e.target?.closest?.('.m-pager')) return;
+            mark();
+        }, { capture: true, passive: true });
+        window.addEventListener('resize', mark, { passive: true });
+        mark();
+    }
+
+    // Постоянные экраны телефона. Хаб и ZaliCoin не гасятся display:none, а стоят в раскладке
+    // за нижним краем (style.css, «Постоянные экраны»): их слои остаются растеризованными, и
+    // открытие — чистая композиция. Раньше каждый тап по доку заново считал стили и раскладку
+    // экрана и растеризовал его на GPU (30–60 мс одной задачей на Adreno 610, главный поток при
+    // этом свободен: трасса 2026-12-19) — это и были зависания 33–80 мс в начале перехода.
+    // Для таких экранов старый экран уезжает сам, как есть, а не клоном-снимком: клон — это
+    // ещё один полноэкранный слой, который растеризуется на каждом тапе.
+    mobilePagerLiveScreen(section) {
+        if (section === 'hub') return document.getElementById('viewHub');
+        if (section === 'zalicoin') return document.getElementById('viewZaliCoin');
+        if (section === 'chats' || section === 'servers') return document.querySelector('.sidebar');
+        return null;
+    }
+
+    /** Оба раздела — отдельные постоянные экраны (чаты↔сервера делят один список, им нужен снимок). */
+    mobilePagerLivePair(from, target) {
+        if (!this.isMobileLayout?.() || !document.body?.classList.contains('is-mobile-layout')) return false;
+        const a = this.mobilePagerLiveScreen(from);
+        const b = this.mobilePagerLiveScreen(target);
+        return !!a && !!b && a !== b;
+    }
+
+    // Припаркованный экран не должен читаться скринридером и ловить фокус: он на месте, но за краем.
+    mobileParkedViewsInert() {
+        const sync = () => {
+            for (const id of ['viewHub', 'viewZaliCoin']) {
+                const v = document.getElementById(id);
+                if (!v) continue;
+                const parked = !v.classList.contains('active') && !v.classList.contains('is-under');
+                if (v.inert !== parked) v.inert = parked;
+            }
+        };
+        if (this._parkedInertObs) { sync(); return; }
+        if (typeof MutationObserver !== 'function') return;
+        this._parkedInertObs = new MutationObserver(sync);
+        for (const id of ['viewHub', 'viewZaliCoin']) {
+            const v = document.getElementById(id);
+            if (v) this._parkedInertObs.observe(v, { attributes: true, attributeFilter: ['class'] });
+        }
+        sync();
+    }
+
+    /** Снимок раздела из кеша, если с момента его снятия экраны не менялись; иначе null. */
+    mobilePagerFreshSnap(section) {
+        const state = this.mobilePagerState();
+        if (!state.watching || !section) return null;
+        // Записи наблюдателя доставляются микрозадачей; здесь же, в этой задаче, могли
+        // быть правки после снимка — забрать их сейчас.
+        const pending = state.observer?.takeRecords?.();
+        if (pending && pending.length) state.changedAt = Date.now();
+        const snap = state.snaps[section];
+        if (!snap || !snap.node || snap.synthetic || snap.at <= state.changedAt) return null;
+        if (document.body?.classList.contains('mobile-nav-dragging')) return null;
+        return snap;
+    }
+
+    /** Свои же перерисовки снимка (режим списка «на месте и обратно») — не изменение экрана. */
+    mobilePagerForgetOwnChanges() {
+        const state = this.mobilePagerState();
+        state.observer?.takeRecords?.();
+        // scroll-событие от возврата прокрутки списка придёт в следующем кадре.
+        state.muteScrollUntil = Date.now() + 120;
     }
 
     /** Магнит: i + t − K·sin(2πt)/2π. Наклон у места 1−K, в середине пути 1+K. */
@@ -186,6 +294,7 @@ ZaliMixin(ZaliInterface, class {
             else body?.setAttribute('data-nav-mode', saved.attr);
             try { this.renderContacts(); } catch (e) {}
             if (list) list.scrollTop = saved.scrollTop;
+            this.mobilePagerForgetOwnChanges();
         }
         if (!snap) return null;
         // Стоя на Хабе/ZaliCoin, список убран вниз, а виден экран .main — в снимке
@@ -251,6 +360,7 @@ ZaliMixin(ZaliInterface, class {
     // показал его соседом. Вызывается из syncMobileChrome() (дебаунс).
     scheduleMobilePagerCapture() {
         if (!this.isMobileLayout?.()) return;
+        this.mobilePagerWatch();
         const state = this.mobilePagerState();
         clearTimeout(state.captureTimer);
         state.captureTimer = setTimeout(() => {
@@ -283,7 +393,7 @@ ZaliMixin(ZaliInterface, class {
         this.mobilePagerTeardown(true);
         const current = this.activeMobileNavSection?.();
         const index = Math.max(0, sections.indexOf(current));
-        const fresh = this.mobilePagerCapture();
+        const fresh = this.mobilePagerFreshSnap(current) || this.mobilePagerCapture();
         if (fresh && current) state.snaps[current] = fresh;
 
         const pages = sections.map((section) => {
@@ -396,8 +506,8 @@ ZaliMixin(ZaliInterface, class {
         // Касание: анимация настоящего экрана не должна пережить ленту.
         for (const anim of active.anims || []) { try { anim.cancel(); } catch (e) {} }
         // Снимки вынимаются из ленты целыми — они остаются в кеше для следующего жеста.
-        active.overlay.remove();
-        active.track.querySelectorAll('.m-pager-page').forEach((page) => { while (page.firstChild) page.removeChild(page.firstChild); });
+        active.overlay?.remove();
+        active.track?.querySelectorAll('.m-pager-page').forEach((page) => { while (page.firstChild) page.removeChild(page.firstChild); });
         if (state.active === active) state.active = null;
         if (!immediate) this.scheduleMobilePagerCapture();
     }
@@ -443,7 +553,17 @@ ZaliMixin(ZaliInterface, class {
         }
         if (!animate) { doSwitch(); return; }
         state.prepared = null;
-        const before = prepared ? prepared.before : this.mobilePagerCapture();
+        if (this.mobilePagerLivePair(from, target)) {
+            const old = this.mobilePagerLiveScreen(from);
+            doSwitch();
+            const incoming = this.mobilePagerLiveScreen(target);
+            if (this.mobilePagerOnChatScreen() || this.activeMobileNavSection?.() !== target
+                || !incoming || typeof incoming.animate !== 'function' || typeof old.animate !== 'function') return;
+            delete state.snaps[target];
+            this.mobilePagerSlideLive(old, incoming, sections.indexOf(target) > sections.indexOf(from));
+            return;
+        }
+        const before = prepared ? prepared.before : (this.mobilePagerFreshSnap(from) || this.mobilePagerCapture());
         doSwitch();
         const real = this.mobilePagerRealScreen(target);
         if (this.mobilePagerOnChatScreen() || this.activeMobileNavSection?.() !== target || !before
@@ -482,7 +602,9 @@ ZaliMixin(ZaliInterface, class {
         if (!this.isMobileLayout?.()) return;
         const from = this.activeMobileNavSection?.();
         if (!this.mobilePagerCanSlide(from, target, this.mobilePagerSections())) return;
-        const before = this.mobilePagerCapture();
+        if (this.mobilePagerLivePair(from, target)) return;
+        this.mobilePagerWatch();
+        const before = this.mobilePagerFreshSnap(from) || this.mobilePagerCapture();
         if (!before) return;
         const { overlay, track } = this.mobilePagerTapOverlay(before);
         state.prepared = { from, target, before, overlay, track, timer: 0 };
@@ -536,6 +658,29 @@ ZaliMixin(ZaliInterface, class {
     mobilePagerRealScreen(section) {
         if (section === 'chats' || section === 'servers') return document.querySelector('.sidebar');
         return document.getElementById(({ hub: 'viewHub', zalicoin: 'viewZaliCoin', map: 'viewMap' })[section] || '');
+    }
+
+    /** Касание между постоянными экранами: старый и новый уезжают/въезжают сами, без снимка. */
+    mobilePagerSlideLive(oldEl, newEl, forward) {
+        const state = this.mobilePagerState();
+        this.mobilePagerTeardown(true);
+        const dir = forward ? -1 : 1;
+        const timing = { duration: PAGER_SETTLE_MS, easing: PAGER_EASING };
+        const active = { overlay: null, track: null, sections: [], index: 0, p: 0, applied: 0, raf: 0, settling: true, anims: [], tap: true };
+        state.active = active;
+        let done = false;
+        const finish = () => {
+            if (done) return;
+            done = true;
+            this.mobilePagerTeardown(false, active);
+        };
+        try {
+            active.anims.push(oldEl.animate([{ transform: 'translate3d(0, 0, 0)' }, { transform: `translate3d(${dir * 100}%, 0, 0)` }], timing));
+            active.anims.push(newEl.animate([{ transform: `translate3d(${-dir * 100}%, 0, 0)` }, { transform: 'translate3d(0, 0, 0)' }], timing));
+        } catch (e) { finish(); return; }
+        active.anims[1].onfinish = finish;
+        active.anims[1].oncancel = finish;
+        setTimeout(finish, 420);
     }
 
     // Касание: одна страница со снимком старого экрана уезжает, настоящий новый экран

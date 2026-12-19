@@ -36,9 +36,23 @@ ZaliMixin(ZaliInterface, class {
         return now <= Number(this._programmaticScrollUntil || 0);
     }
 
+    // Лента сообщений на экране прямо сейчас. Не на экране она бывает всегда на других вкладках
+    // дока и на экране-списке телефона (чат припаркован за краем), и scroll-события в ней приходят
+    // от смены раскладки при переключении вкладки. Замер на V2036 (2026-12-19): обработчик
+    // scroll ленты на каждом таком событии первым читал clientHeight/scrollHeight и платил
+    // за пересчёт стилей и раскладки всей страницы, который вызвала смена вкладки, — 49 и 87 мс
+    // на касание, плюс 47 мс rAF-пересчёта окна сообщений. Класс читается без раскладки.
+    messagesPaneVisible() {
+        const chat = document.getElementById('viewChat');
+        if (!chat || !chat.classList.contains('active')) return false;
+        const body = document.body;
+        return !(body && body.classList.contains('is-mobile-layout') && body.classList.contains('mobile-sidebar-open'));
+    }
+
     onMessagesScroll() {
         const box = document.getElementById('msgs');
         if (!box) return;
+        if (!this.messagesPaneVisible()) return;
         const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
         if (!this.isProgrammaticScroll()) {
             // Скролл-событие не всегда от человека: когда строка растёт уже после закрепления
@@ -663,6 +677,7 @@ ZaliMixin(ZaliInterface, class {
         // кадр, а наша же поправка scrollTop порождает scroll), чтение геометрии
         // здесь уже видит новую высоту — такой замер в память не идёт.
         box.addEventListener('scroll', () => {
+            if (!this.messagesPaneVisible()) return;
             if (box.clientHeight === state.height) state.gap = gapNow();
         }, { passive: true });
         // Картинка, аватарка или видео, догрузившиеся уже после закрепления, растят ленту, а
