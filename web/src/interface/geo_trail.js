@@ -31,6 +31,120 @@ const GEO_DWELL_MIN_MS = 5 * 60 * 1000;
 /** На сколько ступеней «остывания» делится линия (каждая — один штрих холста). */
 const GEO_TRAIL_STEPS = 12;
 
+/**
+ * Быстрее человек по земле не едет (скоростной поезд ~85 м/с): всё, что требует большей
+ * скорости, — выброс GPS (перескок по Wi‑Fi/вышкам), а не движение. Запас на погрешность
+ * точек вычитается из расстояния, чтобы медленный «дрейф» с плохой точностью не резался.
+ */
+const GEO_TRAIL_MAX_SPEED_MPS = 100;
+/** Новое место принимаем, если подряд пришло столько согласованных между собой точек. */
+const GEO_TRAIL_JUMP_CONFIRM = 3;
+/** Точки ближе этого к центру кучки сливаются в одну (дрожание GPS на месте). */
+const GEO_TRAIL_MERGE_M = 8;
+/** Сглаживаем угол только там, где оба соседа ближе этого — длинные прямые не трогаем. */
+const GEO_TRAIL_SMOOTH_MAX_M = 80;
+
+/** Расстояние между двумя точками в метрах (хаверсинус). */
+function geoTrailMeters(lat1, lon1, lat2, lon2) {
+    const rad = Math.PI / 180;
+    const dLat = (lat2 - lat1) * rad;
+    const dLon = (lon2 - lon1) * rad;
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLon / 2) ** 2;
+    return 12742000 * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+/** Можно ли добраться из a в b за прошедшее время (с запасом на погрешность `slack` м). */
+function geoTrailReachable(a, b, slack = 0) {
+    const dt = (b.at - a.at) / 1000;
+    const dist = Math.max(0, geoTrailMeters(a.lat, a.lon, b.lat, b.lon) - slack);
+    if (dt <= 0) return dist <= 0;
+    return dist / dt <= GEO_TRAIL_MAX_SPEED_MPS;
+}
+
+/** Точка массива `pts` (lat, lon, at) под номером i. */
+function geoTrailAt(pts, i) {
+    return { lat: pts[i * 3], lon: pts[i * 3 + 1], at: pts[i * 3 + 2] };
+}
+
+/**
+ * Убрать из следа невозможные по скорости точки. Если за «выбросом» идут ещё две точки,
+ * согласованные с ним, — это настоящий переезд (самолёт, тоннель без сигнала), точку оставляем.
+ */
+function geoTrailDropJumps(pts) {
+    const n = Math.floor(pts.length / 3);
+    if (n < 3) return pts;
+    const out = [];
+    let good = geoTrailAt(pts, 0);
+    out.push(good.lat, good.lon, good.at);
+    for (let i = 1; i < n; i++) {
+        const p = geoTrailAt(pts, i);
+        let ok = geoTrailReachable(good, p);
+        if (!ok) {
+            // Подтверждение: следующие точки идут от неё, а не возвращаются к прежнему месту.
+            let chain = 0;
+            let prev = p;
+            for (let k = i + 1; k < n && chain < GEO_TRAIL_JUMP_CONFIRM - 1; k++) {
+                const q = geoTrailAt(pts, k);
+                if (!geoTrailReachable(prev, q)) break;
+                prev = q;
+                chain++;
+            }
+            ok = chain >= GEO_TRAIL_JUMP_CONFIRM - 1;
+        }
+        if (!ok) continue;
+        out.push(p.lat, p.lon, p.at);
+        good = p;
+    }
+    return Float64Array.from(out);
+}
+
+/** Слить подряд идущие точки в радиусе GEO_TRAIL_MERGE_M в одну (центр кучки, среднее время). */
+function geoTrailMerge(pts) {
+    const n = Math.floor(pts.length / 3);
+    if (n < 3) return pts;
+    const out = [];
+    let cnt = 0, sLat = 0, sLon = 0, sAt = 0, first = 0, last = 0;
+    const flush = () => {
+        if (!cnt) return;
+        // Концы следа не сдвигаем: начало и конец остаются настоящими точками.
+        if (first === 0 || last === n - 1) {
+            const ends = first === 0 && last === n - 1 && cnt > 1 ? [first, last] : [first === 0 ? first : last];
+            for (const i of ends) out.push(pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]);
+        } else {
+            out.push(sLat / cnt, sLon / cnt, Math.round(sAt / cnt));
+        }
+        cnt = 0; sLat = 0; sLon = 0; sAt = 0;
+    };
+    for (let i = 0; i < n; i++) {
+        const lat = pts[i * 3], lon = pts[i * 3 + 1], at = pts[i * 3 + 2];
+        if (cnt && geoTrailMeters(sLat / cnt, sLon / cnt, lat, lon) > GEO_TRAIL_MERGE_M) flush();
+        if (!cnt) first = i;
+        cnt++; sLat += lat; sLon += lon; sAt += at; last = i;
+    }
+    flush();
+    return Float64Array.from(out);
+}
+
+/** Один проход 1‑2‑1: срезает мелкие углы, концы и длинные прямые остаются как есть. */
+function geoTrailSmooth(pts) {
+    const n = Math.floor(pts.length / 3);
+    if (n < 3) return pts;
+    const out = Float64Array.from(pts);
+    for (let i = 1; i < n - 1; i++) {
+        const a = i - 1, b = i, c = i + 1;
+        if (geoTrailMeters(pts[a * 3], pts[a * 3 + 1], pts[b * 3], pts[b * 3 + 1]) > GEO_TRAIL_SMOOTH_MAX_M) continue;
+        if (geoTrailMeters(pts[b * 3], pts[b * 3 + 1], pts[c * 3], pts[c * 3 + 1]) > GEO_TRAIL_SMOOTH_MAX_M) continue;
+        out[b * 3] = 0.25 * pts[a * 3] + 0.5 * pts[b * 3] + 0.25 * pts[c * 3];
+        out[b * 3 + 1] = 0.25 * pts[a * 3 + 1] + 0.5 * pts[b * 3 + 1] + 0.25 * pts[c * 3 + 1];
+    }
+    return out;
+}
+
+/** Линия для рисования и отправки: без выбросов, без дрожания, чуть сглаженная. */
+function geoTrailTidy(pts) {
+    return geoTrailSmooth(geoTrailMerge(geoTrailDropJumps(pts)));
+}
+
 ZaliMixin(ZaliInterface, class {
 
     // ---- Запись своего следа -------------------------------------------------------------
@@ -90,7 +204,25 @@ ZaliMixin(ZaliInterface, class {
             if (since < 0) return;
             const moved = window.ZaliGeoMap ? window.ZaliGeoMap.distance(last, pos) : Infinity;
             if (moved < GEO_TRAIL_STEP_M && since < GEO_TRAIL_STEP_MS) return;
+            // Невозможная по скорости точка (перескок GPS) в след не попадает. Если же несколько
+            // подряд согласованы между собой — человек правда оказался в другом месте.
+            const from = { lat: last.lat, lon: last.lon, at: trail.pts[n - 1] };
+            const slack = (pos.acc || 0) + (trail.lastAcc || 0);
+            if (!geoTrailReachable(from, pos, slack)) {
+                const jump = trail.jump || (trail.jump = []);
+                const tail = jump[jump.length - 1];
+                if (tail && !geoTrailReachable(tail, pos, (pos.acc || 0) + (tail.acc || 0))) jump.length = 0;
+                jump.push({ lat: pos.lat, lon: pos.lon, at: pos.at, acc: pos.acc || 0 });
+                if (jump.length < GEO_TRAIL_JUMP_CONFIRM) return;
+                for (const j of jump) trail.pts.push(j.lat, j.lon, j.at);
+                trail.jump = null;
+                trail.lastAcc = pos.acc || 0;
+                this.geoTrailPrune();
+                return;
+            }
+            trail.jump = null;
         }
+        trail.lastAcc = pos.acc || 0;
         trail.pts.push(pos.lat, pos.lon, pos.at);
         this.geoTrailPrune();
         const now = Date.now();
@@ -138,8 +270,9 @@ ZaliMixin(ZaliInterface, class {
         trail.sending = true;
         trail.sentAt = Date.now();
         try {
-            const bytes = core.encode(core.simplify(trail.pts, GEO_TRAIL_SEND_TOL_M));
-            const dwells = (core.dwells(trail.pts, GEO_DWELL_RADIUS_M, GEO_DWELL_MIN_MS) || []).map(d => ({
+            const real = geoTrailDropJumps(trail.pts);
+            const bytes = core.encode(core.simplify(geoTrailTidy(real), GEO_TRAIL_SEND_TOL_M));
+            const dwells = (core.dwells(real, GEO_DWELL_RADIUS_M, GEO_DWELL_MIN_MS) || []).map(d => ({
                 lat: Math.round(d.lat * 1e5) / 1e5, lon: Math.round(d.lon * 1e5) / 1e5, start: d.start, end: d.end,
             }));
             const payload = { v: 1, track: this.b64uFromBytes(bytes), dwells, at: Date.now() };
@@ -209,7 +342,7 @@ ZaliMixin(ZaliInterface, class {
             const dwells = (Array.isArray(value.dwells) ? value.dwells : [])
                 .filter(d => Number.isFinite(d?.lat) && Number.isFinite(d?.lon) && Number.isFinite(d?.start) && Number.isFinite(d?.end))
                 .slice(0, 200);
-            geo.trails.set(key, { from: t.from, pts, dwells, at: t.at });
+            geo.trails.set(key, { from: t.from, pts: geoTrailTidy(pts), dwells, at: t.at });
         }));
     }
 
@@ -230,11 +363,13 @@ ZaliMixin(ZaliInterface, class {
             const view = geo.myTrailView;
             if (!view || now - view.at > 60000 || (view.n !== geo.trail.pts.length && now - view.at > 15000)) {
                 const core = window.ZaliGeoCore;
+                // Стоянки считаем по точкам без выбросов, но не слитым: им нужно время на месте.
+                const real = geoTrailDropJumps(geo.trail.pts);
                 geo.myTrailView = {
                     at: now,
                     n: geo.trail.pts.length,
-                    pts: core.simplify(geo.trail.pts, GEO_TRAIL_KEEP_TOL_M) || new Float64Array(0),
-                    dwells: core.dwells(geo.trail.pts, GEO_DWELL_RADIUS_M, GEO_DWELL_MIN_MS) || [],
+                    pts: core.simplify(geoTrailTidy(real), GEO_TRAIL_KEEP_TOL_M) || new Float64Array(0),
+                    dwells: core.dwells(real, GEO_DWELL_RADIUS_M, GEO_DWELL_MIN_MS) || [],
                 };
             }
             list.push({ from: this.myName(), mine: true, pts: geo.myTrailView.pts, dwells: geo.myTrailView.dwells });
