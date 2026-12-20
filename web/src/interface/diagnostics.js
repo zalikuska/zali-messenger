@@ -289,6 +289,10 @@ ZaliMixin(ZaliInterface, class {
             const healthy = arriving
                 && (sending || this.voice.muted)
                 && !!audio && !audio.paused && (!audio.muted || this.voice.deafened);
+            this.noteVoiceCallQuality(entry, {
+                live, arriving, sending, inPackets, inLost, inJitter, jbMs, concealed,
+                remoteLost, remoteJitter, rtt, level, outLevel,
+            });
             this.voiceDiag('audio-health', {
                 peer,
                 roomId: this.voice.roomId || '',
@@ -314,6 +318,7 @@ ZaliMixin(ZaliInterface, class {
                 sink: audio ? (audio.muted ? 'MUTED' : audio.paused ? 'PAUSED' : 'playing') : 'NO ELEMENT',
                 volume: audio ? audio.volume : '',
                 ctx: this.voice.audioContext?.state || 'none',
+                ctxHz: this.voice.audioContext?.sampleRate || '',
                 mic: localTrack ? `${localTrack.readyState}:${localTrack.enabled ? 'on' : 'off'}` : 'none',
                 muted: !!this.voice.muted,
                 deafened: !!this.voice.deafened,
@@ -466,6 +471,90 @@ ZaliMixin(ZaliInterface, class {
         }
     }
 
+    // Накопитель качества звонка по пиру: audio-health пишется раз в 60 с и в конце звонка
+    // от него остаётся одна строка, а «подводный» звук в таких строках не виден. Здесь —
+    // худшие значения за весь звонок, из которых в конце собирается вердикт и уходит отчёт.
+    noteVoiceCallQuality(entry, s) {
+        if (!entry || !s.live) return;
+        const q = entry.callQuality || (entry.callQuality = {
+            ticks: 0, stalledRx: 0, stalledTx: 0, maxJitterMs: 0, maxJbMs: 0, maxRttMs: 0,
+            maxPeerJitterMs: 0, inPackets: 0, inLost: 0, peerLost: 0, concealed: 0,
+            rxSilentTicks: 0, txSilentTicks: 0,
+        });
+        q.ticks += 1;
+        if (!s.arriving) q.stalledRx += 1;
+        if (!s.sending && !this.voice.muted) q.stalledTx += 1;
+        if (typeof s.inJitter === 'number') q.maxJitterMs = Math.max(q.maxJitterMs, s.inJitter * 1000);
+        if (typeof s.jbMs === 'number') q.maxJbMs = Math.max(q.maxJbMs, s.jbMs);
+        if (typeof s.rtt === 'number') q.maxRttMs = Math.max(q.maxRttMs, s.rtt * 1000);
+        if (typeof s.remoteJitter === 'number') q.maxPeerJitterMs = Math.max(q.maxPeerJitterMs, s.remoteJitter * 1000);
+        q.inPackets = s.inPackets || q.inPackets;
+        q.inLost = Math.max(q.inLost, Number(s.inLost) || 0);
+        if (typeof s.remoteLost === 'number') q.peerLost = Math.max(q.peerLost, s.remoteLost);
+        if (typeof s.concealed === 'number') q.concealed = s.concealed;
+    }
+
+    // Вердикт по накопленному: причины перечислены словами, чтобы в отчёте было видно, что
+    // именно сработало. Порог `relayed` — не поломка, а подсказка: путь через ретранслятор.
+    voiceCallVerdict(entry) {
+        const q = entry?.callQuality;
+        if (!q || q.ticks < 1) return { bad: false, reasons: [], q: null };
+        const reasons = [];
+        const pct = (n, d) => (d > 0 ? (n / d) * 100 : 0);
+        const lossIn = pct(q.inLost, q.inLost + q.inPackets);
+        const lossOut = pct(q.peerLost, q.peerLost + q.inPackets);
+        const concealedPct = pct(q.concealed, q.inPackets * 960);
+        if (lossIn > 2) reasons.push(`loss-in ${lossIn.toFixed(1)}%`);
+        if (lossOut > 2) reasons.push(`loss-out ${lossOut.toFixed(1)}%`);
+        if (q.maxJitterMs > 30) reasons.push(`jitter ${Math.round(q.maxJitterMs)}ms`);
+        if (q.maxPeerJitterMs > 30) reasons.push(`peer-jitter ${Math.round(q.maxPeerJitterMs)}ms`);
+        if (q.maxRttMs > 300) reasons.push(`rtt ${Math.round(q.maxRttMs)}ms`);
+        if (q.maxJbMs > 250) reasons.push(`jitter-buffer ${Math.round(q.maxJbMs)}ms`);
+        if (concealedPct > 3) reasons.push(`concealed ${concealedPct.toFixed(1)}%`);
+        if (q.stalledRx >= 2) reasons.push(`rx-stalled ${q.stalledRx}`);
+        if (q.stalledTx >= 2) reasons.push(`tx-stalled ${q.stalledTx}`);
+        return {
+            bad: reasons.length > 0,
+            reasons,
+            q: {
+                ticks: q.ticks, lossInPct: +lossIn.toFixed(2), lossOutPct: +lossOut.toFixed(2),
+                concealedPct: +concealedPct.toFixed(2), maxJitterMs: Math.round(q.maxJitterMs),
+                maxPeerJitterMs: Math.round(q.maxPeerJitterMs), maxJbMs: Math.round(q.maxJbMs),
+                maxRttMs: Math.round(q.maxRttMs), stalledRx: q.stalledRx, stalledTx: q.stalledTx,
+            },
+        };
+    }
+
+    // Устройства звука с метками: «Hands-Free» у Bluetooth-гарнитуры в списке вывода — прямое
+    // объяснение «как из подводной лодки» в обе стороны. Не дольше 1,5 с: звонок уже закончен.
+    async collectVoiceAudioDevices() {
+        try {
+            const list = await Promise.race([
+                navigator.mediaDevices?.enumerateDevices?.() || Promise.resolve([]),
+                new Promise(resolve => setTimeout(() => resolve([]), 1500)),
+            ]);
+            const pick = kind => list.filter(d => d.kind === kind).map(d => String(d.label || '?').slice(0, 80)).slice(0, 8);
+            return { inputs: pick('audioinput'), outputs: pick('audiooutput') };
+        } catch (_) {
+            return { inputs: [], outputs: [] };
+        }
+    }
+
+    // Отчёт `voice_quality` в конце каждого состоявшегося звонка (≥15 с разговора): плохие
+    // цифры — отправляется сразу, чистые — не чаще раза в 10 минут (общий предохранитель).
+    // Чистые тоже нужны: жалоба «звук как из подводной лодки» при нормальных потерях и
+    // джиттере (2026-12-20, звонок через relay) по цифрам транспорта не видна вовсе, а
+    // журнал обработки микрофона и список устройств — видны.
+    async sendVoiceQualityReport(summary) {
+        const devices = await this.collectVoiceAudioDevices();
+        this.voiceDiag('audio-devices', { inputs: devices.inputs.join(' | '), outputs: devices.outputs.join(' | ') });
+        const bad = summary.peers.some(p => p.bad);
+        await this.sendDiagnosticReport('voice_quality', {
+            call: { ...summary, devices },
+            bad,
+        }, { force: bad });
+    }
+
     // Written once when a call ends, from resetVoiceState, while the peer entries
     // still exist. Answers "how did that call actually go" in one line per peer —
     // without it the only record is a scattering of per-event lines whose totals
@@ -508,6 +597,37 @@ ZaliMixin(ZaliInterface, class {
                 exhausted: !!entry.linkRecoveryExhausted,
             }, entry.linkRecoveryExhausted ? 'WARN' : 'INFO');
         }
+        this.finishVoiceCallQuality(roomId, track, connectedAt);
+    }
+
+    // Из конца звонка: по пирам собираем вердикт, пишем `call-quality` и шлём отчёт.
+    finishVoiceCallQuality(roomId, track, connectedAt) {
+        const talkMs = connectedAt ? Date.now() - connectedAt : 0;
+        const peers = [];
+        for (const [peer, entry] of this.voice.peerConnections) {
+            const verdict = this.voiceCallVerdict(entry);
+            if (!verdict.q) continue;
+            const stats = entry.lastStats || {};
+            const row = {
+                peer,
+                bad: verdict.bad,
+                reasons: verdict.reasons,
+                relayed: !!entry.relayed,
+                selectedPair: stats.candidatePair
+                    ? `${stats.candidatePair.localLabel || ''}<->${stats.candidatePair.remoteLabel || ''}`
+                    : '',
+                ...verdict.q,
+            };
+            peers.push(row);
+            this.voiceDiag('call-quality', {
+                peer, verdict: verdict.bad ? 'BAD' : 'ok', reasons: verdict.reasons.join(',') || '-',
+                relayed: row.relayed, ...verdict.q,
+            }, verdict.bad ? 'WARN' : 'INFO');
+        }
+        if (!peers.length || talkMs < 15000) return;
+        void this.sendVoiceQualityReport({
+            roomId, roomType: this.voice.roomType || '', talkMs, outcome: track?.outcome || '', peers,
+        });
     }
 
     // Names the candidate pair actually carrying media, which is the difference

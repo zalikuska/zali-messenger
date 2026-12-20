@@ -183,11 +183,11 @@ ZaliMixin(ZaliInterface, class {
     }
 
     // Отправляет отчёт. Автоматические — не чаще раза в 10 минут на вид;
-    // ручной — всегда. Возвращает id отчёта на сервере или '' (не отправлен).
-    async sendDiagnosticReport(kind, extra = {}, { manual = false } = {}) {
+    // ручной и `force` (плохой звонок) — всегда. Возвращает id отчёта на сервере или '' (не отправлен).
+    async sendDiagnosticReport(kind, extra = {}, { manual = false, force = false } = {}) {
         if (!this.S.session?.token || this.S.session?.guest) return '';
         this._diagLastReportStatus = 0;
-        if (!manual) {
+        if (!manual && !force) {
             const last = (this._diagLastAutoReportAt || (this._diagLastAutoReportAt = {}))[kind] || 0;
             if (Date.now() - last < ZALI_DIAG_AUTO_INTERVAL_MS) return '';
             this._diagLastAutoReportAt[kind] = Date.now();

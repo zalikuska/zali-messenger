@@ -1147,7 +1147,9 @@ ZaliMixin(ZaliInterface, class {
                 track = ownStream.getAudioTracks()[0];
                 if (!track) throw new Error('Микрофон не отдал звук');
             }
-            ctx = new AudioCtx();
+            // Те же 48 кГц, что у звонка (voice_media.js createVoiceAudioContext): иначе «Послушать себя»
+            // при Bluetooth-гарнитуре в телефонном режиме играет в 16 кГц и сам звучит «из бочки».
+            try { ctx = new AudioCtx({ sampleRate: 48000, latencyHint: 'interactive' }); } catch (e) { ctx = new AudioCtx(); }
             const source = ctx.createMediaStreamSource(new MediaStream([track]));
             const gain = ctx.createGain();
             gain.gain.value = 1;

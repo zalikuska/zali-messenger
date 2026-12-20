@@ -846,6 +846,11 @@ ZaliMixin(ZaliInterface, class {
             video: entry.video?.mode || '',
             audio: entry.audio ? (entry.audio.writer ? 'generator' : 'worklet') : '',
             label: entry.label || '',
+            // Windows: частота микрофона и устройства вывода, признак Bluetooth Hands-Free (devices.rs).
+            hfp: entry.info?.bluetoothHandsfree ? 1 : '',
+            mixHz: entry.info?.mixHz || '',
+            renderDevice: entry.info?.renderDevice || '',
+            renderHz: entry.info?.renderHz || '',
         });
         const media = new MediaStream(tracks);
         media.__zaliNativeStream = stream;

@@ -111,9 +111,13 @@ pub fn run(ctx: StartContext) {
             let capture = WasapiCapture::open_endpoint(&device, 1, false)?;
             capture.start()?;
             tracing::info!("[ZALI][WIN] media mic opened raw={}", capture.raw);
-            Ok((capture, super::devices::friendly_name(&device), super::devices::device_id(&device)))
+            let info = json!({
+                "bluetoothHandsfree": super::devices::is_bluetooth_handsfree(&device),
+                "mixHz": super::devices::endpoint_mix_hz(&device),
+            });
+            Ok((capture, super::devices::friendly_name(&device), super::devices::device_id(&device), info))
         });
-        let (capture, label, device_id) = match opened {
+        let (capture, label, device_id, device_info) = match opened {
             Ok(v) => v,
             Err(error) => {
                 if !announced {
@@ -132,7 +136,14 @@ pub fn run(ctx: StartContext) {
         };
         reopen_attempts = 0;
         if !announced {
-            ctx.started(json!({ "codec": "pcm-f32", "label": label, "deviceId": device_id }));
+            let (render_name, render_hz) = super::devices::default_render_info();
+            tracing::info!("[ZALI][WIN] media mic «{label}» {device_info}; вывод по умолчанию «{render_name}» {render_hz} Гц");
+            ctx.started(json!({
+                "codec": "pcm-f32", "label": label, "deviceId": device_id,
+                "bluetoothHandsfree": device_info["bluetoothHandsfree"],
+                "mixHz": device_info["mixHz"],
+                "renderDevice": render_name, "renderHz": render_hz,
+            }));
             announced = true;
             anchor_us = now_us();
         } else {

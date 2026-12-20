@@ -18,7 +18,7 @@ WS, ошибке JS — web/src/interface/diagnostic_reports.js) и отчёты
     python3 scripts/diag_reports.py show ae4c49f9        # отчёт целиком (id или его начало из list)
     python3 scripts/diag_reports.py show ID --raw        # тело как JSON
 
-Виды: manual, voice_failed, delivery_failed, ws_unstable, js_error, decrypt, other.
+Виды: manual, voice_failed, voice_quality, delivery_failed, ws_unstable, js_error, decrypt, other.
 
 Сообщения об ошибках, написанные людьми (кнопка «Сообщить об ошибке», текст и до
 пяти картинок — server/src/bug_reports.rs), — отдельные команды:

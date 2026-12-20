@@ -31,6 +31,8 @@ run "negotiation (real client code, simulated server, virtual time)" \
     node scripts/voice_doctor/check_negotiation.mjs
 run "call records sync to the peer and to own devices" \
     node scripts/voice_doctor/check_call_records.mjs
+run "call quality report: verdict, force on bad, skipped for short calls (real client code)" \
+    node scripts/voice_doctor/check_call_quality_report.mjs
 run "remote control: consent, input filtering, revoke (real client code)" \
     node scripts/voice_doctor/check_remote_control.mjs
 run "shared browser: input filter, cursors, community profile (real client code)" \

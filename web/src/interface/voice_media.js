@@ -1641,11 +1641,33 @@ ZaliMixin(ZaliInterface, class {
         });
     }
 
+    // Голос собеседников играет через этот граф, а частота контекста без параметра — частота
+    // устройства вывода В МОМЕНТ создания (Chromium/WebView2). Если в этот миг гарнитура
+    // Bluetooth в телефонном режиме, это 16 (или 8) кГц, и контекст остаётся таким до конца
+    // звонка: весь голос пересэмплируется до телефонной полосы — «как из бочки», хотя Opus
+    // пришёл полноценным. Opus декодируется в 48 кГц — просим те же 48 кГц, остальное
+    // (подгонка под устройство) делает система. Отказ от параметра — старое поведение.
+    createVoiceAudioContext(AudioCtx) {
+        let ctx;
+        try {
+            ctx = new AudioCtx({ sampleRate: 48000, latencyHint: 'interactive' });
+        } catch (error) {
+            ctx = new AudioCtx();
+            this.voiceDiag?.('audio-context-fallback', { error: error?.message || String(error) }, 'WARN');
+        }
+        this.voiceDiag?.('audio-context', {
+            sampleRate: ctx.sampleRate,
+            requested: 48000,
+            baseLatencyMs: typeof ctx.baseLatency === 'number' ? Math.round(ctx.baseLatency * 1000) : '',
+        }, ctx.sampleRate === 48000 ? 'INFO' : 'WARN');
+        return ctx;
+    }
+
     ensureVoiceAudioContext() {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         if (!AudioCtx) return null;
         if (!this.voice.audioContext) {
-            this.voice.audioContext = new AudioCtx();
+            this.voice.audioContext = this.createVoiceAudioContext(AudioCtx);
             // Remote audio is rendered through this graph only (the <audio> elements
             // are muted so nothing is heard twice), so a context that is 'suspended'
             // — created outside a user gesture, or interrupted by the OS/WebView

@@ -126,6 +126,7 @@ const REPORT_RETENTION_DAYS: i64 = 30;
 const REPORT_KINDS: &[&str] = &[
     "manual",
     "voice_failed",
+    "voice_quality",
     "delivery_failed",
     "ws_unstable",
     "js_error",
