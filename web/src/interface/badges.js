@@ -106,9 +106,11 @@ ZaliMixin(ZaliInterface, class {
         if (!el) return;
         // Имя — в отдельном span с обрезкой «…»: голый текст в flex-строке шапки
         // переносился на несколько строк и выталкивал подпись («в сети») за экран.
-        el.innerHTML = `<span class="chat-hdr-peer">${this.esc(name)}</span>`;
+        // Через setHTMLIfChanged, а не голый innerHTML: иначе его кеш сигнатур
+        // помнит разметку канала, и возврат в тот же канал считался «уже
+        // нарисованным» — ник собеседника оставался в шапке канала.
         const badge = peer ? this.badgeHTML('user', peer) : '';
-        if (badge) el.insertAdjacentHTML('beforeend', badge);
+        this.setHTMLIfChanged(el, `<span class="chat-hdr-peer">${this.esc(name)}</span>${badge || ''}`);
     }
 
     /** Справочник изменился: перерисовать всё, где стоят имена. */

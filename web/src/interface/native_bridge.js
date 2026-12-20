@@ -283,7 +283,10 @@ ZaliMixin(ZaliInterface, class {
                 return !!bridge.postMessage({ ...rest, limit, historyPage: this.historyPageSession() });
             }
             this.noteHistoryRequest(this.historyRequestKey(payload));
-            return !!bridge.postMessage({ ...rest, limit, historyPage: this.historyPageSession() });
+            // stream: оболочка отдаёт самые новые сообщения сразу, остальное — следом (сейчас
+            // умеет Android; прочие оболочки поле игнорируют). Не для догрузки старее окна.
+            const stream = payload.type !== NativeMessageTypes.LOAD_OLDER_HISTORY;
+            return !!bridge.postMessage({ ...rest, limit, historyPage: this.historyPageSession(), ...(stream ? { stream: true } : {}) });
         }
         return !!bridge.postMessage(payload);
     }
@@ -311,10 +314,21 @@ ZaliMixin(ZaliInterface, class {
         this._historyRequestAt.set(key, performance.now());
     }
 
+    /** История личной переписки запрошена у оболочки и ещё не пришла (не дольше 10 с). */
+    isDmHistoryPending(peer) {
+        const startedAt = this._historyRequestAt?.get(`dm:${String(peer || '').trim()}`);
+        return startedAt != null && performance.now() - startedAt < 10000;
+    }
+
     settleHistoryRequest(key) {
         const startedAt = this._historyRequestAt?.get(key);
         if (startedAt == null) return;
         this._historyRequestAt.delete(key);
+        // Пока история была в пути, пустая лента показывала спокойную заглушку «загрузка»
+        // (message_list.js). Пришло пустое — перерисовать, чтобы встало «Нет сообщений».
+        if (key === `dm:${String(this.S.current || '')}` && !(this.getCurrentMessages?.() || []).length) {
+            this.scheduleRenderMessages?.();
+        }
         const active = this.S.navMode === 'servers'
             ? `channel:${String(this.S.activeServer || '')}:${String(this.S.activeChannel || '')}`
             : `dm:${String(this.S.current || '')}`;

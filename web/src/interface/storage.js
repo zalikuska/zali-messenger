@@ -1143,6 +1143,28 @@ ZaliMixin(ZaliInterface, class {
         return true;
     }
 
+    // Возвращать ли в последнюю личку при запуске. Окно — 5 минут с последней
+    // активности: вернулся быстро — чат на месте, позже — чистый старт (список).
+    // Решение принимается один раз за запуск, ДО того как пульс перезапишет метку, и
+    // при отказе забывает сохранённый чат — иначе его подхватит любой путь восстановления.
+    // Пульс нужен потому, что нативные оболочки убивают процесс без pagehide.
+    startupChatRestoreAllowed() {
+        if (this._startupChatRestore !== undefined) return this._startupChatRestore;
+        const KEY = 'zali_last_active_at_v1';
+        const WINDOW_MS = 5 * 60 * 1000;
+        let last = 0;
+        try { last = Number(localStorage.getItem(KEY)) || 0; } catch (e) {}
+        const fresh = last > 0 && Date.now() - last <= WINDOW_MS;
+        this._startupChatRestore = fresh;
+        if (!fresh) this.saveStoredCurrentContact(null);
+        const stamp = () => { try { localStorage.setItem(KEY, String(Date.now())); } catch (e) {} };
+        stamp();
+        setInterval(stamp, 20000);
+        window.addEventListener('pagehide', stamp);
+        document.addEventListener('visibilitychange', () => { if (document.hidden) stamp(); });
+        return fresh;
+    }
+
     loadStoredCurrentContact() {
         try {
             const raw = localStorage.getItem(this.currentContactStorageKey());

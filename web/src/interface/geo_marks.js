@@ -33,6 +33,8 @@ const GEO_MARK_TITLE_MAX = 80;
 const GEO_MARK_GRACE_MS = 6 * 60 * 60 * 1000;
 /** Ближе этого к месту — «вы на месте». */
 const GEO_MARK_ARRIVE_M = 200;
+/** Человек в этом радиусе от метки отображается ровно на ней (только на карте, данные не меняются). */
+const GEO_MAGNET_M = 50;
 /** Напоминание, которое проспали (приложение было закрыто), ещё показываем столько. */
 const GEO_REMIND_LATE_MS = 30 * 60 * 1000;
 const GEO_REMINDED_KEY = 'zali_geo_reminded_v1';
@@ -822,12 +824,44 @@ ZaliMixin(ZaliInterface, class {
         return true;
     }
 
+    /** Подмагничивание: ближайшая видимая точка (метка или «я») в радиусе `radiusPx` от центра карты. */
+    geoMagnetTarget(map, center, radiusPx = 28) {
+        if (!map?.latLonToPoint || !center) return null;
+        const c = map.latLonToPoint(center.lat, center.lon);
+        const pts = [...this.geoMarks(), ...(this.geo?.myPos ? [{ ...this.geo.myPos }] : [])];
+        let best = null;
+        let bestD = radiusPx;
+        for (const p of pts) {
+            if (!Number.isFinite(p?.lat) || !Number.isFinite(p?.lon)) continue;
+            const q = map.latLonToPoint(p.lat, p.lon);
+            const d = Math.hypot(q.x - c.x, q.y - c.y);
+            if (d <= bestD) { bestD = d; best = p; }
+        }
+        return best ? { lat: best.lat, lon: best.lon } : null;
+    }
+
+    /** Подмагничивание человека: если точка рядом с меткой в радиусе GEO_MAGNET_M, показываем её на метке. */
+    geoMagnetPoint(lat, lon, radiusM = GEO_MAGNET_M) {
+        const dist = window.ZaliGeoMap?.distance;
+        if (!dist) return { lat, lon };
+        const here = { lat, lon };
+        let best = null;
+        let bestD = radiusM;
+        for (const m of this.geoMarks()) {
+            if (!Number.isFinite(m?.lat) || !Number.isFinite(m?.lon)) continue;
+            const d = dist(here, m);
+            if (d <= bestD) { bestD = d; best = m; }
+        }
+        return best ? { lat: best.lat, lon: best.lon } : here;
+    }
+
     geoPlaceHere() {
         const geo = this.geo;
         const c = geo?.map?.getView?.() || geo?.map?.center;
         this.geoStopPlacing();
         if (!c) return;
-        this.openGeoMarkDialog({ lat: c.lat, lon: c.lon });
+        const snap = this.geoMagnetTarget(geo.map, c);
+        this.openGeoMarkDialog(snap ? { lat: snap.lat, lon: snap.lon } : { lat: c.lat, lon: c.lon });
     }
 
     /** Отсчёт на карте и в списке идёт сам, пока экран открыт и есть события. */

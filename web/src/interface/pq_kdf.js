@@ -366,6 +366,79 @@ const ZaliKdf = (() => {
         }
     }
 
+    // Тот же вывод в одноразовом воркере: Argon2id на 64+ МиБ держит главный поток
+    // сотни миллисекунд (на слабом телефоне — секунды), и всё это время вход не
+    // отрисовывает даже крутилку. Скомпилированный модуль клонируется в воркер как есть
+    // (WebAssembly.Module передаётся через postMessage), пароль и соль уходят копиями с
+    // переносом буфера, а сам воркер завершается после ответа — его память освобождается.
+    // Не поднялся (запрет blob: в CSP, старый движок) — вывод идёт в главном потоке, как раньше.
+    const KDF_WORKER_SOURCE = `
+        self.onmessage = async (event) => {
+            const { module, pw, salt, t, m, p, dkLen } = event.data;
+            try {
+                const e = (await WebAssembly.instantiate(module, {})).exports;
+                const put = (b) => {
+                    const ptr = e.zali_alloc(b.length);
+                    new Uint8Array(e.memory.buffer, ptr, b.length).set(b);
+                    return ptr;
+                };
+                const pp = put(pw);
+                const sp = put(salt);
+                const op = e.zali_alloc(dkLen);
+                try {
+                    const rc = e.zali_argon2id(pp, pw.length, sp, salt.length, m, t, p, op, dkLen);
+                    if (rc !== 0) throw new Error('argon2id wasm: ' + rc);
+                    const key = new Uint8Array(e.memory.buffer, op, dkLen).slice();
+                    self.postMessage({ ok: true, key }, [key.buffer]);
+                } finally {
+                    new Uint8Array(e.memory.buffer, pp, pw.length).fill(0);
+                    e.zali_free(pp, pw.length);
+                    e.zali_free(sp, salt.length);
+                    e.zali_free(op, dkLen);
+                }
+            } catch (error) {
+                self.postMessage({ ok: false, error: String((error && error.message) || error) });
+            }
+        };
+    `;
+    let kdfWorkerBroken = false;
+    const workerUnavailable = () => Object.assign(new Error('argon2id worker unavailable'), { unavailable: true });
+
+    function argon2idInWorker(module, pw, salt, t, m, p, dkLen) {
+        return new Promise((resolve, reject) => {
+            let worker;
+            try {
+                const blobUrl = URL.createObjectURL(new Blob([KDF_WORKER_SOURCE], { type: 'text/javascript' }));
+                worker = new Worker(blobUrl);
+                URL.revokeObjectURL(blobUrl);
+            } catch (e) {
+                reject(workerUnavailable());
+                return;
+            }
+            const finish = (settle, value) => {
+                worker.terminate();
+                settle(value);
+            };
+            worker.onmessage = (event) => {
+                const data = event.data || {};
+                if (data.ok) finish(resolve, data.key);
+                else finish(reject, new Error(data.error || 'argon2id worker'));
+            };
+            worker.onerror = (event) => {
+                event.preventDefault?.();
+                finish(reject, workerUnavailable());
+            };
+            const pwCopy = pw.slice();
+            const saltCopy = salt.slice();
+            try {
+                worker.postMessage({ module, pw: pwCopy, salt: saltCopy, t, m, p, dkLen }, [pwCopy.buffer, saltCopy.buffer]);
+            } catch (e) {
+                pwCopy.fill(0);
+                finish(reject, workerUnavailable());
+            }
+        });
+    }
+
     // ML-KEM-768 из того же модуля, но в постоянном экземпляре: Argon2id получает
     // свежий на каждый вывод (его 64+ МиБ памяти иначе остались бы навсегда), а KEM
     // держит около мегабайта и зовётся синхронно на каждом конверте.
@@ -453,6 +526,17 @@ const ZaliKdf = (() => {
         if (s.length < 8) throw new Error('argon2id: salt');
         const module = await wasmModule();
         if (module) {
+            if (!kdfWorkerBroken && typeof Worker === 'function' && typeof URL?.createObjectURL === 'function') {
+                try {
+                    return { key: await argon2idInWorker(module, pw, s, t, m, p, dkLen), impl: 'wasm' };
+                } catch (error) {
+                    if (!error?.unavailable) {
+                        if (String(error?.message || '').startsWith('argon2id wasm: 1')) throw error;
+                    } else {
+                        kdfWorkerBroken = true;
+                    }
+                }
+            }
             try {
                 return { key: await argon2idWasm(module, pw, s, t, m, p, dkLen), impl: 'wasm' };
             } catch (error) {

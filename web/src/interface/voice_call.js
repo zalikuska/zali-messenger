@@ -1001,7 +1001,9 @@ ZaliMixin(ZaliInterface, class {
         if (index >= 0) arr[index] = { ...arr[index], ...message };
         else arr.push(message);
         arr.sort((a, b) => this.compareMessagesByTime(a, b));
-        this.saveStoredMessageCache();
+        // Карточки звонков идут в потоке истории по одной: полный проход по кешу на каждую
+        // был ~35 мс (×6) за запись. Сохранение схлопывается в одно.
+        this.scheduleSaveStoredMessageCache();
         this.trace(`applyCallRecordMessage peer=${peer} direction=${direction} roomId=${callInfo.roomId}`);
         this.renderContacts();
         if (this.S.navMode === 'dm' && this.S.current === peer) this.scheduleRenderMessages();

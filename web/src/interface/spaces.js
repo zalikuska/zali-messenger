@@ -88,7 +88,11 @@ ZaliMixin(ZaliInterface, class {
         const canManage = !!server.canManage;
         const handle = server.space.handle ? `@${server.space.handle}` : '';
         const link = server.joinLink || '';
-        const actions = canManage ? '<button class="ps-btn ps-btn-main" type="button" data-ps-action="sp-edit">Редактировать</button>' : '';
+        // Поддержать канал может любой подписчик (кроме владельца — свой донат не нужен):
+        // пополнение — обычный взнос в казну канала, см. treasury.js.
+        const isOwner = this.normalizeMemberRole(server.myRole || server.my_role || '') === 'owner';
+        const donate = isChannel && !isOwner ? '<button class="ps-btn ps-btn-main" type="button" data-ps-action="sp-donate">Поддержать</button>' : '';
+        const actions = [donate, canManage ? '<button class="ps-btn ps-btn-main" type="button" data-ps-action="sp-edit">Редактировать</button>' : ''].filter(Boolean).join('');
         const hero = `<div class="ps-cover">
                 <button class="ps-close" type="button" data-ps-action="close" title="Закрыть" aria-label="Закрыть профиль">×</button>
             </div>
@@ -131,7 +135,8 @@ ZaliMixin(ZaliInterface, class {
         const state = this.profileSideState();
         const server = (this.S.servers || []).find(s => s.id === state.spaceId);
         if (!server) return;
-        if (action === 'sp-edit') this.openSpaceAdmin(server.id, 'main');
+        if (action === 'sp-donate') this.openTreasuryModal(server.id);
+        else if (action === 'sp-edit') this.openSpaceAdmin(server.id, 'main');
         else if (action === 'sp-members') this.openSpaceAdmin(server.id, server.space.kind === 'channel' ? 'admins' : 'members');
         else if (action === 'sp-copy-link' && server.joinLink) {
             Promise.resolve(navigator.clipboard?.writeText(server.joinLink)).then(() => {
@@ -224,9 +229,21 @@ ZaliMixin(ZaliInterface, class {
         const list = this.S.serverChats?.[`${server.id}:${server.space.commentChannelId}`] || [];
         const memo = this._spaceCommentMemo;
         if (memo && memo.list === list && memo.size === list.length && memo.last === list[list.length - 1]) return memo.map;
+        // Ответ на комментарий относится к посту, под которым тот комментарий: поднимаем цепочку
+        // ответов до поста (посты — не в этом списке, поэтому цепочка на нём и останавливается).
+        const parentOf = new Map();
+        for (const msg of list) {
+            const parent = this.normalizeReplyQuote(msg.reply)?.id;
+            if (parent && msg.id) parentOf.set(msg.id, parent);
+        }
+        const rootOf = (id) => {
+            let cur = id;
+            for (let i = 0; i < 32 && parentOf.has(cur); i += 1) cur = parentOf.get(cur);
+            return cur;
+        };
         const map = new Map();
         for (const msg of list) {
-            const id = this.normalizeReplyQuote(msg.reply)?.id;
+            const id = rootOf(this.normalizeReplyQuote(msg.reply)?.id);
             if (!id) continue;
             if (!map.has(id)) map.set(id, []);
             map.get(id).push(msg);
@@ -255,7 +272,72 @@ ZaliMixin(ZaliInterface, class {
         const label = count > 0
             ? `${count} ${this.ruPlural(count, 'комментарий', 'комментария', 'комментариев')}`
             : 'Оставить комментарий';
-        return `<span class="space-comments" role="button" tabindex="0" data-space-comments="${this.esc(postId)}"><span class="space-comments-faces">${faces}</span><span class="space-comments-label">${this.esc(label)}</span><span class="space-comments-arrow" aria-hidden="true">›</span></span>`;
+        // Точка — есть непрочитанные чужие комментарии под этим постом (отметка на этом устройстве).
+        const dot = this.spaceCommentsUnread(server, postId) > 0
+            ? '<span class="space-comments-dot" role="img" aria-label="Есть непрочитанные комментарии"></span>'
+            : '';
+        return `<span class="space-comments" role="button" tabindex="0" data-space-comments="${this.esc(postId)}">${dot}<span class="space-comments-faces">${faces}</span><span class="space-comments-label">${this.esc(label)}</span><span class="space-comments-arrow" aria-hidden="true">›</span></span>`;
+    }
+
+    /** Ключ отметки «прочитано» для комментариев одного поста (тот же реестр, что у переписок). */
+    spaceCommentReadKey(server, postId) {
+        return `${server.id}:${server.space.commentChannelId}#${postId}`;
+    }
+
+    /** Чужие комментарии под постом новее отметки «прочитано». Свои и «отправляется» не считаем. */
+    spaceCommentsUnread(server, postId) {
+        const mark = this.readMarkFor(this.spaceCommentReadKey(server, postId));
+        const me = this.myName();
+        return this.spaceCommentsOf(server, postId)
+            .filter(msg => msg.status !== 'sending' && !this.spaceSameUser(msg.sender, me)
+                && this.messageTimestampValue(msg.timestamp) > mark)
+            .length;
+    }
+
+    /** Все комментарии поста прочитаны — отметка до самого нового из них (часы устройства не верим). */
+    markSpaceCommentsRead(server, postId) {
+        const limit = Date.now() + 60 * 1000;
+        let newest = 0;
+        for (const msg of this.spaceCommentsOf(server, postId)) {
+            if (msg.status === 'sending' || msg.status === 'error') continue;
+            const at = this.messageTimestampValue(msg.timestamp);
+            if (at > 0 && at <= limit && at > newest) newest = at;
+        }
+        this.advanceReadMark(this.spaceCommentReadKey(server, postId), newest);
+    }
+
+    /** Ветка открыта и на экране — её новые комментарии сразу прочитаны. */
+    markSpaceThreadRead(key) {
+        const thread = this.activeSpaceThread?.();
+        const info = this.spaceThreadInfo();
+        if (!thread || !info || key !== `${thread.serverId}:${info.space.commentChannelId}`) return;
+        this.markSpaceCommentsRead(info.server, thread.postId);
+    }
+
+    spaceSameUser(a, b) {
+        const x = String(a || '').trim().toLowerCase();
+        return !!x && x === String(b || '').trim().toLowerCase();
+    }
+
+    /**
+     * Кому адресовать уведомление о комментарии: автору комментария, на который ответили.
+     * Ответ на пост (в quote «@channel») и ответ самому себе — никому. Уходит в поле `notify_user`
+     * загрузки; сервер шлёт пуш только этому логину (server/src/messages.rs).
+     */
+    spaceCommentReplyTarget(serverId, channelId, reply) {
+        const server = (this.S.servers || []).find(s => s.id === serverId);
+        if (!server?.space || server.space.commentChannelId !== channelId) return '';
+        const who = String(this.normalizeReplyQuote(reply)?.sender || '').trim();
+        if (!who || who === '@channel' || this.spaceSameUser(who, this.myName())) return '';
+        return who;
+    }
+
+    /** Комментарий канала уведомляет меня, только если ответили на мой комментарий (как и пуш). */
+    spaceCommentSilenced(serverId, channelId, reply) {
+        const server = (this.S.servers || []).find(s => s.id === serverId);
+        if (!server?.space || server.space.commentChannelId !== channelId) return false;
+        const who = String(this.normalizeReplyQuote(reply)?.sender || '').trim();
+        return !this.spaceSameUser(who, this.myName());
     }
 
     openSpaceThread(postId) {
@@ -266,9 +348,24 @@ ZaliMixin(ZaliInterface, class {
         this.slideSpaceMessages('forward', () => {
             this.S.spaceThread = { serverId: info.server.id, postId: quote.id, quote };
             this.setActiveChannel(info.space.commentChannelId);
+            this.markSpaceCommentsRead(info.server, quote.id);
             this.armSpaceThreadReply();
             this.scheduleRenderMessages();
         });
+    }
+
+    /**
+     * Уведомление о комментарии ведёт в ветку поста, на который он ответил. Канал комментариев без
+     * выбранного поста редиректится в ленту постов — раньше уведомление вело туда и не показывало сам
+     * комментарий. Нет комментария в памяти (холодный старт) — остаёмся в ленте постов.
+     */
+    openSpaceCommentFromNotification(server, messageId) {
+        const comments = this.S.serverChats?.[`${server.id}:${server.space.commentChannelId}`] || [];
+        const comment = messageId ? comments.find(msg => msg.id === messageId) : null;
+        const postId = comment ? this.normalizeReplyQuote(comment.reply)?.id : null;
+        this.setActiveServer(server.id);
+        this.setActiveChannel(server.space.postChannelId);
+        if (postId) this.openSpaceThread(postId);
     }
 
     closeSpaceThread() {

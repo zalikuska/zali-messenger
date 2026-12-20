@@ -103,7 +103,7 @@ const BRIDGE_PROTOCOL_JSON: &str = include_str!("../../../web/bridge_protocol.js
 // `version`, which must stay strict SemVer for Cargo itself and no longer tracks
 // this value 1:1. Bump this — and the mirror in scripts/build_app.sh's
 // APP_VERSION — on every release published via POST /api/version.
-const APP_DISPLAY_VERSION: &str = "0.2b122";
+const APP_DISPLAY_VERSION: &str = "0.2b123";
 
 include!(concat!(env!("OUT_DIR"), "/bridge_protocol.rs"));
 
@@ -2873,6 +2873,13 @@ pub fn handle_ipc_message(
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
                     .map(|value| value.to_string());
+                // Комментарий канала: логин автора, на чей комментарий ответили (пуш только ему).
+                let notify_user_payload = request
+                    .get("notifyUser")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| value.to_string());
                 let pack_result = pack_message(
                     &sender,
                     &text,
@@ -2917,6 +2924,7 @@ pub fn handle_ipc_message(
                         server_id,
                         channel_id,
                         key_version,
+                        notify_user: notify_user_payload,
                     },
                     Some(messages::TransferProgress::send(proxy.clone(), client_id.clone())),
                 ).await;

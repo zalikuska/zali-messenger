@@ -265,6 +265,8 @@ ZaliMixin(ZaliInterface, class {
             type: NativeMessageTypes.SEND_MESSAGE,
             text: text,
             reply: replyPayload,
+            // Комментарий канала: кому ответили (логин) — оболочка кладёт его в поле notify_user загрузки.
+            notifyUser: isServers ? this.spaceCommentReplyTarget(server.id, channel.id, replyPayload) : '',
             recipient: isServers ? channel.id : this.S.current,
             serverId: isServers ? server.id : '',
             channelId: isServers ? channel.id : '',
@@ -367,6 +369,8 @@ ZaliMixin(ZaliInterface, class {
         formData.append('receiver', receiver);
         if (serverId) formData.append('server_id', serverId);
         if (channelId) formData.append('channel_id', channelId);
+        // Комментарий канала: кому ответили (автор цитаты). Пусто — пуша в комментариях нет никому.
+        if (channelId) formData.append('notify_user', this.spaceCommentReplyTarget(serverId, channelId, reply));
         if (clientId) formData.append('client_id', clientId);
         formData.append('key_version', String(keyVersion || ''));
         formData.append('file', new Blob([archiveBytes], { type: 'application/octet-stream' }), 'message.zali');
@@ -996,6 +1000,10 @@ ZaliMixin(ZaliInterface, class {
         // по 200 строк качались целиком. Пропуск расшифровки (ключ пришёл позже) требует
         // перечитать именно старые строки — тогда снова полная загрузка.
         if (!this._dmHistorySince) this._dmHistorySince = new Map();
+        // Первая загрузка чата за сессию — это воспроизведение уже прочитанного, а не новые
+        // сообщения: без уведомлений (как peerAlreadyPrimed в нативной догрузке, state_sync.js).
+        const replayKey = `dm:${peer}`;
+        const firstLoad = !this._dmHistorySince.has(peer);
         const gapScope = this.conversationScopeKey(peer);
         const since = this._browserDecryptGaps?.has(gapScope) ? '' : (this._dmHistorySince.get(peer) || '');
         // Cleared before the walk, not after: every row is fed through
@@ -1062,11 +1070,13 @@ ZaliMixin(ZaliInterface, class {
             };
             // Пока строки идут потоком, ленту и список не перерисовываем на каждую (см. streamRenderDone).
             this._historyStreamDepth = (this._historyStreamDepth || 0) + 1;
+            if (firstLoad) (this._historyReplayKeys || (this._historyReplayKeys = new Set())).add(replayKey);
             try {
                 await Promise.all(
                     Array.from({ length: Math.min(HISTORY_CONCURRENCY, rows.length) }, worker)
                 );
             } finally {
+                this._historyReplayKeys?.delete(replayKey);
                 this._historyStreamDepth = Math.max(0, (this._historyStreamDepth || 1) - 1);
                 if (!this._historyStreamDepth) this.flushStreamRender(this._streamRenderVisible);
             }
@@ -1312,10 +1322,17 @@ ZaliMixin(ZaliInterface, class {
                 // must also be in front of the user — see isAppAttended().
                 if (placeholder) {
                     // Заглушка — без уведомления и без прочтения.
+                } else if (this._historyReplayKeys?.has(`ch:${key}`)) {
+                    // Первая загрузка истории канала в этой сессии — не уведомляем.
                 } else if (!this.isServerChatAttended(key)) {
-                    this.notifyBackgroundMessage({ sender, text: incomingText, attachmentCount: incomingAttachments.length, serverId, channelId, messageId });
+                    const replay = this._historyStreamDepth > 0;
+                    // Комментарии канала — только ответ на мой комментарий (точку покажет пост).
+                    if (!this.spaceCommentSilenced(serverId, channelId, reply)) {
+                        this.notifyBackgroundMessage({ sender, text: incomingText, attachmentCount: incomingAttachments.length, serverId, channelId, messageId, ...(replay ? { timestamp: incomingTs || timestamp, catchUp: true } : {}) });
+                    }
                 } else {
                     this.markConversationRead(true, key);
+                    this.markSpaceThreadRead(key);
                 }
             }
             this.scheduleSaveStoredMessageCache(undefined, [['serverChats', key]]);
@@ -1394,16 +1411,19 @@ ZaliMixin(ZaliInterface, class {
             // itself must also be in front of the user — see isAppAttended().
             if (placeholder) {
                 // Заглушка — без уведомления и без прочтения.
+            } else if (this._historyReplayKeys?.has(`dm:${peer}`)) {
+                // Первая загрузка истории чата в этой сессии — не уведомляем.
             } else if (!this.isDmChatAttended(peer)) {
-                this.notifyBackgroundMessage({ sender, text: incomingText, attachmentCount: incomingAttachments.length, peer, messageId });
+                // Догрузка истории (не живая доставка): только то, что новее отметки «прочитано».
+                const replay = this._historyStreamDepth > 0;
+                this.notifyBackgroundMessage({ sender, text: incomingText, attachmentCount: incomingAttachments.length, peer, messageId, ...(replay ? { timestamp: incomingTs || timestamp, catchUp: true } : {}) });
             } else {
                 this.markConversationRead(false, peer);
             }
         }
         this.scheduleSaveStoredMessageCache(undefined, [['chats', peer]]);
-        if (!this.S.current) {
-            this.switchChat(peer);
-        }
+        // Раньше здесь, если ничего не открыто, открывался чат отправителя — при запуске
+        // это был любой чат, чья история пришла первой. Входящее само чат не открывает.
         // Поток истории: строки приходят по одной, перерисовка — один раз на пачку (streamRenderDone).
         if (this._historyStreamDepth > 0) {
             this.scheduleStreamRender(this.isDmChatVisible(peer));

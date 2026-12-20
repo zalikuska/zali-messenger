@@ -37,12 +37,26 @@ const GEO_TRAIL_STEPS = 12;
  * точек вычитается из расстояния, чтобы медленный «дрейф» с плохой точностью не резался.
  */
 const GEO_TRAIL_MAX_SPEED_MPS = 100;
+/**
+ * Грубые фиксы (точность ≥ GEO_COARSE_ACC_M) принимаются в след только при скорости пешком/на
+ * машине: Wi‑Fi‑фикс на 3 км в минуте от настоящего места иначе проходит фильтр (50 м/с < 100)
+ * и рисует прямую линию через город.
+ */
+const GEO_COARSE_MAX_SPEED_MPS = 25;
 /** Новое место принимаем, если подряд пришло столько согласованных между собой точек. */
 const GEO_TRAIL_JUMP_CONFIRM = 3;
 /** Точки ближе этого к центру кучки сливаются в одну (дрожание GPS на месте). */
 const GEO_TRAIL_MERGE_M = 8;
 /** Сглаживаем угол только там, где оба соседа ближе этого — длинные прямые не трогаем. */
 const GEO_TRAIL_SMOOTH_MAX_M = 80;
+/**
+ * Грубые фиксы (Wi‑Fi/сотовые, точность хуже этого в среднем) дают рваный след: точки прыгают
+ * на десятки метров. Для таких пользователей слияние шире, сглаживание длиннее и проходов больше.
+ */
+const GEO_COARSE_ACC_M = 50;
+const GEO_COARSE_MERGE_M = 25;
+const GEO_COARSE_SMOOTH_MAX_M = 200;
+const GEO_COARSE_PASSES = 3;
 
 /** Расстояние между двумя точками в метрах (хаверсинус). */
 function geoTrailMeters(lat1, lon1, lat2, lon2) {
@@ -54,11 +68,11 @@ function geoTrailMeters(lat1, lon1, lat2, lon2) {
 }
 
 /** Можно ли добраться из a в b за прошедшее время (с запасом на погрешность `slack` м). */
-function geoTrailReachable(a, b, slack = 0) {
+function geoTrailReachable(a, b, slack = 0, maxSpeed = GEO_TRAIL_MAX_SPEED_MPS) {
     const dt = (b.at - a.at) / 1000;
     const dist = Math.max(0, geoTrailMeters(a.lat, a.lon, b.lat, b.lon) - slack);
     if (dt <= 0) return dist <= 0;
-    return dist / dt <= GEO_TRAIL_MAX_SPEED_MPS;
+    return dist / dt <= maxSpeed;
 }
 
 /** Точка массива `pts` (lat, lon, at) под номером i. */
@@ -99,7 +113,7 @@ function geoTrailDropJumps(pts) {
 }
 
 /** Слить подряд идущие точки в радиусе GEO_TRAIL_MERGE_M в одну (центр кучки, среднее время). */
-function geoTrailMerge(pts) {
+function geoTrailMerge(pts, radiusM = GEO_TRAIL_MERGE_M) {
     const n = Math.floor(pts.length / 3);
     if (n < 3) return pts;
     const out = [];
@@ -117,7 +131,7 @@ function geoTrailMerge(pts) {
     };
     for (let i = 0; i < n; i++) {
         const lat = pts[i * 3], lon = pts[i * 3 + 1], at = pts[i * 3 + 2];
-        if (cnt && geoTrailMeters(sLat / cnt, sLon / cnt, lat, lon) > GEO_TRAIL_MERGE_M) flush();
+        if (cnt && geoTrailMeters(sLat / cnt, sLon / cnt, lat, lon) > radiusM) flush();
         if (!cnt) first = i;
         cnt++; sLat += lat; sLon += lon; sAt += at; last = i;
     }
@@ -126,23 +140,50 @@ function geoTrailMerge(pts) {
 }
 
 /** Один проход 1‑2‑1: срезает мелкие углы, концы и длинные прямые остаются как есть. */
-function geoTrailSmooth(pts) {
+function geoTrailSmooth(pts, maxM = GEO_TRAIL_SMOOTH_MAX_M) {
     const n = Math.floor(pts.length / 3);
     if (n < 3) return pts;
     const out = Float64Array.from(pts);
     for (let i = 1; i < n - 1; i++) {
         const a = i - 1, b = i, c = i + 1;
-        if (geoTrailMeters(pts[a * 3], pts[a * 3 + 1], pts[b * 3], pts[b * 3 + 1]) > GEO_TRAIL_SMOOTH_MAX_M) continue;
-        if (geoTrailMeters(pts[b * 3], pts[b * 3 + 1], pts[c * 3], pts[c * 3 + 1]) > GEO_TRAIL_SMOOTH_MAX_M) continue;
+        if (geoTrailMeters(pts[a * 3], pts[a * 3 + 1], pts[b * 3], pts[b * 3 + 1]) > maxM) continue;
+        if (geoTrailMeters(pts[b * 3], pts[b * 3 + 1], pts[c * 3], pts[c * 3 + 1]) > maxM) continue;
         out[b * 3] = 0.25 * pts[a * 3] + 0.5 * pts[b * 3] + 0.25 * pts[c * 3];
         out[b * 3 + 1] = 0.25 * pts[a * 3 + 1] + 0.5 * pts[b * 3 + 1] + 0.25 * pts[c * 3 + 1];
     }
     return out;
 }
 
+/**
+ * Стоянки в радиусе `radiusM` друг от друга — одно место: одна метка со счётчиком визитов и
+ * суммарным временем. Жадно: стоянка идёт в первую группу, центр которой рядом, иначе — новая.
+ */
+function geoGroupDwells(dwells, radiusM = GEO_DWELL_RADIUS_M) {
+    const out = [];
+    for (const d of dwells) {
+        const g = out.find(c => geoTrailMeters(c.lat, c.lon, d.lat, d.lon) <= radiusM);
+        if (!g) {
+            out.push({ lat: d.lat, lon: d.lon, sumLat: d.lat, sumLon: d.lon, n: 1, start: d.start, end: d.end, ms: d.end - d.start });
+            continue;
+        }
+        g.n += 1;
+        g.sumLat += d.lat;
+        g.sumLon += d.lon;
+        g.lat = g.sumLat / g.n;
+        g.lon = g.sumLon / g.n;
+        g.start = Math.min(g.start, d.start);
+        g.end = Math.max(g.end, d.end);
+        g.ms += d.end - d.start;
+    }
+    return out;
+}
+
 /** Линия для рисования и отправки: без выбросов, без дрожания, чуть сглаженная. */
-function geoTrailTidy(pts) {
-    return geoTrailSmooth(geoTrailMerge(geoTrailDropJumps(pts)));
+function geoTrailTidy(pts, coarse = false) {
+    if (!coarse) return geoTrailSmooth(geoTrailMerge(geoTrailDropJumps(pts)));
+    let out = geoTrailMerge(geoTrailDropJumps(pts), GEO_COARSE_MERGE_M);
+    for (let i = 0; i < GEO_COARSE_PASSES; i++) out = geoTrailSmooth(out, GEO_COARSE_SMOOTH_MAX_M);
+    return out;
 }
 
 ZaliMixin(ZaliInterface, class {
@@ -197,6 +238,7 @@ ZaliMixin(ZaliInterface, class {
         if (!this.geoTrailCircles().length) return;
         const trail = this.geoTrailInit();
         if (!trail.loaded) void this.geoTrailLoad();
+        if (pos.acc > 0) trail.accAvg = trail.accAvg == null ? pos.acc : 0.9 * trail.accAvg + 0.1 * pos.acc;
         const n = trail.pts.length;
         if (n) {
             const last = { lat: trail.pts[n - 3], lon: trail.pts[n - 2] };
@@ -208,10 +250,12 @@ ZaliMixin(ZaliInterface, class {
             // подряд согласованы между собой — человек правда оказался в другом месте.
             const from = { lat: last.lat, lon: last.lon, at: trail.pts[n - 1] };
             const slack = (pos.acc || 0) + (trail.lastAcc || 0);
-            if (!geoTrailReachable(from, pos, slack)) {
+            // Грубый фикс проверяем строже (пешеходная скорость); без точности — как раньше.
+            const maxSpeed = pos.acc >= GEO_COARSE_ACC_M ? GEO_COARSE_MAX_SPEED_MPS : GEO_TRAIL_MAX_SPEED_MPS;
+            if (!geoTrailReachable(from, pos, slack, maxSpeed)) {
                 const jump = trail.jump || (trail.jump = []);
                 const tail = jump[jump.length - 1];
-                if (tail && !geoTrailReachable(tail, pos, (pos.acc || 0) + (tail.acc || 0))) jump.length = 0;
+                if (tail && !geoTrailReachable(tail, pos, (pos.acc || 0) + (tail.acc || 0), maxSpeed)) jump.length = 0;
                 jump.push({ lat: pos.lat, lon: pos.lon, at: pos.at, acc: pos.acc || 0 });
                 if (jump.length < GEO_TRAIL_JUMP_CONFIRM) return;
                 for (const j of jump) trail.pts.push(j.lat, j.lon, j.at);
@@ -228,6 +272,12 @@ ZaliMixin(ZaliInterface, class {
         const now = Date.now();
         if (now - trail.savedAt > GEO_TRAIL_SAVE_MS) this.geoTrailSave();
         if (now - trail.sentAt > GEO_TRAIL_SEND_MS) void this.geoTrailSend();
+    }
+
+    /** Точность фиксов в среднем грубая (Wi‑Fi/сотовые, не GPS) — тогда след сглаживаем сильнее. */
+    geoTrailCoarse() {
+        const avg = this.geo?.trail?.accAvg;
+        return avg != null && avg >= GEO_COARSE_ACC_M;
     }
 
     geoTrailSave() {
@@ -271,7 +321,7 @@ ZaliMixin(ZaliInterface, class {
         trail.sentAt = Date.now();
         try {
             const real = geoTrailDropJumps(trail.pts);
-            const bytes = core.encode(core.simplify(geoTrailTidy(real), GEO_TRAIL_SEND_TOL_M));
+            const bytes = core.encode(core.simplify(geoTrailTidy(real, this.geoTrailCoarse()), GEO_TRAIL_SEND_TOL_M));
             const dwells = (core.dwells(real, GEO_DWELL_RADIUS_M, GEO_DWELL_MIN_MS) || []).map(d => ({
                 lat: Math.round(d.lat * 1e5) / 1e5, lon: Math.round(d.lon * 1e5) / 1e5, start: d.start, end: d.end,
             }));
@@ -368,7 +418,7 @@ ZaliMixin(ZaliInterface, class {
                 geo.myTrailView = {
                     at: now,
                     n: geo.trail.pts.length,
-                    pts: core.simplify(geoTrailTidy(real), GEO_TRAIL_KEEP_TOL_M) || new Float64Array(0),
+                    pts: core.simplify(geoTrailTidy(real, this.geoTrailCoarse()), GEO_TRAIL_KEEP_TOL_M) || new Float64Array(0),
                     dwells: core.dwells(real, GEO_DWELL_RADIUS_M, GEO_DWELL_MIN_MS) || [],
                 };
             }
@@ -475,7 +525,7 @@ ZaliMixin(ZaliInterface, class {
         const selected = geo.selected || '';
         for (const trail of this.geoVisibleTrails()) {
             const focus = selected === trail.from;
-            trail.dwells.slice(-40).forEach((d, i) => {
+            geoGroupDwells(trail.dwells.slice(-200)).slice(-40).forEach((d, i) => {
                 const id = `d:${trail.from}:${i}`;
                 wanted.add(id);
                 const el = this.geoMarkerEl(id, () => {
@@ -484,16 +534,17 @@ ZaliMixin(ZaliInterface, class {
                     node.setAttribute('role', 'img');
                     return node;
                 });
-                const span = this.geoSpan(d.end - d.start);
+                const span = this.geoSpan(d.ms);
                 // Форматтер — один на все стоянки: toLocaleTimeString создаёт его заново на каждый вызов.
                 const fmt = this._geoTimeFmt || (this._geoTimeFmt = new Intl.DateTimeFormat('ru-RU', { hour: '2-digit', minute: '2-digit' }));
                 const time = (ms) => fmt.format(ms);
                 const who = trail.mine ? 'Вы' : trail.from;
                 el.classList.toggle('is-focus', focus);
                 el.classList.toggle('is-mine', !!trail.mine);
-                const html = `<span class="gm-dwell-ring" aria-hidden="true"></span><span class="gm-dwell-label"><strong>${this.esc(`здесь ${span}`)}</strong><span>${this.esc(`${who} · ${time(d.start)}–${time(d.end)}`)}</span></span>`;
+                const visits = d.n > 1 ? ` · ×${d.n}` : '';
+                const html = `<span class="gm-dwell-ring" aria-hidden="true"></span><span class="gm-dwell-label"><strong>${this.esc(`здесь ${span}`)}</strong><span>${this.esc(`${who}${visits} · ${time(d.start)}–${time(d.end)}`)}</span></span>`;
                 this.setHTMLIfChanged ? this.setHTMLIfChanged(el, html) : (el.innerHTML = html);
-                el.setAttribute('aria-label', `${who}: здесь ${span}, ${time(d.start)}–${time(d.end)}`);
+                el.setAttribute('aria-label', `${who}: здесь ${span}${d.n > 1 ? `, визитов: ${d.n}` : ''}, ${time(d.start)}–${time(d.end)}`);
                 map.setMarker(id, d.lat, d.lon, el);
             });
         }

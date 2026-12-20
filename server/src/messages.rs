@@ -763,6 +763,9 @@ pub(crate) async fn upload_message_with_context(
     let mut server_id = String::new();
     let mut channel_id = String::new();
     let mut client_id = String::new();
+    // Кому пушить комментарий канала: логин автора комментария, на который ответили. Шлёт клиент,
+    // сервер содержимое (и ответ) не видит. Пусто — пуша в комментариях нет ни одному участнику.
+    let mut notify_user = String::new();
     let mut key_version: Option<i64> = None;
     let id = Uuid::new_v4().to_string();
     let filename = format!("{}.zali", id);
@@ -814,6 +817,13 @@ pub(crate) async fn upload_message_with_context(
                         Ok(v) => client_id = v,
                         Err(e) => {
                             error!("Ошибка чтения поля client_id: {}", e);
+                            return multipart_failure(&e);
+                        }
+                    },
+                    "notify_user" | "notifyUser" => match field.text().await {
+                        Ok(v) => notify_user = v,
+                        Err(e) => {
+                            error!("Ошибка чтения поля notify_user: {}", e);
                             return multipart_failure(&e);
                         }
                     },
@@ -1221,7 +1231,7 @@ pub(crate) async fn upload_message_with_context(
                             channel_id: channel_id_opt.clone(),
                         };
                         if dedup_msg.server_id.is_some() {
-                            deliver_server_message(&state, &dedup_msg).await;
+                            deliver_server_message(&state, &dedup_msg, &notify_user).await;
                         } else {
                             deliver_to_user(&state, &receiver, &dedup_msg).await;
                             if sender != receiver {
@@ -1300,7 +1310,7 @@ pub(crate) async fn upload_message_with_context(
 
             if msg.server_id.is_some() {
                 info!("UPLOAD delivering server message id={}", msg.id);
-                deliver_server_message(&state, &msg).await;
+                deliver_server_message(&state, &msg, &notify_user).await;
             } else {
                 info!(
                     "UPLOAD delivering dm id={} to receiver={} sender={}",
@@ -1637,7 +1647,7 @@ pub(crate) async fn resolve_server_message_viewers(
     Ok(allowed)
 }
 
-pub(crate) async fn deliver_server_message(state: &Arc<AppState>, msg: &Message) {
+pub(crate) async fn deliver_server_message(state: &Arc<AppState>, msg: &Message, notify_user: &str) {
     // Тот же вложенный архив, что и в личной доставке. Потолок в 32 КиБ здесь
     // обязателен вдвойне: payload клонируется на каждого зрителя канала.
     let payload = match message_payload_with_inline_archive(state, msg).await {
@@ -1739,9 +1749,10 @@ pub(crate) async fn deliver_server_message(state: &Arc<AppState>, msg: &Message)
     let sender = msg.sender.clone();
     let message_id = msg.id.clone();
     let sent_at = msg.timestamp;
+    let notify_user = notify_user.trim().to_string();
     tokio::spawn(async move {
         let targets =
-            match resolve_channel_push_targets(&state, &server, &channel_id, &sender).await {
+            match resolve_channel_push_targets(&state, &server, &channel_id, &sender, &notify_user).await {
                 Ok(list) => list,
                 Err(e) => {
                     error!(
@@ -1801,6 +1812,7 @@ pub(crate) async fn resolve_channel_push_targets(
     server: &ServerRecord,
     channel_id: &str,
     sender: &str,
+    notify_user: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
     let candidates: Vec<String> = sqlx::query_scalar::<_, String>(
         "SELECT DISTINCT sm.username
@@ -1816,8 +1828,34 @@ pub(crate) async fn resolve_channel_push_targets(
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
+    // Комментарии канала: пуш только тому, на чей комментарий ответили; остальным — тишина.
+    let comment_channel: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT comment_channel_id FROM spaces WHERE server_id = ?",
+    )
+    .bind(&server.id)
+    .fetch_optional(&state.db)
+    .await?
+    .flatten();
+    let candidates = if comment_channel.as_deref() == Some(channel_id) {
+        limit_comment_push_candidates(candidates, notify_user)
+    } else {
+        candidates
+    };
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
 
     resolve_server_message_viewers(state, server, channel_id, &candidates).await
+}
+
+/// Кандидаты пуша комментария: только адресат ответа (`notify_user`, логин автора комментария,
+/// на который ответили). Без адресата или если адресат не среди кандидатов — никому.
+pub(crate) fn limit_comment_push_candidates(candidates: Vec<String>, notify_user: &str) -> Vec<String> {
+    let target = notify_user.trim();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    candidates.into_iter().filter(|user| user == target).collect()
 }
 
 pub(crate) async fn can_access_message(
@@ -2352,6 +2390,15 @@ pub(crate) async fn edit_message(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn comment_push_goes_only_to_the_replied_user() {
+        let members = vec!["alice".to_string(), "bob".to_string(), "carol".to_string()];
+        assert_eq!(super::limit_comment_push_candidates(members.clone(), "bob"), vec!["bob".to_string()]);
+        // Без адресата или с адресатом не из кандидатов — никому.
+        assert!(super::limit_comment_push_candidates(members.clone(), "").is_empty());
+        assert!(super::limit_comment_push_candidates(members, "dave").is_empty());
+    }
+
     use super::*;
     use crate::{build_app_state, Config};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2448,7 +2495,7 @@ mod tests {
             add_push_subscription(&state, member).await;
         }
 
-        let targets = resolve_channel_push_targets(&state, &server, &channel_id, "alice")
+        let targets = resolve_channel_push_targets(&state, &server, &channel_id, "alice", "")
             .await
             .expect("resolve targets");
 
@@ -2481,7 +2528,7 @@ mod tests {
             .or_default()
             .push(tx);
 
-        let targets = resolve_channel_push_targets(&state, &server, &channel_id, "alice")
+        let targets = resolve_channel_push_targets(&state, &server, &channel_id, "alice", "")
             .await
             .expect("resolve targets");
 
@@ -2499,7 +2546,7 @@ mod tests {
         .await;
         add_push_subscription(&state, "owner").await;
 
-        let targets = resolve_channel_push_targets(&state, &server, &channel_id, "alice")
+        let targets = resolve_channel_push_targets(&state, &server, &channel_id, "alice", "")
             .await
             .expect("resolve targets");
 
@@ -2519,7 +2566,7 @@ mod tests {
             .await
             .expect("fcm token");
 
-        let targets = resolve_channel_push_targets(&state, &server, &channel_id, "alice")
+        let targets = resolve_channel_push_targets(&state, &server, &channel_id, "alice", "")
             .await
             .expect("resolve targets");
 
@@ -2535,7 +2582,7 @@ mod tests {
             add_push_subscription(&state, username).await;
         }
 
-        let targets = resolve_channel_push_targets(&state, &server, &channel_id, "alice")
+        let targets = resolve_channel_push_targets(&state, &server, &channel_id, "alice", "")
             .await
             .expect("resolve targets");
 

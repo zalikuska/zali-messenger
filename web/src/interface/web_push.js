@@ -159,6 +159,10 @@ ZaliMixin(ZaliInterface, class {
             for (let attempt = 0; attempt < 20; attempt += 1) {
                 const server = (this.S.servers || []).find(item => item?.id === serverId);
                 if (server && (server.channels || []).some(channel => channel?.id === channelId)) {
+                    if (server.space?.kind === 'channel' && channelId === server.space.commentChannelId) {
+                        this.openSpaceCommentFromNotification(server, String(target?.messageId || '').trim());
+                        return;
+                    }
                     this.setActiveServer(serverId);
                     this.setActiveChannel(channelId);
                     return;

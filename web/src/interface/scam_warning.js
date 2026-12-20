@@ -124,10 +124,18 @@ ZaliMixin(ZaliInterface, class {
             seen++;
             const text = typeof msg.text === 'string' ? msg.text : '';
             if (!text || this.detectSystemNotice(text)) continue; // заглушки приложения — не слова человека
-            const hit = re.exec(this.scamNormalize(text.length > 2000 ? text.slice(0, 2000) : text));
-            if (hit) {
+            // Лента перерисовывается на каждое событие, а текст сообщения не меняется:
+            // нормализация (3 regex-прохода) и поиск считаются один раз на (объект, текст).
+            const memo = this._scamHitMemo || (this._scamHitMemo = new WeakMap());
+            let cached = memo.get(msg);
+            if (!cached || cached.text !== text) {
+                const hit = re.exec(this.scamNormalize(text.length > 2000 ? text.slice(0, 2000) : text));
+                cached = { text, word: hit ? hit[0].replace(/\s+/g, ' ').toLowerCase() : '' };
+                memo.set(msg, cached);
+            }
+            if (cached.word) {
                 const key = this.scamMessageKey(msg);
-                if (key) return { key, word: hit[0].replace(/\s+/g, ' ').toLowerCase() };
+                if (key) return { key, word: cached.word };
             }
         }
         return null;

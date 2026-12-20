@@ -2288,6 +2288,9 @@ struct WebView {
                         // by the core exactly like the call payload above.
                         let replyPayload = (dict["reply"] as? String)?
                             .trimmingCharacters(in: .whitespacesAndNewlines)
+                        // Комментарий канала: логин автора, на чей комментарий ответили (пуш только ему).
+                        let notifyUser = (dict["notifyUser"] as? String)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                         if ZaliCore.shared.packMessage(sender: sender, text: text, output: tempPath, key: key, keyVersion: keyVersion, attachments: packedAttachments, call: (callPayload?.isEmpty == false) ? callPayload : nil, reply: (replyPayload?.isEmpty == false) ? replyPayload : nil) {
                             DispatchQueue.main.async {
                                 self.addLog(level: "SUCCESS", text: "Core: Сообщение успешно упаковано и зашифровано в Rust бэкенде")
@@ -2296,7 +2299,7 @@ struct WebView {
                             print("[ZALI][WEBVIEW] SEND_MESSAGE packed clientId=\(clientId) tempPath=\(tempPath) packedAttachments=\(packedAttachments.count)")
                         
                             let fileURL = URL(fileURLWithPath: tempPath)
-                            NetworkService.shared.uploadMessage(sender: sender, receiver: recipient, clientId: clientId, fileURL: fileURL, serverId: serverId, channelId: channelId, keyVersion: keyVersion, progress: { sent, total in
+                            NetworkService.shared.uploadMessage(sender: sender, receiver: recipient, clientId: clientId, fileURL: fileURL, serverId: serverId, channelId: channelId, keyVersion: keyVersion, notifyUser: notifyUser, progress: { sent, total in
                                 DispatchQueue.main.async {
                                     self.sendBusEvent(.onSendProgress, payload: WebView.javascriptLiteral(["clientId": clientId, "sent": sent, "total": total]))
                                 }

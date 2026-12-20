@@ -90,11 +90,16 @@ ZaliMixin(ZaliInterface, class {
         const alreadyPrimed = this._historyPrimedChannels.has(key);
         // Канал перед глазами: всё, что в нём теперь есть, прочитано (иначе отметка отстала бы
         // от сообщений, пришедших, пока он был открыт).
-        if (this.isServerChatAttended(key)) this.markConversationRead(true, key);
+        if (this.isServerChatAttended(key)) {
+            this.markConversationRead(true, key);
+            this.markSpaceThreadRead(key);
+        }
         if (!alreadyPrimed) {
             this._historyPrimedChannels.add(key);
         } else if (newlyInserted.length && !this.isServerChatAttended(key)) {
             newlyInserted.forEach(msg => {
+                // Комментарии канала — только ответ на мой комментарий (см. spaceCommentSilenced).
+                if (this.spaceCommentSilenced(msg.serverId, msg.channelId, msg.reply)) return;
                 this.notifyBackgroundMessage({
                     sender: msg.sender,
                     text: msg.text,
@@ -284,6 +289,11 @@ ZaliMixin(ZaliInterface, class {
         // See loadBrowserDmHistory: cleared before the walk, re-marked by any row this
         // pass still cannot open.
         this.clearBrowserDecryptGap({ serverId: sid, channelId: cid });
+        // Первая загрузка канала за сессию — воспроизведение, а не новые сообщения: без уведомлений.
+        const primed = this._channelHistoryPrimed || (this._channelHistoryPrimed = new Set());
+        const replayKey = `ch:${key}`;
+        const firstLoad = !primed.has(key);
+        primed.add(key);
         try {
             const limit = 200;
             let offset = 0;
@@ -314,11 +324,13 @@ ZaliMixin(ZaliInterface, class {
                 this.trace(`loadServerMessages success server=${sid} channel=${cid} offset=${offset} count=${batch.length}`);
                 // Строки канала — тот же поток, что история лички: перерисовка один раз на пачку (streamRenderDone).
                 this._historyStreamDepth = (this._historyStreamDepth || 0) + 1;
+                if (firstLoad) (this._historyReplayKeys || (this._historyReplayKeys = new Set())).add(replayKey);
                 try {
                     for (const msg of batch) {
                         await this.handleIncomingBrowserMessage(msg);
                     }
                 } finally {
+                    this._historyReplayKeys?.delete(replayKey);
                     this._historyStreamDepth = Math.max(0, (this._historyStreamDepth || 1) - 1);
                     if (!this._historyStreamDepth) this.flushStreamRender(this._streamRenderVisible);
                 }
@@ -342,6 +354,7 @@ ZaliMixin(ZaliInterface, class {
         const serverId = String(payload.serverId || payload.server_id || '').trim();
         const channelId = String(payload.channelId || payload.channel_id || '').trim();
         const messages = Array.isArray(payload.messages) ? payload.messages : [];
+        const partialPart = payload.partial === true;
         if (!serverId || !channelId) return;
         const queue = messages.filter(msg => msg && typeof msg === 'object');
         const historyStartedAt = this.nowMs();
@@ -429,7 +442,7 @@ ZaliMixin(ZaliInterface, class {
             }
             this.scheduleFlushPendingOutbox(300);
             const historyMs = this.perfMeasure?.('history_server', historyStartedAt, { slowMs: 1500, details: `count=${queue.length}` }) ?? 0;
-            this.settleHistoryRequest(`channel:${serverId}:${channelId}`);
+            if (!partialPart) this.settleHistoryRequest(`channel:${serverId}:${channelId}`);
             this.noteHistoryGap?.({ id: `channel:${serverId}:${channelId}`, fields: { serverId, channelId } }, gap);
             this.trace(`loadServerHistory done server=${serverId} channel=${channelId} merged=${reconciled.length} ms=${historyMs}`);
         };

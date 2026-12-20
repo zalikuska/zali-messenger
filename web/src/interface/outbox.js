@@ -595,6 +595,7 @@ ZaliMixin(ZaliInterface, class {
                 clientId: item.clientId,
                 call: String(item.call || ''),
                 reply: String(item.reply || ''),
+                notifyUser: item.serverId && item.channelId ? this.spaceCommentReplyTarget(item.serverId, item.channelId, item.reply) : '',
                 attachments: outAttachments.map(att => ({
                     name: att.name,
                     mimeType: att.mimeType,

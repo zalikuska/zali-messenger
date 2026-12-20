@@ -441,7 +441,8 @@ ZaliMixin(ZaliInterface, class {
                 <span class="gm-label"><strong>${this.esc(user)}</strong><span>${this.esc(kindLabel ? `${kindLabel} · ${this.geoAgo(p.at)}` : this.geoAgo(p.at))}</span></span>`;
             this.setHTMLIfChanged ? this.setHTMLIfChanged(el, html) : (el.innerHTML = html);
             el.setAttribute('aria-label', `${user}${kindLabel ? `, ${kindLabel}` : ''}, ${this.geoAgo(p.at)}`);
-            map.setMarker(id, p.lat, p.lon, el);
+            const snapP = this.geoMagnetPoint(p.lat, p.lon);
+            map.setMarker(id, snapP.lat, snapP.lon, el);
         }
         if (geo.myPos) {
             wanted.add('me');
@@ -454,7 +455,8 @@ ZaliMixin(ZaliInterface, class {
             el.style.setProperty('--gm-acc', String(Math.min(geo.myPos.acc || 0, 2000)));
             const html = `<span class="gm-acc" aria-hidden="true"></span><span class="gm-dot" aria-hidden="true"></span>`;
             this.setHTMLIfChanged ? this.setHTMLIfChanged(el, html) : (el.innerHTML = html);
-            map.setMarker('me', geo.myPos.lat, geo.myPos.lon, el);
+            const snapMe = this.geoMagnetPoint(geo.myPos.lat, geo.myPos.lon);
+            map.setMarker('me', snapMe.lat, snapMe.lon, el);
         }
         this.renderGeoMarkMarkers(map, wanted);
         this.renderGeoDwellMarkers(map, wanted);

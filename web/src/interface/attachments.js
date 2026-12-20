@@ -821,6 +821,78 @@ ZaliMixin(ZaliInterface, class {
         }
     }
 
+    /** Обычное фото (не GIF, не стикер): то, что можно сложить в альбом. */
+    isAlbumPhoto(att) {
+        const a = this.normalizeAttachment(att);
+        const mime = String(a.mimeType || '').toLowerCase();
+        if (a.kind === 'gif' || mime === 'image/gif') return false;
+        if (this.isStickerAttachment?.(a)) return false;
+        return a.kind === 'image' || mime.startsWith('image/');
+    }
+
+    // Вложения сообщения: подряд идущие фото (две и больше) — альбомом, остальное как было.
+    // Альбом — ряды «выровненной по высоте» сетки: ширина плитки пропорциональна её
+    // соотношению сторон (flex-grow = ratio), поэтому все плитки ряда одной высоты, а
+    // каждая показывает фото целиком — без обрезки.
+    renderAttachmentsMarkup(attachments) {
+        const list = Array.isArray(attachments) ? attachments : [];
+        const out = [];
+        let run = [];
+        const flush = () => {
+            if (run.length === 1) out.push(this.renderAttachmentPreview(run[0]));
+            else if (run.length > 1) out.push(this.renderPhotoAlbum(run));
+            run = [];
+        };
+        for (const att of list) {
+            if (this.isAlbumPhoto(att)) run.push(att);
+            else { flush(); out.push(this.renderAttachmentPreview(att)); }
+        }
+        flush();
+        return out.join('');
+    }
+
+    renderPhotoAlbum(photos) {
+        const tiles = photos.map(att => {
+            const a = this.normalizeAttachment(att);
+            const src = this.safeAttachmentUrl(this.attachmentDisplayUrl(a.dataUrl || a.url || ''));
+            const known = this.knownMediaSize(src);
+            const ratio = known && known.width > 0 && known.height > 0 ? known.width / known.height : 4 / 3;
+            return { ratio: Math.min(Math.max(ratio, 0.4), 3), html: this.renderAttachmentPreview(att) };
+        });
+        // Ряды: каждый ряд занимает всю ширину альбома (так края ровные — полный
+        // прямоугольник), высота ряда = (ширина − зазоры) ÷ сумма пропорций. Порядок фото
+        // сохраняется; разбиение на ряды подбираем перебором (динамическое
+        // программирование) так, чтобы высоты рядов были ближе всего к целевой —
+        // ни полосок, ни «окон» на весь альбом, а значит и площадь минимальна.
+        const W = 380;
+        const GAP = 2;
+        const target = W * 0.3;
+        const n = tiles.length;
+        const rowHeight = (a, b) => {
+            let sum = 0;
+            for (let k = a; k < b; k++) sum += tiles[k].ratio;
+            return (W - GAP * (b - a - 1)) / sum;
+        };
+        const best = new Array(n + 1).fill(Infinity);
+        const from = new Array(n + 1).fill(0);
+        best[0] = 0;
+        for (let b = 1; b <= n; b++) {
+            for (let a = Math.max(0, b - 4); a < b; a++) {
+                const h = rowHeight(a, b);
+                // Квадрат отклонения + небольшой штраф за каждый ряд: лишние ряды — лишняя высота.
+                const cost = best[a] + (h - target) ** 2 + 200;
+                if (cost < best[b]) { best[b] = cost; from[b] = a; }
+            }
+        }
+        const rows = [];
+        for (let b = n; b > 0; b = from[b]) rows.unshift(tiles.slice(from[b], b));
+        const rowsHtml = rows.map(r => {
+            const tilesHtml = r.map(t => `<div class="media-album-tile" style="--r: ${t.ratio.toFixed(4)};">${t.html}</div>`).join('');
+            return `<div class="media-album-row">${tilesHtml}</div>`;
+        }).join('');
+        return `<div class="media-album">${rowsHtml}</div>`;
+    }
+
     renderAttachmentPreview(att, compact = false, options = {}) {
         const attachment = this.normalizeAttachment(att);
         // Through attachmentDisplayUrl(): the payload never belongs in the markup.
@@ -937,7 +1009,7 @@ ZaliMixin(ZaliInterface, class {
         if (attachment.kind === 'gif' || attachment.mimeType === 'image/gif' || (attachment.mimeType || '').startsWith('image/')) {
             const gifClass = gifLike ? ' media-gif-like' : '';
             const shellGifClass = gifLike ? ' discord-media-shell-gif' : '';
-            const shellStyle = this.mediaShellStyle(src, { gifLike });
+            let shellStyle = this.mediaShellStyle(src, { gifLike });
             // width/height — пропорции до загрузки: и у рамки фото, и у GIF без рамки
             // (там размер задаёт сама картинка, и до загрузки она была 0×0).
             const known = this.knownMediaSize(src);
@@ -954,7 +1026,16 @@ ZaliMixin(ZaliInterface, class {
                 const width = gifLike
                     ? `min(${w}px, 360px, 72vw, ${(340 * w / h).toFixed(1)}px)`
                     : `${w}px`;
-                sizeAttrs = ` width="${this.esc(String(w))}" height="${this.esc(String(h))}" style="width: ${this.esc(width)};"`;
+                if (gifLike) {
+                    sizeAttrs = ` width="${this.esc(String(w))}" height="${this.esc(String(h))}" style="width: ${this.esc(width)};"`;
+                } else {
+                    // Ширину держит рамка, а не <img>: пузырь с длинной подписью шире
+                    // фото, и рамка с aspect-ratio растягивалась на весь пузырь —
+                    // картинка стояла в углу высокой пустой коробки. Картинка (CSS
+                    // width:100%) заполняет рамку целиком.
+                    sizeAttrs = ` width="${this.esc(String(w))}" height="${this.esc(String(h))}"`;
+                    shellStyle = ` style="aspect-ratio: ${w} / ${h}; width: ${w}px; max-width: 100%;"`;
+                }
             }
             // Картинка из памяти (data:/blob:) — без ленивой загрузки и пониженного
             // приоритета: качать нечего, а «лениво» значило «нарисую, когда доскроллишь» —

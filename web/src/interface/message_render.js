@@ -410,8 +410,12 @@ ZaliMixin(ZaliInterface, class {
                 const height = Number(img.naturalHeight || 0);
                 if (!src || !width || !height) return;
                 this.rememberMediaSize(src, width, height);
+                const tile = img.closest('.media-album-tile');
+                if (tile) tile.style.setProperty('--r', String(Math.min(Math.max(width / height, 0.4), 3)));
                 if (shell && !img.classList.contains('media-gif-like')) {
                     shell.style.aspectRatio = `${width} / ${height}`;
+                    shell.style.width = `${width}px`;
+                    shell.style.maxWidth = '100%';
                 }
             };
             if (img.complete) {
@@ -572,7 +576,7 @@ ZaliMixin(ZaliInterface, class {
         }
 
         if (attachments.length) {
-            bodyParts.push(`<div class="msg-attachments">${attachments.map(att => this.renderAttachmentPreview(att)).join('')}</div>`);
+            bodyParts.push(`<div class="msg-attachments">${this.renderAttachmentsMarkup(attachments)}</div>`);
         }
 
         if (previewBlocks.length) {

@@ -353,7 +353,6 @@ ZaliMixin(ZaliInterface, class {
         this.S.users = Array.isArray(users) ? users : [];
         this.S.users.forEach(contact => this.initChat(contact));
         const others = this.S.users.filter(contact => contact !== this.myName());
-        if (this.S.navMode !== 'servers' && !this.S.current && this.S.contacts.length > 0) this.switchChat(this.S.contacts[0]);
         this.trace(`setUsers count=${this.S.users.length} others=${others.join(',')}`);
         this.addLogEntry({ type: 'INFO', msg: `Загружен список пользователей: ${others.join(', ')}`, ts: new Date().toLocaleTimeString() });
         this.renderContactSuggestions();
@@ -369,6 +368,7 @@ ZaliMixin(ZaliInterface, class {
         this.S.contacts.forEach(contact => this.initChat(contact));
         this.trace(`setContacts count=${this.S.contacts.length} me=${me} contacts=${this.S.contacts.join(',')}`);
         if (this.S.navMode !== 'servers') {
+            this.startupChatRestoreAllowed();
             const storedCurrent = this.loadStoredCurrentContact();
             const currentValid = !!(this.S.current && this.S.contacts.includes(this.S.current));
             const storedValid = !!(storedCurrent && this.S.contacts.includes(storedCurrent));
@@ -379,7 +379,13 @@ ZaliMixin(ZaliInterface, class {
                 this.scheduleRenderMessages();
                 this.renderContacts();
             } else if (this.S.contacts.length > 0) {
-                this.switchChat(this.S.contacts[0]);
+                // Раньше здесь открывался первый контакт по алфавиту. Теперь — ни одного:
+                // последний чат вернулся бы выше (окно 5 минут), иначе — список чатов.
+                this.S.current = null;
+                this.renderServerToolbar();
+                this.renderContacts();
+                this.scheduleRenderMessages();
+                this.updateSendButtonState?.();
             } else {
                 this.S.current = null;
                 this.saveStoredCurrentContact(null);
@@ -490,7 +496,16 @@ ZaliMixin(ZaliInterface, class {
         // requestAnimationFrame slices, and re-checking _historyPrimedPeers per
         // message would treat everything after the first message of a brand new
         // peer as "already primed" and notify for the rest of that same initial load.
-        const peersPrimedBeforeThisCall = new Set(this._historyPrimedPeers);
+        // Вторая часть потоковой выдачи (Android): первая уже «прогрела» собеседника, но это та же
+        // загрузка — её старые строки не «новые сообщения» и уведомлений не дают. Оболочка ставит
+        // метку прямо перед вызовом; читаем и гасим её здесь же.
+        const continuation = !!(typeof window !== 'undefined' && window.__zaliHistoryContinuation);
+        if (continuation) window.__zaliHistoryContinuation = false;
+        // «Неполная» часть: за ней придёт остальное той же загрузки — замер её длительности
+        // (settleHistoryRequest, окно истории) закроет последняя часть, а не эта.
+        const partialPart = !!(typeof window !== 'undefined' && window.__zaliHistoryPartial);
+        if (partialPart) window.__zaliHistoryPartial = false;
+        const peersPrimedBeforeThisCall = continuation ? new Set() : new Set(this._historyPrimedPeers);
         // Свежесть — по собеседнику, а не по вызову.
         //
         // Раньше любой следующий loadHistory объявлял устаревшим весь недоразобранный
@@ -659,20 +674,12 @@ ZaliMixin(ZaliInterface, class {
             this.scheduleSaveStoredMessageCache(undefined, [...touchedPeers].map(peer => ['chats', peer]));
             if (this.S.navMode !== 'servers') {
                 const storedCurrent = this.loadStoredCurrentContact();
-                const pendingPeers = this.loadPendingOutbox()
-                    .filter(item => String(item?.sender || '').trim() === this.myName())
-                    .map(item => String(item?.receiver || '').trim())
-                    .filter(Boolean);
                 const preferredPeer = (() => {
-                    if (storedCurrent && (this.S.chats[storedCurrent] || []).length) return storedCurrent;
-                    for (let i = pendingPeers.length - 1; i >= 0; i -= 1) {
-                        const peer = pendingPeers[i];
-                        if ((this.S.chats[peer] || []).length) return peer;
-                    }
-                    const populated = Object.entries(this.S.chats)
-                        .filter(([, msgs]) => Array.isArray(msgs) && msgs.length > 0)
-                        .sort((a, b) => this.messageTimestampValue(b[1][b[1].length - 1]?.timestamp) - this.messageTimestampValue(a[1][a[1].length - 1]?.timestamp));
-                    return populated[0]?.[0] || null;
+                    // Только сохранённый чат (его уже сбросило startupChatRestoreAllowed, если
+                    // прошло больше 5 минут). Раньше без него открывался чат с исходящим в
+                    // очереди или самый свежий — человека «бросало» в чужую переписку.
+                    if (this.startupChatRestoreAllowed() && storedCurrent && (this.S.chats[storedCurrent] || []).length) return storedCurrent;
+                    return null;
                 })();
 
                 if (!this.S.current && preferredPeer && preferredPeer !== this.S.current) {
@@ -690,15 +697,12 @@ ZaliMixin(ZaliInterface, class {
             if (sidebarChanged) {
                 this.renderContacts();
             }
-            if (!this.S.current && this.S.contacts.length > 0) {
-                this.switchChat(this.S.contacts[0]);
-            }
             this.scheduleFlushPendingOutbox(300);
             const historyMs = this.perfMeasure?.('history_dm', historyStartedAt, { slowMs: 1500, details: `count=${queue.length}` }) ?? 0;
             this.trace(`loadHistory done current=${this.S.current || 'none'} chats=${Object.keys(this.S.chats).length} ms=${historyMs}`);
             // Пустая дельта (ничего не изменилось) тоже ответ: замер — по открытому чату.
             const settled = touchedPeers.size ? [...touchedPeers].map(peer => `dm:${peer}`) : [`dm:${this.S.current || ''}`];
-            settled.forEach(key => this.settleHistoryRequest(key));
+            if (!partialPart) settled.forEach(key => this.settleHistoryRequest(key));
         };
         processBatch(0);
     }

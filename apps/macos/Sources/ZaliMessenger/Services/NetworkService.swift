@@ -1732,6 +1732,7 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
         serverId: String? = nil,
         channelId: String? = nil,
         keyVersion: Int = 2,
+        notifyUser: String = "",
         progress: ((Int64, Int64) -> Void)? = nil,
         completion: @escaping (Bool, String?, Int?, String?) -> Void
     ) {
@@ -1798,6 +1799,14 @@ class NetworkService: NSObject, URLSessionWebSocketDelegate {
                 try write("Content-Disposition: form-data; name=\"channel_id\"\r\n\r\n")
                 try write(channelId)
                 try write("\r\n")
+
+                // Комментарий канала: кому пушить (логин, на чей комментарий ответили). Пусто — никому.
+                if !notifyUser.isEmpty {
+                    try write("--\(boundary)\r\n")
+                    try write("Content-Disposition: form-data; name=\"notify_user\"\r\n\r\n")
+                    try write(notifyUser)
+                    try write("\r\n")
+                }
             }
 
             try write("--\(boundary)\r\n")

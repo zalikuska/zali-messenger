@@ -394,34 +394,49 @@ ZaliMixin(ZaliInterface, class {
                 this.setMessagesPlaceholder(box, '<div class="msgs-pending" aria-busy="true" aria-label="Загрузка сообщений"></div>');
                 return;
             }
+            // Личка: история уже запрошена у оболочки и в пути — не обещать «Нет сообщений» и не
+            // показывать иллюстрацию пустого чата, которая через секунду сменится лентой
+            // (на телефоне это читалось «призрачными сообщениями», особенно на Android, где
+            // история идёт долго). Спокойная пустая лента; если ответ не придёт — по истечении
+            // срока перерисуем и покажем обычное пустое состояние.
+            if (!isServers && this.S.current && this.isDmHistoryPending?.(this.S.current)) {
+                this.setMessagesPlaceholder(box, '<div class="msgs-pending" aria-busy="true" aria-label="Загрузка сообщений"></div>');
+                clearTimeout(this._dmPendingRerender);
+                this._dmPendingRerender = setTimeout(() => this.scheduleRenderMessages(), 10100);
+                return;
+            }
             if (isServers) {
                 const hasServers = (this.S.servers || []).some(Boolean);
                 this.setMessagesPlaceholder(box, !channel
                     ? `<div class="empty-state">
-                    <div class="empty-art" aria-hidden="true"></div>
                     <div class="empty-ttl">${hasServers ? 'Выберите канал' : 'Серверов пока нет'}</div>
                     <div class="empty-sub">${hasServers ? 'Каналы сервера — в списке слева' : 'Создайте свой сервер или войдите по коду'}</div>
                     ${hasServers ? '' : this.emptyActionsHTML('servers')}
                 </div>`
                     : `<div class="empty-state">
-                    <div class="empty-art" aria-hidden="true"></div>
                     <div class="empty-ttl">${this.activeSpaceThread?.() ? 'Комментариев пока нет' : 'Нет сообщений в канале'}</div>
                     <div class="empty-sub">${this.activeSpaceThread?.() ? 'Напишите первый' : `#${this.esc(channel.name)}`}</div>
                 </div>`);
                 return;
             }
+            if (!this.S.current && (this.S.contacts || []).length > 0) {
+                // Диалоги есть, просто ни один не открыт (старт после долгого перерыва).
+                this.setMessagesPlaceholder(box, `<div class="empty-state">
+                <div class="empty-ttl">Выберите чат</div>
+                <div class="empty-sub">Откройте диалог из списка слева</div>
+            </div>`);
+                return;
+            }
             if (!this.S.current) {
                 this.setMessagesPlaceholder(box, `<div class="empty-state">
-                <div class="empty-art" aria-hidden="true"></div>
                 <div class="empty-ttl">Пока нет диалогов</div>
                 <div class="empty-sub">Найдите человека по логину и напишите ему</div>
                 ${this.emptyActionsHTML('contacts')}
             </div>`);
                 return;
             }
-            // empty-art — иллюстрация «как доходит сообщение» (оформление «Фокус»).
+            // Иллюстрации из пузырей в пустой ленте нет: на телефоне она читалась «призрачными сообщениями».
             this.setMessagesPlaceholder(box, `<div class="empty-state">
-                <div class="empty-art" aria-hidden="true"></div>
                 <div class="empty-ttl">Нет сообщений</div>
                 <div class="empty-sub">Начните разговор</div>
             </div>`);
@@ -602,7 +617,7 @@ ZaliMixin(ZaliInterface, class {
             // раньше в этой ветке её не было вовсе, и ответ с фото терял цитату.
             if (isImageCaption) {
                 const attachments = this.normalizeAttachments(msg.attachments);
-                const mediaHtml = attachments.map(att => this.renderAttachmentPreview(att)).join('');
+                const mediaHtml = this.renderAttachmentsMarkup(attachments);
                 let html = `<div class="msg ${dir} image-caption group-${item.groupPos} ${isSending ? 'sending' : ''}${isFailed ? ' failed' : ''} ${showInlineTime ? 'time-visible' : 'time-hidden'}"${messageId ? ` data-message-id="${this.esc(messageId)}"` : ''}>`;
                 if (showAvatar) {
                     html += this.messageAvatarBlock(msg);

@@ -118,6 +118,26 @@ ZaliMixin(ZaliInterface, class {
     async inviteToServer(serverId) {
         const server = (this.S.servers || []).find(s => s.id === serverId);
         if (!server) return;
+        // Публичная группа или канал уже имеет постоянную ссылку `…/c/@адрес` / `…/g/адрес`:
+        // отдаём её, а не одноразовое приглашение `…/server/<код>` на 7 дней.
+        const publicLink = server.space?.handle ? String(server.joinLink || '') : '';
+        if (publicLink && !/\/server\//.test(publicLink)) {
+            const copyPublic = await this.confirmAction({
+                title: `Ссылка на «${String(server.name || 'канал')}»`,
+                message: publicLink,
+                confirmLabel: 'Скопировать ссылку',
+                cancelLabel: 'Закрыть',
+                danger: false,
+            });
+            if (!copyPublic) return;
+            try {
+                await navigator.clipboard.writeText(publicLink);
+                this.addLogEntry({ type: 'SUCCESS', msg: 'Ссылка скопирована', ts: new Date().toLocaleTimeString() });
+            } catch (e) {
+                this.addLogEntry({ type: 'WARN', msg: 'Не удалось скопировать ссылку', ts: new Date().toLocaleTimeString() });
+            }
+            return;
+        }
         let invite = null;
         try {
             const res = await this.apiFetch(this.apiRoutes.servers.invites(serverId), {
@@ -192,7 +212,9 @@ ZaliMixin(ZaliInterface, class {
         menu.setAttribute('role', 'menu');
         menu.tabIndex = -1;
         menu.innerHTML = `
-            ${space ? '' : `<button type="button" class="peer-context-menu-item" role="menuitem" data-action="treasury">
+            ${space ? (isChannel && !isOwner ? `<button type="button" class="peer-context-menu-item" role="menuitem" data-action="donate">
+                ${this.uiIcon('coin')}<span>Поддержать канал</span>
+            </button>` : '') : `<button type="button" class="peer-context-menu-item" role="menuitem" data-action="treasury">
                 ${this.uiIcon('coin')}<span>Казна</span>
             </button>`}
             ${server.canInvite || canManage ? `
@@ -229,6 +251,10 @@ ZaliMixin(ZaliInterface, class {
         menu.style.setProperty('--menu-origin', `${flipY ? 'bottom' : 'top'} ${flipX ? 'right' : 'left'}`);
 
         menu.querySelector('[data-action="treasury"]')?.addEventListener('click', () => {
+            this.closeServerRailContextMenu();
+            this.openTreasuryModal(sid);
+        });
+        menu.querySelector('[data-action="donate"]')?.addEventListener('click', () => {
             this.closeServerRailContextMenu();
             this.openTreasuryModal(sid);
         });

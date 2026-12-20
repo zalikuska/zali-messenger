@@ -1117,7 +1117,11 @@ ZaliMixin(ZaliInterface, class {
         const server = mode === 'edit'
             ? this.currentServer()
             : null;
-        const fallback = mode === 'edit' && server?.id
+        // У публичной группы/канала своя постоянная ссылка (`/c/@…`, `/g/…`) — не затирать её `/server/<id>`.
+        const spaceLink = mode === 'edit' && server?.space?.handle ? String(server.joinLink || '') : '';
+        const fallback = spaceLink && !/\/server\//.test(spaceLink)
+            ? spaceLink
+            : mode === 'edit' && server?.id
             ? this.serverLink(server.id)
             : this.serverLink((document.getElementById('serverNameInput')?.value || 'server').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-'));
         if (mode === 'edit') {

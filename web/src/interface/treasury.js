@@ -208,6 +208,7 @@ ZaliMixin(ZaliInterface, class {
         this.renderTreasuryContributors();
         this.renderTreasuryYou();
         this.updateTreasurySummary();
+        this.applyTreasuryDonorView();
     }
 
     /** Шапка: аватарка сервера — тем же путём, что в рейке и шапке канала. */
@@ -216,6 +217,10 @@ ZaliMixin(ZaliInterface, class {
         if (!t) return;
         const server = (this.S.servers || []).find(item => item.id === t.serverId) || { id: t.serverId, name: t.name };
         this.paintServerAvatar(document.getElementById('treasuryServerAvatar'), server);
+        // У канала казна — это донаты подписчиков: заголовок называет их так же, как пункт меню.
+        const title = document.getElementById('treasuryTitle');
+        const titleText = server.space?.kind === 'channel' ? 'Поддержать канал' : 'Казна';
+        if (title && title.textContent !== titleText) title.textContent = titleText;
         const name = document.getElementById('treasuryServerName');
         if (name) {
             const members = Number(server.memberCount || 0);
@@ -347,12 +352,55 @@ ZaliMixin(ZaliInterface, class {
         const t = this._treasury;
         const box = document.querySelector(`#treasuryModal [data-treasury-chips="${t?.tab || 'deposit'}"]`);
         if (!t || !box) return;
+        const donor = this.treasuryDonorView();
         const available = this.treasuryAvailable();
+        // Донатору не показываем, сколько у него монет: ни «Всё · N», ни «неактивные» суммы.
         const html = ZaliInterface.TREASURY_QUICK_AMOUNTS
-            .map(amount => `<button type="button" class="tr-chip" data-treasury-amount="${this.esc(String(amount))}"${amount > available ? ' disabled' : ''}>${this.formatCoinAmount(amount)}</button>`)
+            .map(amount => `<button type="button" class="tr-chip" data-treasury-amount="${this.esc(String(amount))}"${!donor && amount > available ? ' disabled' : ''}>${this.formatCoinAmount(amount)}</button>`)
             .join('')
-            + `<button type="button" class="tr-chip" data-treasury-amount="all"${available > 0 ? '' : ' disabled'}>Всё · ${this.formatCoinAmount(available)}</button>`;
+            + (donor ? '' : `<button type="button" class="tr-chip" data-treasury-amount="all"${available > 0 ? '' : ' disabled'}>Всё · ${this.formatCoinAmount(available)}</button>`);
         this.setHTMLIfChanged(box, html);
+    }
+
+    /**
+     * Подписчик канала видит казну только как донат: форма «Поддержать» и всё.
+     * Баланс, итоги, история, список поддержавших, источники с балансами и блок прав —
+     * только управляющим (владелец, админ, роль с правом «Казна»).
+     */
+    treasuryDonorView() {
+        const t = this._treasury;
+        if (!t || this.treasuryCanManage()) return false;
+        const server = (this.S.servers || []).find(item => item.id === t.serverId);
+        return server?.space?.kind === 'channel';
+    }
+
+    /**
+     * Прячет блоки для донатора и очищает их содержимое: сервер пока отдаёт эти данные любому
+     * участнику (`get_server_treasury`), поэтому одного скрытия мало — текст не должен оставаться в DOM.
+     */
+    applyTreasuryDonorView() {
+        const modal = document.getElementById('treasuryModal');
+        if (!modal) return;
+        const donor = this.treasuryDonorView();
+        const show = (el, visible) => { if (el) el.style.display = visible ? '' : 'none'; };
+        show(modal.querySelector('.tr-hero'), !donor);
+        show(modal.querySelector('.tr-stats'), !donor);
+        show(modal.querySelector('.tr-seg[aria-label="Что сделать с казной"]'), !donor);
+        show(document.getElementById('treasuryDepositSource')?.closest('.tr-field'), !donor);
+        show(document.getElementById('treasuryHistoryTitle')?.closest('section'), !donor);
+        show(modal.querySelector('.tr-side'), !donor);
+        if (!donor) return;
+        const select = document.getElementById('treasuryDepositSource');
+        if (select) {
+            select.innerHTML = '<option value="user">Мои ZaliCoin</option>';
+            select.value = 'user';
+        }
+        ['treasuryBalanceValue', 'treasuryBalanceMeta', 'treasuryStatIn', 'treasuryStatOut', 'treasuryStatOps', 'treasuryHistoryCount']
+            .forEach(id => { const el = document.getElementById(id); if (el) el.textContent = ''; });
+        ['treasuryHistory', 'treasuryContributors', 'treasuryYou']
+            .forEach(id => { const el = document.getElementById(id); if (el) el.innerHTML = ''; });
+        const submit = document.getElementById('treasurySubmitBtn');
+        if (submit) submit.textContent = 'Поддержать';
     }
 
     renderTreasuryHistory() {

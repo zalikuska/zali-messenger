@@ -94,6 +94,8 @@ pub(crate) struct OutgoingMessage {
     pub server_id: Option<String>,
     pub channel_id: Option<String>,
     pub key_version: u8,
+    /// Комментарий канала: логин автора, на чей комментарий ответили (пуш только ему). Только channel.
+    pub notify_user: Option<String>,
 }
 
 /// Replaces an already-sent message's encrypted archive (`PUT /api/message/:id`).
@@ -269,6 +271,7 @@ pub(crate) async fn upload_message_with_progress(
         server_id,
         channel_id,
         key_version,
+        notify_user,
     } = message;
     let client_id_for_trace = client_id.clone();
     let url = format!("{}/api/upload", api_base_url.trim_end_matches('/'));
@@ -311,6 +314,9 @@ pub(crate) async fn upload_message_with_progress(
             form = form
                 .text("server_id", server_id.clone())
                 .text("channel_id", channel_id.clone());
+            if let Some(notify) = notify_user.as_deref().filter(|value| !value.trim().is_empty()) {
+                form = form.text("notify_user", notify.trim().to_string());
+            }
         }
 
         let fresh_client;
@@ -1945,6 +1951,7 @@ mod download_tests {
                 server_id: None,
                 channel_id: None,
                 key_version: 2,
+                notify_user: None,
             },
             None,
         )
