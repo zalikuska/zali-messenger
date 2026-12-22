@@ -3,9 +3,7 @@
 // здесь только то, что видит человек:
 //   • Настройки → «Аккаунт» → «Ключи аккаунта»: версия и отпечаток, ключ восстановления
 //     (создать / заменить / отозвать), смена ключей (после потери устройства);
-//   • профиль собеседника: строка «Код безопасности» и окно с 60 цифрами;
-//   • шапка личного чата: предупреждение, когда ключ собеседника сменился без подписи
-//     прежним (сброс пароля без ключа восстановления — или подмена сервером).
+//   • профиль собеседника: строка «Код безопасности» и окно с 60 цифрами.
 ZaliMixin(ZaliInterface, class {
 
     // ---- Настройки ---------------------------------------------------------------
@@ -281,16 +279,6 @@ ZaliMixin(ZaliInterface, class {
 
     // ---- Шапка личного чата --------------------------------------------------------
 
-    accountKeyChangedFor(peer) {
-        const owner = String(peer || '').trim().toLowerCase();
-        return !!(owner && this.S.accountKeyChanged?.[owner]);
-    }
-
-    accountKeyHeaderNoticeHTML(peer) {
-        if (!this.accountKeyChangedFor(peer)) return '';
-        return `<button class="chat-hdr-key is-missing account-key-changed" type="button" data-account-key-peer="${this.esc(peer)}">Ключ собеседника сменился · проверить</button>`;
-    }
-
     // Проверка ключа собеседника при открытии личного чата: закрепление сверяется
     // здесь, а не только при отправке ключа переписки (кэш — 5 минут).
     checkPeerAccountKey(peer) {
@@ -304,19 +292,6 @@ ZaliMixin(ZaliInterface, class {
         if (peer) this.updateChatHeaderCryptoKey?.({ peer });
         const side = this.profileSideState?.();
         if (side?.open && side.username) void this.loadProfileSafety(side.username);
-    }
-
-    bindAccountKeyNoticeEvents() {
-        if (this._accountKeyNoticeBound) return;
-        const sub = document.getElementById('chatHdrSub');
-        if (!sub) return;
-        this._accountKeyNoticeBound = true;
-        sub.addEventListener('click', (e) => {
-            const btn = e.target.closest('[data-account-key-peer]');
-            if (!btn) return;
-            e.stopPropagation();
-            void this.openProfileSide?.(btn.getAttribute('data-account-key-peer'));
-        });
     }
 
     // ---- Профиль собеседника ---------------------------------------------------------
@@ -342,12 +317,10 @@ ZaliMixin(ZaliInterface, class {
     profileSafetyRowHTML(state, login) {
         const safety = state.safety;
         if (!safety || safety.status === 'none') return '';
-        if (safety.status === 'changed' || safety.status === 'withheld') {
-            const text = safety.status === 'changed' ? 'Сменился' : 'Скрыт сервером';
+        if (safety.status === 'withheld') {
             return `<div class="ps-row is-warn">
                 <span class="ps-tile is-warn">${this.zaliSign('tier-warning')}</span>
-                <span class="ps-row-body"><span class="ps-label">Ключ шифрования</span><span class="ps-value">${this.esc(text)}</span></span>
-                ${safety.status === 'changed' ? '<button class="ps-link-btn" type="button" data-ps-action="safety">Проверить</button>' : ''}
+                <span class="ps-row-body"><span class="ps-label">Ключ шифрования</span><span class="ps-value">Скрыт сервером</span></span>
             </div>`;
         }
         return this.profileSideRow(
@@ -358,12 +331,9 @@ ZaliMixin(ZaliInterface, class {
         );
     }
 
-    // Окно кода безопасности. Для «ключ сменился» главная кнопка — принять новый ключ
-    // (после сверки кода); иначе — отметить сверенным или снять отметку.
+    // Окно кода безопасности: отметить сверенным или снять отметку.
     async showSafetyNumberDialog(peer) {
         const owner = String(peer || '').trim().toLowerCase();
-        const info = await this.accountKeysOf(owner).catch(() => null);
-        const changed = info?.status === 'changed';
         let safety;
         try {
             safety = await this.safetyNumberWith(owner);
@@ -396,14 +366,12 @@ ZaliMixin(ZaliInterface, class {
                         <button class="auth-btn primary" type="button" data-safety="primary"></button>
                     </div>
                 </div>`;
-            overlay.querySelector('#safetyDialogTitle').textContent = changed ? `Ключ ${name} сменился` : `Код безопасности`;
-            overlay.querySelector('[data-safety-text]').textContent = changed
-                ? `Так бывает после сброса пароля — или если ключ подменили. Сверьте код с ${name} лично или по звонку и примите ключ, только если цифры совпали. До этого новые ключи переписки ему не отправляются.`
-                : `Сверьте эти цифры с ${name} лично или по звонку. Совпали — между вами никто не стоит.`;
+            overlay.querySelector('#safetyDialogTitle').textContent = 'Код безопасности';
+            overlay.querySelector('[data-safety-text]').textContent = `Сверьте эти цифры с ${name} лично или по звонку. Совпали — между вами никто не стоит.`;
             const primary = overlay.querySelector('[data-safety="primary"]');
             const secondary = overlay.querySelector('[data-safety="secondary"]');
-            primary.textContent = changed ? 'Принять ключ' : (safety.verified ? 'Готово' : 'Код совпал');
-            secondary.textContent = changed ? 'Позже' : (safety.verified ? 'Снять отметку' : 'Закрыть');
+            primary.textContent = safety.verified ? 'Готово' : 'Код совпал';
+            secondary.textContent = safety.verified ? 'Снять отметку' : 'Закрыть';
             const onKey = (e) => {
                 if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(null); }
             };
@@ -418,18 +386,15 @@ ZaliMixin(ZaliInterface, class {
             const dismiss = () => finish(null);
             this._confirmDialogDismiss = dismiss;
             overlay.querySelector('[data-safety="close"]').addEventListener('click', () => finish(null));
-            primary.addEventListener('click', () => finish(changed ? 'accept' : (safety.verified ? null : 'verify')));
-            secondary.addEventListener('click', () => finish(!changed && safety.verified ? 'unverify' : null));
+            primary.addEventListener('click', () => finish(safety.verified ? null : 'verify'));
+            secondary.addEventListener('click', () => finish(safety.verified ? 'unverify' : null));
             overlay.addEventListener('click', (e) => { if (e.target === overlay) finish(null); });
             document.addEventListener('keydown', onKey, true);
             host.appendChild(overlay);
             primary.focus();
         });
         try {
-            if (action === 'accept') {
-                await this.confirmAccountKeyChange(owner);
-                await this.markAccountKeyVerified(owner, true);
-            } else if (action === 'verify' || action === 'unverify') {
+            if (action === 'verify' || action === 'unverify') {
                 await this.markAccountKeyVerified(owner, action === 'verify');
             }
         } catch (e) {

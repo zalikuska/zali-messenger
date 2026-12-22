@@ -159,7 +159,7 @@ ZaliMixin(ZaliInterface, class {
                 this.S.activeChannel = server.channels?.[0]?.id || null;
             }
             // Канал комментариев без выбранного поста — не место для старта: открываем ленту постов (spaces.js).
-            if (server.space?.kind === 'channel' && this.S.activeChannel === server.space.commentChannelId && !this.S.spaceThread) {
+            if (server.space?.kind === 'channel' && this.S.activeChannel === server.space.commentChannelId && !this.S.spaceThread && !this.S.spaceDiscussion) {
                 this.S.activeChannel = server.space.postChannelId || this.S.activeChannel;
             }
         }
@@ -746,6 +746,7 @@ ZaliMixin(ZaliInterface, class {
             serverMenuBtn.title = label.split(':')[0];
             serverMenuBtn.setAttribute('aria-label', label);
         }
+        this.syncSpaceDiscussionButton?.();
         // Точка «в сети» на аватарке шапки — только у лички (presence.js).
         this.updateChatHeaderPresence?.();
         if (!isServers) {
@@ -786,7 +787,7 @@ ZaliMixin(ZaliInterface, class {
         this.renderServerChatHeader(server, channel);
         if (tbChat) {
             tbChat.textContent = server.space
-                ? `${server.name}${this.activeSpaceThread?.() ? ' / Комментарии' : ''}`
+                ? `${server.name}${this.activeSpaceThread?.() ? ' / Комментарии' : this.activeSpaceDiscussion?.() ? ' / Обсуждение' : ''}`
                 : channel
                 ? `${server.name} / ${this.channelKindLabel(channel.kind)}: ${channel.name}`
                 : server.name;
@@ -805,6 +806,7 @@ ZaliMixin(ZaliInterface, class {
     // «N участников» ↔ «Голосовой канал» на каждой перерисовке ленты.
     renderServerChatHeader(server, channel) {
         if (!server) return;
+        this.syncSpaceDiscussionButton?.();
         this.paintServerAvatar(document.getElementById('chatHdrAva'), server);
         const chatHdrName = document.getElementById('chatHdrName');
         if (chatHdrName) {
@@ -815,8 +817,11 @@ ZaliMixin(ZaliInterface, class {
                 ? 'Голосовой канал'
                 : (members > 0 ? `${members} ${this.ruPlural(members, 'участник', 'участника', 'участников')}` : '');
             const thread = isSpace ? this.activeSpaceThread?.() : null;
+            const discussion = isSpace ? this.activeSpaceDiscussion?.() : null;
             const title = thread
-                ? '<span>Комментарии</span>'
+                ? `<span>${this.esc(this.spaceThreadTitle())}</span>`
+                : discussion
+                ? '<span>Обсуждение</span>'
                 : isSpace
                 ? `<span class="chat-hdr-channel-icon space-hdr-glyph" aria-hidden="true">${this.uiIcon(server.space.kind === 'channel' ? 'megaphone' : 'users')}</span><span>${this.esc(server.name)}</span>`
                 : channel
@@ -831,7 +836,7 @@ ZaliMixin(ZaliInterface, class {
                 : (channel
                     ? `${server.name}${channel.topic ? ` · ${channel.topic}` : ''}`
                     : (server.description || 'Сервер'));
-            if (server.space && this.activeSpaceThread?.()) {
+            if (server.space && (this.activeSpaceThread?.() || this.activeSpaceDiscussion?.())) {
                 const html = '<button type="button" class="space-thread-back" data-space-thread-close>← К постам</button>';
                 if (chatHdrSub.__badgeHtml !== html) chatHdrSub.innerHTML = html;
                 chatHdrSub.__badgeHtml = html;
@@ -881,7 +886,10 @@ ZaliMixin(ZaliInterface, class {
         // running and follows the user as the strip at the top of the window
         // (renderVoiceCallStrip). Leaving is an explicit «Покинуть».
         this.cancelComposerContext();
-        if (this.S.spaceThread && next !== server.space?.commentChannelId) this.S.spaceThread = null;
+        if (next !== server.space?.commentChannelId) {
+            this.S.spaceThread = null;
+            this.S.spaceDiscussion = null;
+        }
         this.S.activeChannel = next;
         // Selecting the channel makes it visible again — clear whatever unread
         // counter it accrued while it wasn't the active one, mirroring switchChat's
@@ -966,7 +974,15 @@ ZaliMixin(ZaliInterface, class {
         this.renderVoicePanel();
         if (next === 'servers' && this.S.activeServer && this.S.activeChannel) {
             this.requestMessagesScroll('bottom');
-            this.loadServerMessages(this.S.activeServer, this.S.activeChannel, { silent: true });
+            // На телефоне лента канала стоит за краем: запрос к оболочке и сверка ключей (10–20 мс) — после въезда
+            // списка, а не перед его первым кадром. Открыли канал раньше — он загрузится сам.
+            const { activeServer: sid, activeChannel: cid } = this.S;
+            const load = () => {
+                if (this.S.navMode !== 'servers' || this.S.activeServer !== sid || this.S.activeChannel !== cid) return;
+                this.loadServerMessages(sid, cid, { silent: true });
+            };
+            if (this.isMobileChatOffscreen?.() && this.afterMobileTransition) this.afterMobileTransition(load);
+            else load();
         }
         this.syncMobileChrome();
     }

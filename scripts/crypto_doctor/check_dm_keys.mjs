@@ -150,8 +150,8 @@ console.log('\n== собеседник без ключа аккаунта: «о�
     await frank.api.publishDmCapability();
     const fresh = await alice.api.resolveDerivedDmKey('frank', { reason: 'test', fresh: true });
     record('обновился (флаг появился) — ключ выводится', !!fresh.key && !alice.api.dmKeyBlockFor('frank'));
-    alice.api.setDmKeyBlock('frank', 'peer-key-changed');
-    record('при блокировке «ключ сменился» вычисленный ключ отправки не отдаётся',
+    alice.api.setDmKeyBlock('frank', 'peer-legacy');
+    record('при блокировке «обновите приложение» вычисленный ключ отправки не отдаётся',
         alice.api.getStoredConversationKey('dm:alice:frank') === '');
     alice.api.setDmKeyBlock('frank', 'network');
     record('а при сбое сети — отдаётся (ключ верен, пока версии те же)',
@@ -190,14 +190,13 @@ console.log('\n== ротация ключа аккаунта ==');
     const v3 = await alice.resolve({ peer: 'bob' });
     record('...а новый выводится на версию 2', !!v3 && ![v1, v2.key].includes(v3) && b.dmKem.has('alice|bob|2|2'));
 
-    // Подмена ключа собеседника (без подписи прежним) — писать нельзя до подтверждения.
+    // Ключ собеседника сменился без подписи прежним (сброс пароля) — принимается сразу.
     const forger = quiet(new Device('bob', new SimBackend(), { label: 'forger' }));
     const { payload } = await forger.api.buildAccountKeyUpdate({ owner: 'bob', vaultKey: new Uint8Array(32), version: 3 });
     b.accountKeys.get('bob').push({ version: 3, publicKey: payload.publicKey });
     alice.api.invalidateAccountKeysCache('bob');
-    const blocked = await alice.api.resolveDerivedDmKey('bob', { fresh: true });
-    record('ключ собеседника сменился без подписи — ключ не выводится', blocked.key === '' && blocked.error === 'peer-key-changed');
-    record('шифротекст на подменённый ключ не публикуется', ![...b.dmKem.keys()].some(id => id.endsWith('|3')));
+    const changed = await alice.api.resolveDerivedDmKey('bob', { fresh: true });
+    record('ключ собеседника сменился без подписи — ключ выводится на новый без подтверждения', !!changed.key && !changed.error);
 }
 
 console.log('\n== регистр логинов и нестабильная сеть ==');

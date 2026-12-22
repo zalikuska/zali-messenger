@@ -249,7 +249,7 @@ pub(crate) struct ProfileResponse {
     /// Когда создан аккаунт, ISO-8601 в UTC; пусто у очень старых строк без даты.
     #[serde(rename = "registeredAt")]
     registered_at: String,
-    /// Игры за последний месяц. Только самому человеку и тем, кто вправе видеть
+    /// Игры за последние две недели. Только самому человеку и тем, кто вправе видеть
     /// его игровой статус (друзья, соседи по серверам, взаимная личка): история
     /// игр раскрывает то же, что и «Играет в …», и права на неё те же.
     games: Vec<crate::activity::RecentGame>,
@@ -581,7 +581,7 @@ async fn build_profile_response(
     .unwrap_or_default();
 
     let games = if is_self || crate::activity::activity_audience(state, owner).await.contains(viewer) {
-        crate::activity::recent_games(pool, owner).await
+        crate::activity::recent_games(pool, owner, crate::activity::public_activity(state, owner).as_ref()).await
     } else {
         Vec::new()
     };

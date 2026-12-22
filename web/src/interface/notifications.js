@@ -29,7 +29,7 @@ ZaliMixin(ZaliInterface, class {
     // notification-suppression, render, and unread-clear paths must all agree on this;
     // spelling it out inline at each site is how they drifted apart before.
     isServerChatVisible(key) {
-        return this.currentServerChatKey() === key && this.S.navMode === 'servers';
+        return this.S.navMode === 'servers' && (this.currentServerChatKey() === key || !!this.spaceDiscussionShowsPosts?.(key));
     }
 
     isDmChatVisible(peer) {

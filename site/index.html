@@ -1260,6 +1260,8 @@ footer { padding: 40px 0 44px; }
 
   /* ── Актуальные сборки с сервера обновлений ── */
   const releases = {};
+  // Имя онлайн-установщика рядом со страницей; подставляет build_site_dist.py, если он в сборке.
+  const WIN_INSTALLER = ""; // @win-installer
   const fmtDate = (ts) => {
     if (!ts) return "";
     try { return new Date(ts > 1e12 ? ts : ts * 1000).toLocaleDateString("ru-RU", { day: "numeric", month: "long" }); } catch (_) { return ""; }
@@ -1270,13 +1272,17 @@ footer { padding: 40px 0 44px; }
     let url;
     try { url = new URL(rel.downloadUrl, API + "/").href; } catch (_) { return; }
     if (!/^https?:/i.test(url)) return;
+    // Windows качает установщик, а не голый exe: он ставит ярлыки и автозапуск, а саму
+    // актуальную версию берёт из того же /api/version и сверяет sha256.
+    const installer = platform === "windows" && WIN_INSTALLER;
+    if (installer) url = new URL(WIN_INSTALLER, location.href).href;
     releases[platform] = { ...rel, url };
     const card = $(`.plat[data-plat="${platform}"]`);
     if (card) {
       const btn = card.querySelector(`[data-dl="${platform}"]`);
       btn.href = url; btn.setAttribute("download", "");
       const ext = extOf(url), date = fmtDate(rel.publishedAt);
-      card.querySelector("[data-meta]").textContent = [`Версия ${rel.version}`, ext && "." + ext, date].filter(Boolean).join(" · ");
+      card.querySelector("[data-meta]").textContent = [`Версия ${rel.version}`, installer ? "установщик .exe" : ext && "." + ext, date].filter(Boolean).join(" · ");
     }
     if (platform === PLATFORM) {
       for (const a of [heroDl, finalDl]) { a.href = url; a.setAttribute("download", ""); }

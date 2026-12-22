@@ -1286,7 +1286,7 @@ ZaliMixin(ZaliInterface, class {
             .sort((a, b) => b.count - a.count || a.emoji.localeCompare(b.emoji));
 
         const shouldRender = found.serverKey
-            ? found.serverKey === this.currentServerChatKey()
+            ? (found.serverKey === this.currentServerChatKey() || !!this.spaceDiscussionShowsPosts?.(found.serverKey))
             : found.peer === this.S.current;
         if (shouldRender) {
             this.scheduleRenderMessages();

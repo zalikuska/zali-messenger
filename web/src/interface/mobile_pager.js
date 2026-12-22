@@ -1,6 +1,10 @@
 // --- ZaliInterface: разделы едут за капсулой нижней панели (телефон). ---
 // Часть класса ZaliInterface (см. web/src/interface.js).
 //
+// Обычный путь (2026-12-22): Хаб, ZaliCoin, карта и список стоят в раскладке готовыми, и за капсулой едут
+// они сами (mobilePagerStartLive); снимок нужен только второму режиму списка. Ниже — запасной путь, на
+// снимках: «Держать экраны готовыми» выключено или открыты Настройки.
+//
 // Пока палец тащит капсулу веб-дока (setupMobileDockDrag в mobile.js), поверх интерфейса
 // стоит лента снимков разделов «Чаты · Сервера · ZaliCoin · Хаб», и она едет за
 // капсулой. На отпускании лента доезжает до выбранного раздела, настоящий экран под
@@ -85,7 +89,7 @@ ZaliMixin(ZaliInterface, class {
     }
 
     // Постоянные экраны телефона. Хаб и ZaliCoin не гасятся display:none, а стоят в раскладке
-    // за нижним краем (style.css, «Постоянные экраны»): их слои остаются растеризованными, и
+    // сразу за правым краем (style.css, «Постоянные экраны»): их слои остаются растеризованными, и
     // открытие — чистая композиция. Раньше каждый тап по доку заново считал стили и раскладку
     // экрана и растеризовал его на GPU (30–60 мс одной задачей на Adreno 610, главный поток при
     // этом свободен: трасса 2026-12-19) — это и были зависания 33–80 мс в начале перехода.
@@ -358,7 +362,8 @@ ZaliMixin(ZaliInterface, class {
         const step = (deadline) => {
             state.warming = false;
             if (state.active || !this.isMobileLayout?.() || this.mobilePagerOnChatScreen()) return;
-            const missing = this.mobilePagerSections().filter((s) => !state.snaps[s]);
+            const missing = this.mobilePagerSections().filter((s) => !state.snaps[s]
+                && (!this.mobilePagerLive() || (this.mobilePagerIsList(s) && s !== this.mobilePagerListMode())));
             if (!missing.length) return;
             const quietFor = Date.now() - Number(state.inputAt || 0);
             if (quietFor < PAGER_QUIET_MS || deadline?.didTimeout) {
@@ -375,8 +380,10 @@ ZaliMixin(ZaliInterface, class {
                 return;
             }
             const snap = this.mobilePagerBuild(missing[0]);
-            if (snap) state.snaps[missing[0]] = snap;
-            else state.unbuildable = (state.unbuildable || 0) + 1;
+            if (snap) {
+                state.snaps[missing[0]] = snap;
+                this.mobilePagerPrimeRaster(snap);
+            } else state.unbuildable = (state.unbuildable || 0) + 1;
             if (missing.length > 1 && (state.unbuildable || 0) < 4) {
                 state.warming = true;
                 if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(step, { timeout: 4000 });
@@ -386,6 +393,54 @@ ZaliMixin(ZaliInterface, class {
         state.warming = true;
         if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(step, { timeout: 4000 });
         else setTimeout(() => step(null), 200);
+    }
+
+    /**
+     * Второй список ещё ни разу не рисовался: на первом касании GPU собирал шейдеры под него и декодировал его
+     * картинки одной командой на 78–205 мс — пауза в самом начале въезда «Серверов» (V2036, 2026-12-22). Копия
+     * один раз рисуется за правым краем в тишине. Жест, которому она понадобилась, просто забирает её узел себе.
+     */
+    mobilePagerPrimeRaster(snap) {
+        const state = this.mobilePagerState();
+        if (state.primed || state.active || !this.mobilePagerLive()) return;
+        state.primed = true;
+        const { overlay, track } = this.mobilePagerTapOverlay(snap);
+        track.style.transform = 'translate3d(100%, 0, 0)';
+        setTimeout(() => this.mobilePagerDropItem({ overlay }), 900);
+    }
+
+    /** Экраны телефона постоянные (prefs.js, «Держать экраны готовыми») — под капсулой едут они сами, не копии. */
+    mobilePagerLive() {
+        const body = document.body;
+        return !!this.isMobileLayout?.() && !!body?.classList.contains('is-mobile-layout') && body.dataset?.warmScreens !== 'off';
+    }
+
+    mobilePagerIsList(section) { return section === 'chats' || section === 'servers'; }
+
+    /** Какой из двух списков сейчас нарисован в .sidebar. */
+    mobilePagerListMode() { return this.uiNavMode?.() === 'servers' ? 'servers' : 'chats'; }
+
+    /**
+     * Хаб, ZaliCoin и место под карту — в простое после входа, по одному. Раньше их разметка впервые появлялась в
+     * обработчике касания: раскладка и весь растр экрана приходились на первые кадры движения, и каждая вкладка
+     * фризила ровно один раз — при первом открытии (2026-12-22).
+     */
+    warmMobileScreens() {
+        const state = this.mobilePagerState();
+        if (state.screensWarm || !this.mobilePagerLive() || !this.S?.session?.token) return;
+        state.screensWarm = true;
+        const idle = (fn) => (typeof window.requestIdleCallback === 'function' ? window.requestIdleCallback(fn, { timeout: 1500 }) : setTimeout(fn, 60));
+        const jobs = [
+            () => { if (!this.isHubViewActive?.()) this.renderHub?.(); },
+            () => { if (!this.isZaliCoinViewActive?.()) this.renderZaliCoinView?.(); },
+            () => { document.getElementById('viewMap')?.classList.add('is-warm'); },
+            () => this.geoWarmEngine?.(),
+        ];
+        const next = () => {
+            try { jobs.shift()(); } catch (e) { /* экран соберётся при открытии */ }
+            if (jobs.length) idle(() => this.whenMobileQuiet(next));
+        };
+        idle(() => this.whenMobileQuiet(next));
     }
 
     mobilePagerBlank(section) {
@@ -402,6 +457,7 @@ ZaliMixin(ZaliInterface, class {
     scheduleMobilePagerCapture() {
         if (!this.isMobileLayout?.()) return;
         this.mobilePagerWatch();
+        this.warmMobileScreens();
         const state = this.mobilePagerState();
         clearTimeout(state.captureTimer);
         state.captureTimer = setTimeout(() => {
@@ -415,6 +471,13 @@ ZaliMixin(ZaliInterface, class {
                 }
                 const section = this.activeMobileNavSection?.();
                 if (!section) return;
+                // Баланс и статусы могли смениться на другой вкладке — спрятанный Хаб догоняет сейчас, а не на въезде.
+                if (section !== 'hub') this.hubDataChanged?.();
+                // Постоянные экраны едут сами — снимок нужен только списку (чаты и сервера делят один узел).
+                if (this.mobilePagerLive() && section !== 'chats' && section !== 'servers') {
+                    this.warmMobilePagerCache();
+                    return;
+                }
                 const snap = this.mobilePagerCapture();
                 if (snap) state.snaps[section] = snap;
                 this.warmMobilePagerCache();
@@ -422,6 +485,31 @@ ZaliMixin(ZaliInterface, class {
             if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(run, { timeout: 3000 });
             else run(null);
         }, 600);
+    }
+
+    /**
+     * Чат стоит за правым краем и занимает ~20 МБ готовых кусков, а WebView держит нарисованным впрок не больше
+     * 100 МБ (soft_memory_limit). Пять экранов, копия второго списка и чат туда не влезают: куски вытеснялись по
+     * кругу, и каждый проход капсулы рисовал их заново (V2036: 169 кусков за 2,6 с, без чата и лишнего — 40).
+     * Пока ездят вкладки, чат отодвинут дальше края; вернётся в тишине или как только палец ляжет на строку.
+     */
+    mobileShelveChat() {
+        const chat = document.getElementById('viewChat');
+        if (!chat || !this.mobilePagerLive() || this.mobilePagerOnChatScreen()) return;
+        chat.dataset.shelved = '1';
+        const state = this.mobilePagerState();
+        if (state.shelfWatch) return;
+        state.shelfWatch = true;
+        this.whenMobileQuiet(() => {
+            state.shelfWatch = false;
+            // На другом экране чат не открыть касанием — пусть стоит, пока не вернутся к списку.
+            if (this.mobilePagerIsList(this.activeMobileNavSection?.())) this.mobileUnshelveChat();
+        }, { quiet: 1200, limit: Infinity });
+    }
+
+    mobileUnshelveChat() {
+        const chat = document.getElementById('viewChat');
+        if (chat?.dataset?.shelved) delete chat.dataset.shelved;
     }
 
     /** Начало жеста: sections — разделы в порядке панели. */
@@ -434,6 +522,9 @@ ZaliMixin(ZaliInterface, class {
         this.mobilePagerTeardown(true);
         const current = this.activeMobileNavSection?.();
         const index = Math.max(0, sections.indexOf(current));
+        // Настройки лежат поверх Хаба отдельным экраном — там по-прежнему снимок.
+        if (this.mobilePagerLive() && !document.getElementById('viewSettings')?.classList.contains('active')
+            && this.mobilePagerStartLive(sections, index)) return;
         const fresh = this.mobilePagerFreshSnap(current) || this.mobilePagerCapture();
         if (fresh && current) state.snaps[current] = fresh;
 
@@ -447,6 +538,111 @@ ZaliMixin(ZaliInterface, class {
             return snap?.node ? snap : { blank: section };
         });
         this.mobilePagerMount(pages, index, sections);
+    }
+
+    /**
+     * Под капсулой едут сами экраны: они уже нарисованы, и кадр жеста — только их сдвиг. Лента из копий всех пяти
+     * экранов на каждый жест рисовалась заново (~60 кусков растра на старте и ещё по 14 на каждый проход) — слабый
+     * GPU телефона не успевал, и при быстром ведении падал FPS. Копия нужна одна: второй режим списка.
+     * Место каждого — анимация на паузе по всему пути ленты: inline-transform экранов занят парковкой.
+     */
+    mobilePagerStartLive(sections, index) {
+        const state = this.mobilePagerState();
+        this.mobileShelveChat();
+        const mode = this.mobilePagerListMode();
+        const span = sections.length - 1;
+        const active = { overlay: null, track: null, sections, index, p: index, applied: index, raf: 0, live: true, items: [], anims: [], shift: 0 };
+        state.active = active;
+        try {
+            sections.forEach((section, i) => {
+                let el = this.mobilePagerIsList(section) && section !== mode ? null : this.mobilePagerLiveScreen(section);
+                let overlay = null;
+                if (!el) {
+                    const snap = state.snaps[section]?.node ? state.snaps[section] : { node: this.mobilePagerBlank(section), scrolls: [] };
+                    const strip = this.mobilePagerTapOverlay(snap);
+                    el = strip.track;
+                    overlay = strip.overlay;
+                }
+                active.items.push({ section, el, overlay, pos: i - index });
+                if (section === 'map') el.classList.add('is-warm');
+                const hold = el.animate(this.mobilePagerPath(i, i - span), { duration: span * 1000, fill: 'both' });
+                hold.pause();
+                hold.currentTime = index * 1000;
+                active.anims.push(hold);
+            });
+        } catch (e) {
+            this.mobilePagerTeardown(true, active);
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Отпустили: экраны доезжают до раздела index. Дальше это обычная лента касания — переключение раздела придёт
+     * следом (released, mobileSwitchSection), а новое касание её продолжит (mobilePagerContinue).
+     */
+    mobilePagerRelease(index) {
+        const state = this.mobilePagerState();
+        const old = state.active;
+        if (old.raf) { try { cancelAnimationFrame(old.raf); } catch (e) {} old.raf = 0; }
+        const x = this.mobilePagerMagnet(old.p);
+        const target = Math.max(0, Math.min(old.sections.length - 1, Number(index) || 0));
+        const reduce = !!this.motionReduced?.();
+        const current = this.activeMobileNavSection?.();
+        const active = { ...old, live: false, tap: true, settling: true, released: old.sections[target], anims: [], shift: x - target };
+        active.items = old.items.map((item, i) => ({ ...item, pos: i - x })).filter((item) => {
+            // Прежний раздел ещё открыт: переключение придёт кадром позже, и без удержания он встал бы поверх всех.
+            const seen = item.section === current || this.mobilePagerSeen(item.pos, active.shift);
+            if (!seen) this.mobilePagerDropItem(item);
+            return seen;
+        });
+        old.taken = true;
+        state.active = active;
+        this.mobilePagerRun(active, { duration: reduce ? 120 : PAGER_SETTLE_MS, easing: PAGER_EASING }, reduce);
+        for (const hold of old.anims) { try { hold.cancel(); } catch (e) {} }
+    }
+
+    /**
+     * Кадры хода экрана с места from на место to (в ширинах экрана). Дальше одной ширины экран не уезжает: его всё
+     * равно не видно, а далёкие слои Chromium заранее не держит. Сам по себе предел почти ничего не дал: куски
+     * вытеснял лимит WebView в 100 МБ (mobileShelveChat). Скорость внутри видимой части прежняя — точки стоят на своих долях пути.
+     */
+    mobilePagerPath(from, to) {
+        const at = (x, offset) => ({ transform: `translate3d(${(Math.max(-1, Math.min(1, x)) * 100).toFixed(3)}%, 0, 0)`, offset });
+        const frames = [at(from, 0)];
+        const edges = to < from ? [1, -1] : [-1, 1];
+        for (const edge of edges) {
+            const offset = to === from ? 0 : (edge - from) / (to - from);
+            if (offset > 0 && offset < 1) frames.push(at(edge, offset));
+        }
+        frames.push(at(to, 1));
+        return frames;
+    }
+
+    /** Экран виден хоть в какой-то момент хода. */
+    mobilePagerSeen(pos, shift) {
+        return Math.min(pos, pos + shift) < 1 && Math.max(pos, pos + shift) > -1;
+    }
+
+    /** Пустить экраны ленты со своих мест на active.shift; доехали — лента убирается. */
+    mobilePagerRun(active, timing, jump = false) {
+        let done = false;
+        const finish = () => {
+            if (done) return;
+            done = true;
+            this.mobilePagerTeardown(false, active);
+        };
+        try {
+            for (const item of active.items) {
+                const to = item.pos + active.shift;
+                active.anims.push(item.el.animate(this.mobilePagerPath(jump ? to : item.pos, to), timing));
+            }
+        } catch (e) { finish(); return; }
+        const last = active.anims[active.anims.length - 1];
+        if (!last) { finish(); return; }
+        last.onfinish = finish;
+        last.oncancel = finish;
+        setTimeout(finish, PAGER_GUARD_MS);
     }
 
     /** Ставит ленту: pages — снимки ({node, scrolls}) или {blank: section}. */
@@ -490,6 +686,7 @@ ZaliMixin(ZaliInterface, class {
             if (active.settling) return;
             const x = this.mobilePagerMagnet(active.p);
             active.applied = x;
+            if (active.live) { for (const hold of active.anims) hold.currentTime = x * 1000; return; }
             active.track.style.transform = `translate3d(${(-x * 100).toFixed(3)}%, 0, 0)`;
         };
         try { active.raf = requestAnimationFrame(apply); } catch (e) { apply(); }
@@ -500,6 +697,7 @@ ZaliMixin(ZaliInterface, class {
         const state = this.mobilePagerState();
         const active = state.active;
         if (!active || (active.settling && !retarget)) return;
+        if (active.live) { this.mobilePagerRelease(index); return; }
         active.settling = true;
         const before = active.settle;
         if (before) {
@@ -597,6 +795,15 @@ ZaliMixin(ZaliInterface, class {
         const running = state.active;
         if (running?.tap) {
             if (from === target) { doSwitch(); return; } // уже едем сюда — не мешать
+            // Отпустили капсулу: экраны уже доезжают сами. Другой режим списка — ниже: он тот же узел, что и прежний.
+            const landing = running.released === target && !(this.mobilePagerIsList(target) && this.mobilePagerListMode() !== target);
+            running.released = '';
+            if (landing) {
+                this.mobilePagerHoldEnter(target);
+                doSwitch();
+                if (this.mobilePagerOnChatScreen() || this.activeMobileNavSection?.() !== target) this.mobilePagerTeardown(true);
+                return;
+            }
             if (sections.includes(from) && sections.includes(target) && !this.mobilePagerOnChatScreen()) {
                 this.mobilePagerDropPrepared();
                 this.mobilePagerContinue(from, target, sections, doSwitch);
@@ -614,6 +821,7 @@ ZaliMixin(ZaliInterface, class {
             }
         }
         const animate = this.mobilePagerCanSlide(from, target, sections);
+        if (animate) this.mobileShelveChat();
         // Снимок, подготовленный ещё на нажатии (mobilePagerPrepareTap), — только для
         // этого же перехода; иначе убрать, чтобы он не закрывал экран.
         let prepared = state.prepared;
@@ -630,7 +838,7 @@ ZaliMixin(ZaliInterface, class {
             const incoming = this.mobilePagerLiveScreen(target);
             if (this.mobilePagerOnChatScreen() || this.activeMobileNavSection?.() !== target
                 || !incoming || typeof incoming.animate !== 'function' || typeof old.animate !== 'function') return;
-            delete state.snaps[target];
+            this.mobilePagerForgetSnap(target);
             const ahead = sections.indexOf(target) > sections.indexOf(from);
             this.mobilePagerSlideLive(old, incoming, ahead);
             this.mobilePagerNoteItems(from, old, null, target, incoming, ahead);
@@ -647,7 +855,7 @@ ZaliMixin(ZaliInterface, class {
         state.snaps[from] = before;
         // Снимок нового раздела устарел (его только что перерисовали) — свежий снимет
         // простой после перехода (scheduleMobilePagerCapture в teardown).
-        delete state.snaps[target];
+        this.mobilePagerForgetSnap(target);
         const forward = sections.indexOf(target) > sections.indexOf(from);
         this.mobilePagerSlideTap(before, real, forward, prepared);
         const strip = state.active;
@@ -711,6 +919,15 @@ ZaliMixin(ZaliInterface, class {
         const old = state.active;
         const progress = old.anims[0] ? this.mobilePagerProgress(old.anims[0]) : 1;
         let items = (old.items || []).map((item) => ({ ...item, pos: item.pos + old.shift * progress }));
+        // Цель уже на ленте — известно, кто не проедет через экран: их не снимать, это лишняя копия.
+        const ahead = items.find((item) => item.section === target);
+        if (ahead) {
+            items = items.filter((item) => {
+                const seen = item === ahead || this.mobilePagerSeen(item.pos, -ahead.pos);
+                if (!seen) this.mobilePagerDropItem(item);
+                return seen;
+            });
+        }
         const sidebar = this.mobilePagerLiveScreen('chats');
         const live = this.mobilePagerLivePair(from, target);
         const listTarget = target === 'chats' || target === 'servers';
@@ -757,31 +974,17 @@ ZaliMixin(ZaliInterface, class {
         const shift = -pos;
         // Уехавшее за край и не проезжающее экран на обратном пути — снять.
         active.items = others.filter((item) => {
-            const seen = Math.min(item.pos, item.pos + shift) < 1 && Math.max(item.pos, item.pos + shift) > -1;
+            const seen = this.mobilePagerSeen(item.pos, shift);
             if (!seen) this.mobilePagerDropItem(item);
             return seen;
         });
         active.items.push({ section: target, el: real, overlay: null, pos });
         active.shift = shift;
         state.active = active;
-        delete state.snaps[target];
+        this.mobilePagerForgetSnap(target);
         const timing = this.mobilePagerRedirect(shift, old.shift, progress);
-        let done = false;
-        const finish = () => {
-            if (done) return;
-            done = true;
-            this.mobilePagerTeardown(false, active);
-        };
-        const at = (x) => ({ transform: `translate3d(${(x * 100).toFixed(3)}%, 0, 0)` });
-        try {
-            // Настоящий новый экран — последним: по нему считается конец.
-            for (const item of active.items) active.anims.push(item.el.animate([at(item.pos), at(item.pos + shift)], timing));
-        } catch (e) { stopOld(); finish(); return; }
+        this.mobilePagerRun(active, timing);
         stopOld();
-        const last = active.anims[active.anims.length - 1];
-        last.onfinish = finish;
-        last.oncancel = finish;
-        setTimeout(finish, PAGER_GUARD_MS);
     }
 
     /** Переход касанием анимируется: оба раздела в панели, не экран чата, лента не стоит. */
@@ -865,7 +1068,40 @@ ZaliMixin(ZaliInterface, class {
      */
     afterMobileTransition(fn) {
         if (!this.isMobileLayout?.()) { fn(); return; }
-        setTimeout(fn, PAGER_SETTLE_MS + 80);
+        // Капсулу успели повести или едет следующий переход — ждать и его: тяжёлая работа попадала прямо под палец.
+        const until = Date.now() + 4000;
+        const run = () => {
+            if (this.mobilePagerState().active && Date.now() < until) { setTimeout(run, 120); return; }
+            fn();
+        };
+        // Запас — на задержку старта: последние кадры движения выходят позже, чем оно кончилось для страницы.
+        setTimeout(run, PAGER_SETTLE_MS + 140);
+    }
+
+    /**
+     * Раздел перерисован — его снимок устарел. Под капсулой копия нужна только второму списку, и там прежняя
+     * лучше пустой страницы: быстрое ведение туда-обратно не ждёт простоя, в котором снимется свежая.
+     */
+    mobilePagerForgetSnap(section) {
+        if (this.mobilePagerLive() && this.mobilePagerIsList(section)) return;
+        delete this.mobilePagerState().snaps[section];
+    }
+
+    /**
+     * Тяжёлый кусок, который нельзя раздробить (движок карты, готовые звуки), — когда экраны стоят и палец
+     * не водит: quiet мс без касаний. limit — всё равно выполнить через столько. На компьютере — сразу.
+     */
+    whenMobileQuiet(fn, { quiet = 300, limit = 6000 } = {}) {
+        const until = Date.now() + limit;
+        const run = () => {
+            const wait = quiet - (Date.now() - Number(this.mobilePagerState().inputAt || 0));
+            if (this.isMobileLayout?.() && Date.now() < until && (wait > 0 || this.mobileInTransition?.())) {
+                setTimeout(run, Math.max(60, wait));
+                return;
+            }
+            fn();
+        };
+        run();
     }
 
     /** Контейнер настоящего экрана раздела, который въезжает при касании. */

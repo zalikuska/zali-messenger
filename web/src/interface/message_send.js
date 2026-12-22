@@ -306,6 +306,7 @@ ZaliMixin(ZaliInterface, class {
         this.clearDraftAttachments();
         this.clearComposerReply(replyQuote);
         this.armSpaceThreadReply?.();
+        this.followSpaceThreadEnd?.();
         this.updateSendButtonState();
         inp && inp.focus();
     }

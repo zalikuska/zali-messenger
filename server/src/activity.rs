@@ -264,23 +264,39 @@ pub(crate) async fn relay_typing(state: &Arc<AppState>, from: &str, value: &Valu
 // История игр для профиля
 // ------------------------------------------------------------
 
-/// Сколько дней игра считается «недавней» в профиле.
-const GAME_HISTORY_DAYS: i64 = 30;
+/// Сколько дней игра считается «недавней»: профиль не показывает и не считает ничего
+/// старше двух недель (решение владельца, 2026-12-22).
+const GAME_HISTORY_DAYS: i64 = 14;
+const GAME_HISTORY_MS: i64 = GAME_HISTORY_DAYS * 24 * 3600 * 1000;
 /// Строк истории на человека: название игры — свободный текст (ручной статус),
 /// без потолка таблицу можно было бы раздуть.
 const GAME_HISTORY_MAX_ROWS: i64 = 50;
-/// Сколько игр профиль показывает.
-const GAME_HISTORY_SHOWN: i64 = 8;
+/// Сколько игр профиль показывает: `GAME_HISTORY_LATEST` последних, остальные места — тем,
+/// где за `GAME_HISTORY_DAYS` больше всего часов (решение владельца, 2026-12-22).
+const GAME_HISTORY_SHOWN: usize = 10;
+const GAME_HISTORY_LATEST: usize = 2;
 /// Одна игровая сессия дольше суток — потерянный «стоп», а не реальные часы.
 const MAX_SESSION_SECONDS: i64 = 24 * 3600;
+/// Сеанс короче минуты в шкалу профиля не пишется: полосы от него не видно, а
+/// мигающий статус раздул бы таблицу.
+const MIN_STORED_SESSION_MS: i64 = 60 * 1000;
+/// Перерыв короче этого — тот же сеанс (перезапуск игры, моргнувшая сеть).
+const SESSION_MERGE_GAP_MS: i64 = 2 * 60 * 1000;
+/// Потолок сеансов на человека (таблицу пишет клиент своими сменами статуса).
+const GAME_SESSIONS_MAX_ROWS: i64 = 500;
 
-/// Игра из профиля: название, когда играл последний раз (мс) и сколько всего секунд.
+/// Игра из профиля: название, когда играл последний раз (мс) и сколько секунд за
+/// `GAME_HISTORY_DAYS`.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct RecentGame {
     pub(crate) name: String,
     #[serde(rename = "lastPlayed")]
     pub(crate) last_played: i64,
     pub(crate) seconds: i64,
+    /// Законченные сеансы за последние `GAME_HISTORY_DAYS`, `[начало, конец]` в мс, по возрастанию.
+    /// Идущий сейчас сюда не входит — клиент достраивает его из живого статуса.
+    /// Сеансы пишутся с 2026-12-22; у более старых игр список пуст.
+    pub(crate) sessions: Vec<[i64; 2]>,
 }
 
 pub(crate) async fn init_game_history_table(pool: &sqlx::SqlitePool) {
@@ -296,12 +312,28 @@ pub(crate) async fn init_game_history_table(pool: &sqlx::SqlitePool) {
     .execute(pool)
     .await
     .expect("Ошибка создания таблицы user_game_history");
+    // Отдельные сеансы — для шкалы времени в профиле. Сеансы одной игры не
+    // пересекаются (`store_session` склеивает), на этом держится счёт часов.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS user_game_sessions (
+            username TEXT NOT NULL,
+            game TEXT NOT NULL,
+            started_at INTEGER NOT NULL,
+            ended_at INTEGER NOT NULL,
+            PRIMARY KEY (username, game, started_at)
+        )",
+    )
+    .execute(pool)
+    .await
+    .expect("Ошибка создания таблицы user_game_sessions");
     for skip in NOT_GAMES {
-        sqlx::query("DELETE FROM user_game_history WHERE lower(game) LIKE ?")
-            .bind(format!("%{skip}%"))
-            .execute(pool)
-            .await
-            .ok();
+        for table in ["user_game_history", "user_game_sessions"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE lower(game) LIKE ?"))
+                .bind(format!("%{skip}%"))
+                .execute(pool)
+                .await
+                .ok();
+        }
     }
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_user_game_history_recent
@@ -318,7 +350,9 @@ pub(crate) async fn init_game_history_table(pool: &sqlx::SqlitePool) {
 ///
 /// Конец сессии прибавляет секунды, начало и продолжение — только отметку
 /// «играл». Тот же титул в обеих половинах смены (повтор с другим `id`) ничего не
-/// считает заново: иначе одна сессия набегала бы дважды.
+/// считает заново: иначе одна сессия набегала бы дважды. По той же причине к сумме
+/// прибавляется только то, чего ещё нет в сеансах: после обрыва сокета клиент
+/// возвращается с прежним `since`, и конец игры приходит с уже посчитанным куском.
 pub(crate) async fn record_game_change(
     pool: &sqlx::SqlitePool,
     username: &str,
@@ -329,14 +363,15 @@ pub(crate) async fn record_game_change(
     let same = matches!((before, after), (Some(a), Some(b)) if a.name.eq_ignore_ascii_case(&b.name));
     if !same {
         if let Some(previous) = before {
-            let seconds = ((now_ms - previous.since) / 1000).clamp(0, MAX_SESSION_SECONDS);
+            let started = previous.since.clamp(now_ms - MAX_SESSION_SECONDS * 1000, now_ms);
+            let seconds = store_session(pool, username, &previous.name, started, now_ms).await / 1000;
             bump_game(pool, username, &previous.name, now_ms, seconds).await;
         }
     }
     if let Some(next) = after {
         bump_game(pool, username, &next.name, now_ms, 0).await;
     }
-    let oldest = now_ms - GAME_HISTORY_DAYS * 3 * 24 * 3600 * 1000;
+    let oldest = now_ms - GAME_HISTORY_MS * 3;
     sqlx::query(
         "DELETE FROM user_game_history
          WHERE username = ?1 AND (last_played < ?2 OR game NOT IN (
@@ -351,18 +386,93 @@ pub(crate) async fn record_game_change(
     .ok();
 }
 
+/// Записать сеанс `[started, ended]`, склеив с соседними и пересекающимися сеансами
+/// той же игры. Возвращает, сколько миллисекунд в нём новых, ещё не записанных.
+async fn store_session(pool: &sqlx::SqlitePool, username: &str, game: &str, started: i64, ended: i64) -> i64 {
+    match merge_session(pool, username, game, started, ended).await {
+        Ok(added) => added,
+        Err(e) => {
+            warn!("activity: game session write failed user={} err={}", username, e);
+            (ended - started).max(0)
+        }
+    }
+}
+
+async fn merge_session(
+    pool: &sqlx::SqlitePool,
+    username: &str,
+    game: &str,
+    started: i64,
+    ended: i64,
+) -> Result<i64, sqlx::Error> {
+    let touching = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT started_at, ended_at FROM user_game_sessions
+         WHERE username = ?1 AND game = ?2 AND ended_at >= ?3 AND started_at <= ?4",
+    )
+    .bind(username)
+    .bind(game)
+    .bind(started - SESSION_MERGE_GAP_MS)
+    .bind(ended + SESSION_MERGE_GAP_MS)
+    .fetch_all(pool)
+    .await?;
+    let known: i64 = touching
+        .iter()
+        .map(|(from, to)| (ended.min(*to) - started.max(*from)).max(0))
+        .sum();
+    let added = (ended - started - known).max(0);
+    if touching.is_empty() && ended - started < MIN_STORED_SESSION_MS {
+        return Ok(added);
+    }
+    let from = touching.iter().map(|(from, _)| *from).fold(started, i64::min);
+    let to = touching.iter().map(|(_, to)| *to).fold(ended, i64::max);
+    let mut tx = pool.begin().await?;
+    for (old, _) in &touching {
+        sqlx::query("DELETE FROM user_game_sessions WHERE username = ? AND game = ? AND started_at = ?")
+            .bind(username)
+            .bind(game)
+            .bind(old)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query(
+        "INSERT OR REPLACE INTO user_game_sessions (username, game, started_at, ended_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(username)
+    .bind(game)
+    .bind(from)
+    .bind(to)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM user_game_sessions
+         WHERE username = ?1 AND (ended_at < ?2 OR rowid NOT IN (
+             SELECT rowid FROM user_game_sessions WHERE username = ?1
+             ORDER BY ended_at DESC LIMIT ?3))",
+    )
+    .bind(username)
+    .bind(ended - GAME_HISTORY_MS)
+    .bind(GAME_SESSIONS_MAX_ROWS)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(added)
+}
+
+/// Перерыв дольше окна профиля начинает сумму заново: старые часы в него уже не входят.
 async fn bump_game(pool: &sqlx::SqlitePool, username: &str, game: &str, now_ms: i64, seconds: i64) {
     if let Err(e) = sqlx::query(
         "INSERT INTO user_game_history (username, game, last_played, total_seconds)
          VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(username, game) DO UPDATE SET
             last_played = MAX(last_played, excluded.last_played),
-            total_seconds = total_seconds + excluded.total_seconds",
+            total_seconds = excluded.total_seconds
+                + CASE WHEN last_played < ?5 THEN 0 ELSE total_seconds END",
     )
     .bind(username)
     .bind(game)
     .bind(now_ms)
     .bind(seconds)
+    .bind(now_ms - GAME_HISTORY_MS)
     .execute(pool)
     .await
     {
@@ -370,30 +480,81 @@ async fn bump_game(pool: &sqlx::SqlitePool, username: &str, game: &str, now_ms: 
     }
 }
 
-/// Игры человека за последний месяц, свежие первыми. Решает ли зритель вправе их
-/// видеть, определяет вызывающий (profiles.rs).
-pub(crate) async fn recent_games(pool: &sqlx::SqlitePool, username: &str) -> Vec<RecentGame> {
-    let since = Utc::now().timestamp_millis() - GAME_HISTORY_DAYS * 24 * 3600 * 1000;
+/// `GAME_HISTORY_SHOWN` игр человека за последние `GAME_HISTORY_DAYS`: сначала
+/// `GAME_HISTORY_LATEST` последних, дальше по убыванию часов. Идущая сейчас (`live`) — самая
+/// последняя; её незаписанный ещё сеанс участвует в отборе, но в `seconds` не входит. Вправе
+/// ли зритель их видеть, решает вызывающий (profiles.rs).
+pub(crate) async fn recent_games(
+    pool: &sqlx::SqlitePool,
+    username: &str,
+    live: Option<&GameActivity>,
+) -> Vec<RecentGame> {
+    let now = Utc::now().timestamp_millis();
+    let since = now - GAME_HISTORY_MS;
+    let mut sessions: HashMap<String, Vec<[i64; 2]>> = HashMap::new();
     match sqlx::query_as::<_, (String, i64, i64)>(
-        "SELECT game, last_played, total_seconds FROM user_game_history
-         WHERE username = ? AND last_played >= ?
-         ORDER BY last_played DESC LIMIT ?",
+        "SELECT game, started_at, ended_at FROM user_game_sessions
+         WHERE username = ? AND ended_at >= ? ORDER BY started_at",
     )
     .bind(username)
     .bind(since)
-    .bind(GAME_HISTORY_SHOWN)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => {
+            for (game, from, to) in rows {
+                sessions.entry(game).or_default().push([from, to]);
+            }
+        }
+        Err(e) => warn!("activity: game sessions lookup failed user={} err={}", username, e),
+    }
+    let mut games: Vec<RecentGame> = match sqlx::query_as::<_, (String, i64, i64)>(
+        "SELECT game, last_played, total_seconds FROM user_game_history
+         WHERE username = ? AND last_played >= ?
+         ORDER BY last_played DESC",
+    )
+    .bind(username)
+    .bind(since)
     .fetch_all(pool)
     .await
     {
         Ok(rows) => rows
             .into_iter()
-            .map(|(name, last_played, seconds)| RecentGame { name, last_played, seconds })
+            .map(|(name, last_played, seconds)| {
+                let sessions = sessions.remove(&name).unwrap_or_default();
+                // Часы — только внутри окна. Накопленная сумма — для игр, сыгранных до
+                // того, как сеансы начали записываться.
+                let seconds = if sessions.is_empty() {
+                    seconds
+                } else {
+                    sessions.iter().map(|[from, to]| (to - from.max(&since)) / 1000).sum()
+                };
+                RecentGame { name, last_played, seconds, sessions }
+            })
             .collect(),
         Err(e) => {
             warn!("activity: recent games lookup failed user={} err={}", username, e);
             Vec::new()
         }
-    }
+    };
+    // Обе сортировки устойчивые: игры уже идут «свежие первыми», равные так и остаются.
+    games.sort_by_key(|game| !live.is_some_and(|live| live.name.eq_ignore_ascii_case(&game.name)));
+    let latest = GAME_HISTORY_LATEST.min(games.len());
+    games[latest..]
+        .sort_by_cached_key(|game| std::cmp::Reverse(game.seconds + unrecorded_seconds(game, live, now)));
+    games.truncate(GAME_HISTORY_SHOWN);
+    games
+}
+
+/// Сколько секунд идущего сейчас сеанса ещё не записано в `game.sessions` (после обрыва
+/// сокета его начало уже там).
+fn unrecorded_seconds(game: &RecentGame, live: Option<&GameActivity>, now_ms: i64) -> i64 {
+    let Some(live) = live.filter(|live| live.name.eq_ignore_ascii_case(&game.name)) else {
+        return 0;
+    };
+    let started = live.since.clamp(now_ms - MAX_SESSION_SECONDS * 1000, now_ms);
+    let known: i64 = game.sessions.iter().map(|[from, to]| (to - from.max(&started)).max(0)).sum();
+    (now_ms - started - known).max(0) / 1000
 }
 
 fn activity_payload(username: &str, activity: Option<&GameActivity>) -> Value {
@@ -637,6 +798,91 @@ mod tests {
         assert_eq!(parsed.id, "steam:220");
         assert_eq!(parsed.source, "steam");
         assert_eq!(parsed.since, 1_000);
+    }
+
+    fn playing(name: &str, since: i64) -> GameActivity {
+        GameActivity { name: name.into(), id: String::new(), source: "process".into(), since, shared: true }
+    }
+
+    #[tokio::test]
+    async fn sessions_are_stored_per_game_and_a_reconnect_does_not_count_twice() {
+        let state = test_state().await;
+        let db = &state.db;
+        const MIN: i64 = 60_000;
+        let start = Utc::now().timestamp_millis() - 10 * 3600 * 1000;
+        let hades = playing("Hades", start);
+        // Обрыв сокета через час: статус вернулся с прежним `since`, игра шла ещё час.
+        record_game_change(db, "sess", None, Some(&hades), start).await;
+        record_game_change(db, "sess", Some(&hades), None, start + 60 * MIN).await;
+        record_game_change(db, "sess", None, Some(&hades), start + 65 * MIN).await;
+        record_game_change(db, "sess", Some(&hades), None, start + 120 * MIN).await;
+        // Отдельный сеанс той же игры, другая игра и сеанс короче минуты.
+        let later = playing("Hades", start + 300 * MIN);
+        record_game_change(db, "sess", Some(&later), None, start + 330 * MIN).await;
+        let celeste = playing("Celeste", start + 130 * MIN);
+        record_game_change(db, "sess", Some(&celeste), None, start + 190 * MIN).await;
+        let blink = playing("Celeste", start + 400 * MIN);
+        record_game_change(db, "sess", Some(&blink), None, start + 400 * MIN + 5_000).await;
+
+        let games = recent_games(db, "sess", None).await;
+        let of = |name: &str| games.iter().find(|g| g.name == name).expect("game").clone();
+        assert_eq!(
+            of("Hades").sessions,
+            vec![[start, start + 120 * MIN], [start + 300 * MIN, start + 330 * MIN]]
+        );
+        assert_eq!(of("Hades").seconds, 150 * 60, "reconnect must not count the first hour twice");
+        assert_eq!(of("Celeste").sessions, vec![[start + 130 * MIN, start + 190 * MIN]]);
+    }
+
+    #[tokio::test]
+    async fn the_profile_shows_and_counts_two_weeks_only() {
+        let state = test_state().await;
+        let db = &state.db;
+        const HOUR: i64 = 3600 * 1000;
+        const DAY: i64 = 24 * HOUR;
+        let now = Utc::now().timestamp_millis();
+        for (name, from, hours) in [
+            ("Hades", now - 20 * DAY, 5),
+            ("Hades", now - 10 * DAY, 3),
+            ("Hades", now - 2 * DAY, 2),
+            ("Celeste", now - 15 * DAY, 4),
+            ("Doom", now - 30 * DAY, 9),
+        ] {
+            record_game_change(db, "two", Some(&playing(name, from)), None, from + hours * HOUR).await;
+        }
+        // Вернулся в давно заброшенную игру: сеанс ещё идёт, прежние 9 часов не всплывают.
+        record_game_change(db, "two", None, Some(&playing("Doom", now)), now).await;
+
+        let games = recent_games(db, "two", None).await;
+        let names: Vec<_> = games.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["Doom", "Hades"], "nothing older than two weeks");
+        assert_eq!(games[0].seconds, 0);
+        assert_eq!(games[1].seconds, 5 * 3600, "hours outside the window are not counted");
+        assert_eq!(games[1].sessions.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_profile_keeps_the_two_latest_games_and_the_most_played() {
+        let state = test_state().await;
+        let db = &state.db;
+        const HOUR: i64 = 3600 * 1000;
+        let now = Utc::now().timestamp_millis();
+        // Чем больше часов, тем давнее играл: отбор по свежести дал бы обратный набор.
+        for hours in 1..=12 {
+            let from = now - (hours + 1) * 24 * HOUR;
+            let name = format!("Game {hours}");
+            record_game_change(db, "top", Some(&playing(&name, from)), None, from + hours * HOUR).await;
+        }
+        let names = |games: Vec<RecentGame>| games.into_iter().map(|g| g.name).collect::<Vec<_>>();
+        // Две последние — первыми, хотя часов в них меньше всего; дальше — по часам.
+        let expected: Vec<_> = [1, 2].into_iter().chain((5..=12).rev()).map(|h| format!("Game {h}")).collect();
+        assert_eq!(names(recent_games(db, "top", None).await), expected);
+
+        // Идущая сейчас — самая последняя, даже если записана раньше других.
+        let live = playing("Game 3", now - HOUR);
+        let games = names(recent_games(db, "top", Some(&live)).await);
+        assert_eq!(games[..3], ["Game 3", "Game 1", "Game 12"].map(String::from));
+        assert_eq!(games.len(), 10);
     }
 
     #[test]

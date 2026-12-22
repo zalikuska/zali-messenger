@@ -294,7 +294,7 @@ ZaliMixin(ZaliInterface, class {
         setStatus(guest ? 'Войдите в аккаунт, чтобы отправить сообщение об ошибке.' : '', guest);
         sync();
         host.appendChild(overlay);
-        textEl.focus();
+        this.focusSheetField(textEl);
     }
 
     // Картинка → { blob, url, data(base64) }, не больше лимита сервера. Скриншоты

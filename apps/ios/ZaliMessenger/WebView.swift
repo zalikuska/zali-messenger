@@ -1073,6 +1073,8 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         wsSession = session
         var request = URLRequest(url: url)
         request.setValue("Bearer \(wsAuthToken)", forHTTPHeaderField: "Authorization")
+        // По нему сервер ставит собеседникам метку «с телефона» (presence.rs).
+        request.setValue("ZaliMessenger-iOS", forHTTPHeaderField: "User-Agent")
         if !wsDeviceId.isEmpty {
             request.setValue(wsDeviceId, forHTTPHeaderField: "X-Zali-Device-ID")
         }

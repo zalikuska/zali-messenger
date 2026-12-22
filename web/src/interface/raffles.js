@@ -737,7 +737,7 @@ ZaliMixin(ZaliInterface, class {
         modal.addEventListener('input', onInput);
         document.addEventListener('keydown', onKey, true);
         modal.hidden = false;
-        $('raffleTitleInput').focus();
+        this.focusSheetField($('raffleTitleInput'));
         // Баланс на экране мог устареть — уточняем, блокируя отправку только по свежему.
         void this.loadZaliCoinBalance().then(() => { if (!modal.hidden) refresh(); });
     }

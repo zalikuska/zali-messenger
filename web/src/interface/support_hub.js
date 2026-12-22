@@ -77,7 +77,7 @@ ZaliMixin(ZaliInterface, class {
                 st.loading = null;
             }
             this.renderHubSupport();
-            if (this.isHubViewActive()) this.renderHub();
+            this.hubDataChanged();
             this.renderComposerModerationNote();
             this.maybeShowModerationNotice?.();
         })();

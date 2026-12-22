@@ -11,10 +11,9 @@
 // а «пароль» там — обычное слово). Ничего не блокирует и никуда не отправляется:
 // проверка целиком на устройстве, текст сообщений не покидает клиент.
 //
-// «Понятно» запоминает, на какое именно сообщение плашка уже сказала своё (localStorage
-// по имени аккаунта: память этого устройства). Новое сообщение с таким же словом
-// покажет плашку снова — один раз отмахнуться от неё и забыть было бы опаснее, чем
-// показать повторно.
+// «Понятно» закрывает предупреждение об этом собеседнике насовсем (localStorage по имени
+// аккаунта: память этого устройства) — новые сообщения со словом её не возвращают.
+// В личке с другим человеком она появится как обычно.
 //
 // Слова — в SCAM_WORD_PATTERN ниже, одной строкой: добавить/убрать слово — править там.
 // Вызывается из _renderMessagesNow (message_list.js): цена — 20 коротких regex-проверок
@@ -24,8 +23,8 @@ ZaliMixin(ZaliInterface, class {
     /** Сколько последних входящих сообщений проверяем. */
     static get SCAM_SCAN_LIMIT() { return 20; }
 
-    /** Хранимых «уже показано» записей на аккаунт. */
-    static get SCAM_SEEN_LIMIT() { return 200; }
+    /** Сколько закрытых предупреждений помним на аккаунт. */
+    static get SCAM_SEEN_LIMIT() { return 1000; }
 
     /**
      * Корни слов. Границы слов — через \p{L}: `\b` в JS не знает кириллицу.
@@ -77,7 +76,7 @@ ZaliMixin(ZaliInterface, class {
                 : token));
     }
 
-    // ---- Что уже показано ----
+    // ---- Что уже закрыто ----
 
     scamSeenKey() {
         return `zali.scamWarnSeen.${String(this.myName?.() || '').toLowerCase()}`;
@@ -92,11 +91,11 @@ ZaliMixin(ZaliInterface, class {
         }
     }
 
-    scamMarkSeen(peer, key) {
+    scamMarkSeen(peer) {
         try {
             const map = this.scamSeenMap();
             delete map[peer]; // переставить в конец: вытесняются самые давние
-            map[peer] = key;
+            map[peer] = 1;
             const names = Object.keys(map);
             const over = names.length - ZaliInterface.SCAM_SEEN_LIMIT;
             for (let i = 0; i < over; i++) delete map[names[i]];
@@ -106,13 +105,9 @@ ZaliMixin(ZaliInterface, class {
 
     // ---- Поиск слова ----
 
-    scamMessageKey(msg) {
-        return String(msg?.id || msg?.clientId || msg?.timestamp || '');
-    }
-
     /**
      * Последнее входящее сообщение с тревожным словом среди последних SCAM_SCAN_LIMIT
-     * входящих: `{ key, word }` или `null`.
+     * входящих: `{ word }` или `null`.
      */
     findScamTrigger(msgs) {
         if (!Array.isArray(msgs) || msgs.length === 0) return null;
@@ -133,10 +128,7 @@ ZaliMixin(ZaliInterface, class {
                 cached = { text, word: hit ? hit[0].replace(/\s+/g, ' ').toLowerCase() : '' };
                 memo.set(msg, cached);
             }
-            if (cached.word) {
-                const key = this.scamMessageKey(msg);
-                if (key) return { key, word: cached.word };
-            }
+            if (cached.word) return { word: cached.word };
         }
         return null;
     }
@@ -152,20 +144,20 @@ ZaliMixin(ZaliInterface, class {
             box.addEventListener('click', (event) => {
                 if (!event.target.closest?.('[data-scam-dismiss]')) return;
                 const peer = box.getAttribute('data-scam-peer') || '';
-                const key = box.getAttribute('data-scam-key') || '';
-                if (peer && key) this.scamMarkSeen(peer, key);
+                if (peer) this.scamMarkSeen(peer);
                 this.renderScamWarning();
             });
         }
         const peer = this.S.navMode !== 'servers' ? String(this.S.current || '').trim() : '';
-        const trigger = peer ? this.findScamTrigger(this.getCurrentMessages()) : null;
-        if (!trigger || this.scamSeenMap()[peer] === trigger.key) {
+        // Прежние записи (ключ сообщения) тоже считаются закрытыми.
+        const dismissed = peer ? !!this.scamSeenMap()[peer] : false;
+        const trigger = peer && !dismissed ? this.findScamTrigger(this.getCurrentMessages()) : null;
+        if (!trigger) {
             this.setHTMLIfChanged(box, '');
             box.hidden = true;
             return;
         }
         box.setAttribute('data-scam-peer', peer);
-        box.setAttribute('data-scam-key', trigger.key);
         this.setHTMLIfChanged(box, `
             <span class="scam-warning-icon" aria-hidden="true">
                 <svg class="ui-icon" viewBox="0 0 24 24" fill="none"><path d="M12 2.8 3.2 5.9v5.6c0 4.9 3.4 8.5 8.8 9.7 5.4-1.2 8.8-4.8 8.8-9.7V5.9L12 2.8Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M12 8.3v4.2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="15.7" r="1.1" fill="currentColor"/></svg>

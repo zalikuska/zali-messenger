@@ -27,7 +27,10 @@ ZaliMixin(ZaliInterface, class {
         document.addEventListener('focusin', (e) => {
             if (this._userSuggestPicking) return;
             const input = fieldOf(e.target);
-            if (input) this.showUserSuggest(input);
+            // Android: клавиатура ещё не поднялась. Её приход меняет высоту страницы и тут же закрывает список
+            // (resize ниже) — он только мигал и рисовался под едущим листом. Покажется с первой буквой.
+            if (input && !this._kbdOpen && this.isMobileLayout?.() && /Android/i.test(navigator.userAgent)) this.hideUserSuggest();
+            else if (input) this.showUserSuggest(input);
             else if (!e.target.closest?.('.us-menu')) this.hideUserSuggest();
         });
         document.addEventListener('input', (e) => {

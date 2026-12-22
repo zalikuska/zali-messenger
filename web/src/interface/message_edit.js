@@ -224,11 +224,11 @@ ZaliMixin(ZaliInterface, class {
             ? this.replyQuotePreview({ text: edit.originalText })
             : this.replyQuotePreview(reply);
         wrap.hidden = false;
-        wrap.innerHTML = `<div class="composer-context-body">
+        wrap.innerHTML = `${this.uiIcon(edit ? 'pencil' : 'reply', 'composer-context-icon')}<div class="composer-context-body">
                 <span class="composer-context-title">${title}</span>
                 <span class="composer-context-text">${this.esc(preview)}</span>
             </div>
-            <button class="composer-context-close" type="button" data-composer-context-cancel aria-label="Отменить">✕</button>`;
+            <button class="composer-context-close" type="button" data-composer-context-cancel aria-label="Отменить">${this.uiIcon('close')}</button>`;
     }
 
     /**
@@ -251,7 +251,7 @@ ZaliMixin(ZaliInterface, class {
         };
         this.scheduleSaveStoredMessageCache(undefined, found.serverKey ? [['serverChats', found.serverKey]] : [['chats', found.peer]]);
         const shouldRender = found.serverKey
-            ? found.serverKey === this.currentServerChatKey()
+            ? (found.serverKey === this.currentServerChatKey() || !!this.spaceDiscussionShowsPosts?.(found.serverKey))
             : found.peer === this.S.current;
         if (shouldRender) this.scheduleRenderMessages();
         return true;
@@ -428,7 +428,7 @@ ZaliMixin(ZaliInterface, class {
         // there is nothing to do for an edit in a conversation the user is not
         // looking at — it is re-fetched when they open it.
         const isVisible = found.serverKey
-            ? found.serverKey === this.currentServerChatKey()
+            ? (found.serverKey === this.currentServerChatKey() || !!this.spaceDiscussionShowsPosts?.(found.serverKey))
             : found.peer === this.S.current;
         if (isVisible) {
             void this.syncActiveConversation({ force: true });

@@ -260,11 +260,13 @@ async fn profile_lists_recent_games_for_a_friend_only() {
     let eve = register_user(&app, "gameeve001", "correct horse battery staple").await;
     make_friends(&app, &alice, &bob).await;
 
+    let hades_since = chrono::Utc::now().timestamp_millis() - 30 * 60 * 1000;
     let mut alice_ws = connect_ws(&app, &alice).await;
     send(
         &mut alice_ws,
         serde_json::json!({ "type": "client_activity",
-            "activity": { "kind": "game", "name": "Hades", "source": "process", "id": "proc:hades" } }),
+            "activity": { "kind": "game", "name": "Hades", "source": "process", "id": "proc:hades",
+                "since": hades_since } }),
     )
     .await;
     tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
@@ -297,6 +299,11 @@ async fn profile_lists_recent_games_for_a_friend_only() {
     assert_eq!(games.len(), 1, "friend sees only the shared game: {:?}", games);
     assert_eq!(games[0]["name"], "Hades");
     assert!(games[0]["lastPlayed"].as_i64().unwrap_or(0) > 0);
+    // Сеанс для шкалы времени: одно начало и конец, начало — то, что прислал клиент.
+    let sessions = games[0]["sessions"].as_array().expect("sessions array");
+    assert_eq!(sessions.len(), 1, "one session: {:?}", sessions);
+    assert_eq!(sessions[0][0].as_i64(), Some(hades_since));
+    assert!(sessions[0][1].as_i64().unwrap() > hades_since + 30 * 60 * 1000);
 
     let as_self = fetch(&alice).await;
     assert_eq!(as_self["games"].as_array().map(|g| g.len()), Some(1));

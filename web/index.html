@@ -7,7 +7,10 @@
     <meta name="theme-color" content="#0B0D12">
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes">
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <!-- Не black-translucent: с ним iOS 26+ кладёт на верх страницы своё размытие, и CSS его
+         не убирает. При default страница начинается под статус-баром, а цвет ему даёт
+         .ios-status-tint. Значение iOS запоминает при добавлении на экран «Домой». -->
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
     <!-- Фреймы приложения — только свои (srcdoc, blob:, data:). Политика
          родителя применяется и к навигации дочерних фреймов: аддон в песочнице
          не может «уйти» своим фреймом на внешний адрес, унося данные в URL.
@@ -43,10 +46,12 @@
     <link rel="manifest" href="manifest.json">
     <link rel="icon" href="icon.svg" type="image/svg+xml">
     <link rel="apple-touch-icon" href="apple-touch-icon.png">
-    <link rel="stylesheet" href="style.css?v=20261222-motion1">
+    <link rel="stylesheet" href="style.css?v=20261222-iostint3">
     <title>ZaliMessenger</title>
 </head>
 <body data-design-mode="focus">
+    <!-- Цвет статус-бара в iOS-приложении с экрана «Домой» (style.css, .ios-status-tint). -->
+    <div class="ios-status-tint" aria-hidden="true"></div>
     <!-- Спрайт галочки (badges.js, .vbadge в style.css): плоская волнистая розетка и галочка, один раз на страницу.
          Цвета не здесь: заливку и галочку задаёт .vbadge--<уровень> через currentColor и --vb-on. -->
     <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
@@ -343,6 +348,9 @@
                         <!-- Server rail: avatars of the servers (renderServerRails, interface/server_rail.js).
                              The selected server's channels are the sidebar list. -->
                         <div class="server-rail server-rail--header" id="serverRail" hidden><div class="server-rail-track"></div></div>
+                        <button class="server-settings-btn chat-call-btn" id="spaceDiscussionBtn" type="button" title="Обсуждение" aria-label="Обсуждение" aria-pressed="false" hidden>
+                                <svg class="ui-icon ui-icon-discussion" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M15 4H6a2.5 2.5 0 0 0-2.5 2.5v5A2.5 2.5 0 0 0 6 14v3l3.6-3H15a2.5 2.5 0 0 0 2.500-2.500v-5A2.5 2.5 0 0 0 15 4Z"/><path d="M20.500 10v5.500A2.500 2.500 0 0 1 18 18v2.500L15 18h-4"/></svg>
+                        </button>
                         <button class="server-settings-btn chat-call-btn" id="serverMenuBtn" type="button" title="Управление сервером" aria-label="Управление сервером: казна, настройки, участники" aria-haspopup="menu" hidden>
                                 <svg class="ui-icon ui-icon-more" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><circle cx="5.5" cy="12" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="18.5" cy="12" r="1.9"/></svg>
                             </button>
@@ -359,9 +367,6 @@
                         <button class="msgs-jump-btn" id="msgsJumpBtn" type="button" tabindex="-1" title="К последним сообщениям" aria-label="К последним сообщениям">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m6 9.5 6 6 6-6"/></svg>
                         </button>
-                        <!-- Shown while replying to, or editing, a message. Contents are
-                             filled in by renderComposerContext() in interface.js. -->
-                        <div class="composer-context" id="composerContext" hidden></div>
                         <!-- Режим «в игре» у собеседника: сообщение придёт тихо или позже.
                              Наполняет renderComposerFocusNote() в game_focus.js. -->
                         <div class="composer-focus-note" id="composerFocusNote" hidden role="status"></div>
@@ -370,6 +375,9 @@
                         <div class="scam-warning" id="scamWarning" hidden role="alert"></div>
                         <div class="draft-attachments" id="draftAttachments"></div>
                         <div class="input-bar" id="inputBar">
+                            <!-- Ответ и правка — строкой ВНУТРИ облака поля ввода, на всю ширину
+                                 его сетки. Наполняет renderComposerContext() (message_edit.js). -->
+                            <div class="composer-context" id="composerContext" hidden></div>
                             <!-- Поле первым: все кнопки справа от него (2026-11-19). -->
                             <textarea id="msgInput" placeholder="Сообщение..." autocomplete="off" maxlength="4000" rows="1"></textarea>
                             <button class="attach-btn" id="attachBtn" type="button" title="Прикрепить файл" aria-label="Прикрепить файл">
@@ -2189,7 +2197,7 @@
         <button class="a2hs-banner-close" id="a2hsBannerClose" type="button" aria-label="Закрыть">&times;</button>
     </div>
 
-    <script src="app.js?v=20261222-motion1"></script>
+    <script src="app.js?v=20261222-tap1"></script>
 
 
 </body>

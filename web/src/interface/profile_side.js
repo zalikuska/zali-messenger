@@ -18,7 +18,7 @@
 //   полоса с кнопкой «закрыть» (подложки-обложки нет с 2026-12-17) →
 //   крупная аватарка → имя, логин (клик копирует), статус (играет / в сети) →
 //   действия (чужой: «Написать»; свой: «Редактировать») → факты (ник для тебя, «в Zali
-//   с …») → «О себе» → ссылки значками → недавние игры.
+//   с …») → «О себе» → ссылки значками → недавние игры (список или шкала — profile_games.js).
 //
 // Ссылки — только значком сайта, как вкладка в браузере. Значок отдаёт и кэширует
 // СЕРВЕР (server/src/favicons.rs): сайт может не открываться у зрителя, а сам клиент
@@ -217,7 +217,9 @@ ZaliMixin(ZaliInterface, class {
                 const res = await this.apiFetch(this.apiRoutes.gameArt(String(name).trim()), { timeoutMs: 25000 });
                 if (res.ok) {
                     const blob = await res.blob();
-                    entry = blob && blob.size ? { state: 'ok', url: URL.createObjectURL(blob) } : { state: 'none', until: Date.now() + 3600000 };
+                    entry = blob && blob.size
+                        ? { state: 'ok', url: URL.createObjectURL(blob), color: await this.gameArtColor(blob) }
+                        : { state: 'none', until: Date.now() + 3600000 };
                 } else if (res.status === 404) {
                     entry = { state: 'none', until: Date.now() + 3600000 };
                 } else {
@@ -332,7 +334,7 @@ ZaliMixin(ZaliInterface, class {
     profileSideDateLabel(raw) {
         const date = new Date(String(raw || ''));
         if (Number.isNaN(date.getTime())) return '';
-        return date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' }).replace(/\s*г\.$/, '');
+        return date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short', year: 'numeric' }).replace(/\s*г\.$/, '').replace('.', '');
     }
 
     /** «17 дней» — мета рядом с датой регистрации. */
@@ -388,7 +390,7 @@ ZaliMixin(ZaliInterface, class {
         const playing = this.gameActivityFor?.(login);
         let status = '';
         if (playing) status = `<div class="ps-status is-playing">${this.gameActivityLineHTML(login, { withDuration: true })}</div>`;
-        else if (presence) status = `<div class="ps-status"><span class="ps-dot ${this.esc(presence.state)}" aria-hidden="true"></span>${this.esc(this.presenceLabel(presence))}</div>`;
+        else if (presence) status = `<div class="ps-status"><span class="ps-dot ${this.esc(this.presenceStateClass(presence))}" aria-hidden="true"></span>${this.esc(this.presenceLabel(presence))}</div>`;
         const current = String(this.S.current || '').toLowerCase();
         const inThisChat = this.S.navMode !== 'servers' && current === login.toLowerCase();
         let actions = '';
@@ -474,19 +476,18 @@ ZaliMixin(ZaliInterface, class {
     renderProfileSideGames(state, data, login) {
         const games = Array.isArray(data?.games) ? data.games.filter(game => String(game?.name || '').trim()) : [];
         if (!games.length) return '';
-        const shown = state.gamesExpanded ? games : games.slice(0, ZaliInterface.PROFILE_SIDE_GAMES_SHOWN);
+        // Сеансы присылает только новый сервер; без них показывать нечего, кроме списка.
+        const scalable = games.some(game => Array.isArray(game.sessions));
+        if (scalable && this.profileGamesView() === 'scale') return this.renderGameScale(games, this.gameActivityFor?.(login));
+        const head = this.profileGamesHeadHTML(scalable ? 'list' : '');
         const now = this.gameActivityFor?.(login);
+        const sorted = this.profileGamesByRecency(games, now);
+        const shown = state.gamesExpanded ? sorted : sorted.slice(0, ZaliInterface.PROFILE_SIDE_GAMES_SHOWN);
         const rows = shown.map(game => {
             const live = !!now && String(now.name || '').toLowerCase() === String(game.name).toLowerCase();
             const meta = [this.profileSideGameWhen(game.lastPlayed), this.profileSideGameTime(game.seconds)].filter(Boolean).join(' · ');
-            const letter = (Array.from(String(game.name).trim())[0] || '?').toUpperCase();
-            this.requestGameArt(game.name);
-            const art = this.gameArtMap().get(String(game.name).trim().toLowerCase());
-            const face = art?.state === 'ok'
-                ? `<span class="ps-tile ps-tile-art"><img src="${this.esc(art.url)}" alt="" draggable="false"></span>`
-                : `<span class="ps-tile ps-tile-letter">${this.esc(letter)}</span>`;
             return `<div class="ps-game">
-                ${face}
+                ${this.profileGameTileHTML(game.name)}
                 <span class="ps-row-body"><span class="ps-value">${this.esc(game.name)}</span><span class="ps-meta-line">${this.esc(meta)}</span></span>
                 ${live ? '<span class="ps-live">сейчас</span>' : ''}
             </div>`;
@@ -494,7 +495,7 @@ ZaliMixin(ZaliInterface, class {
         const more = games.length > ZaliInterface.PROFILE_SIDE_GAMES_SHOWN
             ? `<button class="ps-link-btn" type="button" data-ps-action="games-toggle">${state.gamesExpanded ? 'Свернуть' : `Ещё ${games.length - ZaliInterface.PROFILE_SIDE_GAMES_SHOWN}`}</button>`
             : '';
-        return `<section class="ps-card"><h3 class="ps-title">Недавно играл</h3><div class="ps-games">${rows}</div>${more}</section>`;
+        return `<section class="ps-card">${head}<div class="ps-games">${rows}</div>${more}</section>`;
     }
 
     renderProfileSideEditor(state) {
@@ -532,10 +533,11 @@ ZaliMixin(ZaliInterface, class {
                 + (state.editing
                     ? this.renderProfileSideEditor(state)
                     : this.renderProfileSideAbout(state, data) + this.renderProfileSideLinks(data))
-                + this.renderProfileSideGames(state, data, login)
                 + (isSelf && !state.editing && !hasAbout && !hasLinks
                     ? '<p class="ps-empty">Здесь пока пусто. Нажми «Редактировать» — добавь описание и ссылки.</p>'
-                    : '');
+                    : '')
+                // Последней: шкала времени прилипает к низу колонки.
+                + this.renderProfileSideGames(state, data, login);
         }
         const footer = state.editing
             ? `<div class="ps-footer">
@@ -557,6 +559,7 @@ ZaliMixin(ZaliInterface, class {
                 host.innerHTML = '';
                 host.classList.remove('is-entering');
             }
+            this.syncGameTip();
             document.body.classList.remove('profile-side-open');
             return;
         }
@@ -578,6 +581,7 @@ ZaliMixin(ZaliInterface, class {
             setTimeout(() => host.classList.remove('is-entering'), 260);
         }
         this.setHTMLIfChanged(host, this.renderProfileSideBody(state));
+        this.syncGameTip();
         document.body.classList.add('profile-side-open');
         const nextScroller = host.querySelector('.ps-scroll');
         if (nextScroller && scrollTop) nextScroller.scrollTop = scrollTop;
@@ -598,6 +602,7 @@ ZaliMixin(ZaliInterface, class {
     bindProfileSideEvents(host) {
         if (host._psBound) return;
         host._psBound = true;
+        this.bindGameScaleEvents(host);
         host.addEventListener('click', (event) => {
             const button = event.target.closest('[data-ps-action]');
             if (!button || !host.contains(button)) return;
@@ -661,6 +666,9 @@ ZaliMixin(ZaliInterface, class {
             case 'safety': void this.showSafetyNumberDialog?.(state.username); break;
             case 'about-toggle': this.setProfileSideState({ aboutExpanded: !state.aboutExpanded }); break;
             case 'games-toggle': this.setProfileSideState({ gamesExpanded: !state.gamesExpanded }); break;
+            case 'games-view': this.setProfileGamesView(element?.getAttribute('data-ps-view')); break;
+            case 'games-cut': this.toggleProfileGamesCut(); break;
+            case 'games-zoom': this.zoomProfileGames(Number(element?.getAttribute('data-ps-zoom'))); break;
             case 'write': {
                 // Тот же путь, что у ссылки на профиль: режим «ЛС», контакт, диалог.
                 const name = state.username;

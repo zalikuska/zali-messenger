@@ -18,11 +18,15 @@ ZaliMixin(ZaliInterface, class {
         return this.S.presence;
     }
 
-    /** {state: 'on'|'idle', phase, idleMinutes} или null — не в сети / неизвестно. */
+    /**
+     * {state: 'on'|'idle', phase, idleMinutes, phone} или null — не в сети / неизвестно.
+     * `phone` — человек сейчас с телефона (server/src/presence.rs, `on_phone`).
+     */
     presenceFor(username) {
         const name = String(username || '').trim();
         if (!name) return null;
         let idleMinutes;
+        let phone = false;
         if (name === (this.myName?.() || '')) {
             // Своя строка (участники сервера) — то же, что точка на своей аватарке.
             if (this.S.wsOn !== true) return null;
@@ -32,9 +36,11 @@ ZaliMixin(ZaliInterface, class {
             // Не в сети — запись несёт только `lastSeen` (см. lastSeenFor).
             if (!entry || entry.lastSeen !== undefined) return null;
             idleMinutes = Math.max(0, Number(entry.idleMinutes) || 0);
+            phone = entry.phone === true;
         }
         const phase = ZaliInterface.ME_MOON_PHASES.filter(minutes => idleMinutes >= minutes).length;
-        return { state: phase > 0 ? 'idle' : 'on', phase, idleMinutes };
+        // У неактивного остаётся луна: «с телефона» говорит о том, кто сейчас на связи.
+        return { state: phase > 0 ? 'idle' : 'on', phase, idleMinutes, phone: phone && phase === 0 };
     }
 
     /** Unix-секунды последнего визита не-онлайн собеседника или null. */
@@ -57,14 +63,20 @@ ZaliMixin(ZaliInterface, class {
 
     presenceLabel(presence) {
         if (!presence) return '';
-        return presence.state === 'idle' ? `неактивен ${this.formatMeIdle(presence.idleMinutes)}` : 'в сети';
+        if (presence.state === 'idle') return `неактивен ${this.formatMeIdle(presence.idleMinutes)}`;
+        return presence.phone ? 'в сети с телефона' : 'в сети';
+    }
+
+    /** Классы точки: состояние и, для телефона, его форма. */
+    presenceStateClass(presence) {
+        return presence.phone ? `${presence.state} phone` : presence.state;
     }
 
     presenceDotHTML(username) {
         const presence = this.presenceFor(username);
         if (!presence) return '';
         const phase = presence.state === 'idle' ? ` data-phase="${this.esc(String(presence.phase))}"` : '';
-        return `<span class="presence-dot ${this.esc(presence.state)}"${phase} aria-hidden="true"></span>`;
+        return `<span class="presence-dot ${this.esc(this.presenceStateClass(presence))}"${phase} aria-hidden="true"></span>`;
     }
 
     /**
@@ -97,7 +109,7 @@ ZaliMixin(ZaliInterface, class {
                 dot.setAttribute('aria-hidden', 'true');
                 slot.appendChild(dot);
             }
-            const cls = `presence-dot ${presence.state}`;
+            const cls = `presence-dot ${this.presenceStateClass(presence)}`;
             if (dot.className !== cls) dot.className = cls;
             const phase = presence.state === 'idle' ? String(presence.phase) : '';
             if ((dot.dataset.phase || '') !== phase) {
@@ -139,7 +151,7 @@ ZaliMixin(ZaliInterface, class {
             const next = {};
             for (const [name, raw] of Object.entries(users)) {
                 if (!name || name === me) continue;
-                next[name] = { idleMinutes: Math.max(0, Number(raw?.idleMinutes) || 0) };
+                next[name] = { idleMinutes: Math.max(0, Number(raw?.idleMinutes) || 0), phone: raw?.phone === true };
             }
             const lastSeen = data?.lastSeen && typeof data.lastSeen === 'object' ? data.lastSeen : {};
             for (const [name, at] of Object.entries(lastSeen)) {
@@ -162,7 +174,7 @@ ZaliMixin(ZaliInterface, class {
         const name = String(payload?.username || '').trim();
         if (!name || name === (this.myName?.() || '')) return;
         const next = { ...this.presenceMap() };
-        if (payload.online === true) next[name] = { idleMinutes: Math.max(0, Number(payload.idleMinutes) || 0) };
+        if (payload.online === true) next[name] = { idleMinutes: Math.max(0, Number(payload.idleMinutes) || 0), phone: payload.phone === true };
         else if (Number(payload.lastSeen) > 0) next[name] = { lastSeen: Number(payload.lastSeen) };
         else delete next[name];
         this.setPresenceMap(next);
@@ -172,7 +184,7 @@ ZaliMixin(ZaliInterface, class {
     setPresenceMap(next) {
         // Минуты простоя и время визита видны в подписи шапки, поэтому входят в ключ.
         const key = (map) => Object.keys(map).sort()
-            .map(name => `${name}:${Number(map[name]?.idleMinutes) || 0}:${Number(map[name]?.lastSeen) || 0}`)
+            .map(name => `${name}:${Number(map[name]?.idleMinutes) || 0}:${Number(map[name]?.lastSeen) || 0}:${map[name]?.phone ? 1 : 0}`)
             .join('|');
         const before = key(this.presenceMap());
         this.S.presence = next;
@@ -239,7 +251,7 @@ ZaliMixin(ZaliInterface, class {
         if (!slot || !dot) return;
         const peer = this.S.navMode !== 'servers' ? String(this.S.current || '') : '';
         const presence = peer ? this.presenceFor(peer) : null;
-        const cls = 'presence-dot' + (presence ? ` ${presence.state}` : '');
+        const cls = 'presence-dot' + (presence ? ` ${this.presenceStateClass(presence)}` : '');
         if (dot.className !== cls) dot.className = cls;
         if (dot.hidden === !!presence) dot.hidden = !presence;
         const phase = presence?.state === 'idle' ? String(presence.phase) : '';

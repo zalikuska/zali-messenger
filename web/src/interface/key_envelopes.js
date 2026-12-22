@@ -959,23 +959,17 @@ ZaliMixin(ZaliInterface, class {
         // дальше «Играет в …» (game_activity.js), иначе «в сети» / «неактивен 20 мин» /
         // «был(а) N ч назад» (presence.js).
         this.updateChatHeaderPresence?.();
-        // Ключ аккаунта собеседника сменился без подписи прежним — это важнее
-        // «в сети»: до подтверждения ключи переписки ему не уходят.
-        if (peer) {
-            this.bindAccountKeyNoticeEvents?.();
-            this.checkPeerAccountKey?.(peer);
-        }
-        const keyNotice = peer ? (this.accountKeyHeaderNoticeHTML?.(peer) || '') : '';
+        if (peer) this.checkPeerAccountKey?.(peer);
         // Ключ личной переписки не вычислить — сказать почему: «обновите приложение»
         // у собеседника понятнее, чем «ключ не задан».
         const dmBlock = !key && peer ? this.dmKeyBlockFor?.(peer) : '';
         chatHdrSub.innerHTML = key
-            ? (peer ? (keyNotice || this.typingHeaderHTML(peer) || this.gameActivityLineHTML(peer) || this.chatHeaderPresenceHTML(peer)) : '')
-            : (keyNotice || (dmBlock
+            ? (peer ? (this.typingHeaderHTML(peer) || this.gameActivityLineHTML(peer) || this.chatHeaderPresenceHTML(peer)) : '')
+            : (dmBlock
                 ? `<span class="chat-hdr-key is-missing dm-key-block">${this.esc(this.dmKeyBlockText(dmBlock, peer))}</span>`
                 : (peer && this.isDmScope?.(this.conversationScopeKey(peer))
                     ? `<span class="chat-hdr-key">Вычисляем ключ переписки…</span>`
-                    : `<span class="chat-hdr-key is-missing">Ключ не задан: сообщения не расшифруются</span>`)));
+                    : `<span class="chat-hdr-key is-missing">Ключ не задан: сообщения не расшифруются</span>`));
     }
 
 });

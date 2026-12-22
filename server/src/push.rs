@@ -99,6 +99,8 @@ pub(crate) struct ConnectionPresence {
     /// (`client_view`): `dm:<собеседник>` или `<сервер>:<канал>` — то же, что `tag`
     /// уведомления без `zali:`. По ней не звенит ни одно устройство (device_activity.rs).
     pub(crate) viewing: Option<String>,
+    /// Соединение с телефона — по `User-Agent` апгрейда (presence.rs, `is_phone_client`).
+    pub(crate) phone: bool,
 }
 
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
@@ -115,6 +117,7 @@ pub(crate) fn register_connection_presence(state: &AppState, username: &str) -> 
             activity: None,
             activity_pending: None,
             viewing: None,
+            phone: false,
         },
     );
     id

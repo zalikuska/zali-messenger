@@ -249,13 +249,9 @@ console.log('\n== закрепление ключа аккаунта ==');
     backend.accountKeys.get('bob').push({ version: payload.publicKey.version, publicKey: payload.publicKey });
     alice.api.invalidateAccountKeysCache('bob');
     const changed = await alice.api.accountKeysOf('bob');
-    record('ключ без подписи прежним — статус «сменился»', changed.status === 'changed');
-    record('предупреждение в журнале и в состоянии интерфейса',
-        alice.logs.some(l => /сменился без подписи/.test(l.msg)) && !!alice.api.S.accountKeyChanged?.bob);
-    const route = await alice.api.accountEnvelopeRoute('bob', [...backend.user('bob').devices.values()]);
-    record('пока не подтверждено, конверт аккаунту не уходит', route.account === null && route.status === 'changed');
-    const confirmed = await alice.api.confirmAccountKeyChange('bob');
-    record('после подтверждения человеком ключ принят', confirmed.status === 'ok' && !alice.api.S.accountKeyChanged?.bob);
+    record('ключ без подписи прежним принимается без подтверждения',
+        changed.status === 'ok' && changed.pin.sig === changed.current.publicKey.sig && changed.pin.verified === false);
+    record('смена остаётся в журнале', alice.logs.some(l => /сменился без подписи/.test(l.msg)));
 
     // Сервер перестал показывать ключ, который уже закреплён.
     const carolBackend = new SimBackend();

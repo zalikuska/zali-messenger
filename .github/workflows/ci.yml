@@ -85,6 +85,7 @@ jobs:
         run: |
           node scripts/activity_doctor/check_activity.mjs
           node scripts/activity_doctor/check_focus.mjs
+          node scripts/activity_doctor/check_game_scale.mjs
 
       - name: voice-doctor
         if: ${{ !cancelled() }}
@@ -94,14 +95,7 @@ jobs:
           node scripts/voice_doctor/check_negotiation.mjs
           node scripts/voice_doctor/check_call_records.mjs
           node scripts/voice_doctor/check_shared_browser.mjs
-
-      # Падает уже на чистом HEAD (14 проверок «отдать bob»/«забрать управление»),
-      # ещё до появления CI. Не блокируем остальное, но шаг остаётся красным в логе.
-      # Починить проверку или код и убрать continue-on-error.
-      - name: voice-doctor (remote control — known failing)
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        run: node scripts/voice_doctor/check_remote_control.mjs
+          node scripts/voice_doctor/check_remote_control.mjs
 
   # Интеграционные тесты сервера (tests/*.rs в корне репо, подключены [[test]] в
   # server/Cargo.toml) и unit-тесты крейта; заодно серверная часть activity-doctor.

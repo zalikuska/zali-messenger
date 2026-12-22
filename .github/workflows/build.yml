@@ -236,6 +236,7 @@ jobs:
   # build_site_dist.py одним tar.gz — его выкладывает deploy.yml (`deploy.py auto`).
   web:
     name: Web (WASM)
+    needs: windows-installer   # установщик уезжает на сайт вместе с деревом
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -273,12 +274,17 @@ jobs:
             test -s "$f" || { echo "::error::нет $f"; exit 1; }
           done
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ZaliMessengerOnlineSetup.exe
+          path: dist/installer
+
       # Порядок и владельцы в архиве — фиксированные: приёмник на VPS всё равно
       # ставит www-data и права сам, а одинаковое содержимое даёт одинаковый sha.
       - name: Package site
         id: pkg
         run: |
-          python3 scripts/build_site_dist.py
+          python3 scripts/build_site_dist.py --windows-installer dist/installer/ZaliMessengerOnlineSetup.exe
           VER=$(sed -n 's/^APP_VERSION="\(.*\)"/\1/p' scripts/build_app.sh)
           FILE="zali-site-$VER.tar.gz"
           tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='2000-01-01 00:00Z' \

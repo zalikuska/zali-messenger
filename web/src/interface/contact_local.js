@@ -187,7 +187,7 @@ ZaliMixin(ZaliInterface, class {
         overlay.addEventListener('click', (e) => { if (e.target === overlay) finish(false); });
         document.addEventListener('keydown', onKey, true);
         host.appendChild(overlay);
-        input.focus();
         input.select();
+        this.focusSheetField(input);
     }
 });

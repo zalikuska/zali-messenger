@@ -133,6 +133,8 @@ ZaliMixin(ZaliInterface, class {
         // Отпущенный свайп: экран уже едет за пальцем, разгон с места его бы притормозил.
         const fromDrag = this._mobileNavProgress > 0 && this._mobileNavProgress < 1;
         this._mobileNavProgress = clamped;
+        // Хаб и другие экраны тоже ставят 1 — там чат остаётся на полке.
+        if (clamped > 0 && document.getElementById('viewChat')?.classList?.contains('active')) this.mobileUnshelveChat?.();
         // Лента, отложенная, пока чат был за краем (см. _renderMessagesNow), — до того,
         // как он покажется хоть на пиксель.
         // Уже нарисована под пальцем или заказана на ближайший кадр (въезд её дождётся) — второй раз не рисовать.
@@ -752,7 +754,8 @@ ZaliMixin(ZaliInterface, class {
         if (!sidebarEl || sidebarEl.__mobileForwardSwipeBound) return;
         sidebarEl.__mobileForwardSwipeBound = true;
 
-        const DRAG_ACTIVATE = 8;
+        // Ближе — это ещё касание строки (bindRowTap): сползший палец открывал бы последний чат вместо нажатого.
+        const DRAG_ACTIVATE = ZaliInterface.TAP_DRIFT;
         let tracking = false;
         let dragging = false;
         let startX = 0;
@@ -810,7 +813,7 @@ ZaliMixin(ZaliInterface, class {
                 if (lastT && now > lastT) velocity = (dx - lastDx) / (now - lastT); // px/ms
                 lastT = now;
                 lastDx = dx;
-                const progress = Math.max(0, Math.min(1, -dx / viewportWidth));
+                const progress = Math.max(0, Math.min(1, (-dx - DRAG_ACTIVATE) / viewportWidth));
                 this.setMobileNavProgress(progress, { animate: false });
             }
         // Пассивный, как и жест чата: вертикаль списка диалогов — у компоновщика
@@ -845,6 +848,24 @@ ZaliMixin(ZaliInterface, class {
         }, true);
     }
 
+    /**
+     * Фокус в поле только что открытого листа. На Android — когда лист почти доехал: клавиатура меняет высоту
+     * страницы, и всё нарисованное рисуется заново прямо под едущим листом. На iOS — сразу: вне обработчика
+     * касания Safari клавиатуру не покажет.
+     */
+    focusSheetField(field) {
+        if (!field) return;
+        // Клавиатура уже открыта (окно поверх набора) — ждать нечего.
+        if (this._kbdOpen || !this.isMobileLayout?.() || !/Android/i.test(navigator.userAgent)) { field.focus(); return; }
+        setTimeout(() => {
+            if (!field.isConnected || !field.getClientRects().length) return;
+            // Человек уже нажал другое поле этого листа — не отбирать фокус.
+            const now = document.activeElement;
+            if (now && now !== field && now.matches('input, textarea, select') && field.closest('.coin-transfer-box')?.contains(now)) return;
+            field.focus({ preventScroll: true });
+        }, 320);
+    }
+
     // Экранная клавиатура: одна модель на все оболочки.
     //
     // Клавиатура приходит двумя разными способами, и раньше учитывался только
@@ -852,6 +873,8 @@ ZaliMixin(ZaliInterface, class {
     //  • Android-оболочка и Chrome с `interactive-widget=resizes-content` сжимают
     //    сам вьюпорт раскладки — `innerHeight` уменьшается, приложение (100vh)
     //    садится над клавиатурой само, `--kbd-inset` остаётся 0;
+    //    (оболочка — только на планшете; на телефоне она вьюпорт не трогает и сообщает высоту клавиатуры
+    //    сама, `window.__zaliKeyboard`: сжатый вебвью ~0,2 с показывал пустую полосу вместо низа экрана);
     //  • iOS (Safari, WKWebView, PWA) вьюпорт раскладки не трогает: клавиатура
     //    ложится ПОВЕРХ страницы, уменьшается только `visualViewport`. Всё, что
     //    прижато к низу (поле ввода, нижние листы, список), оказывалось под ней,
@@ -863,7 +886,8 @@ ZaliMixin(ZaliInterface, class {
     //    видимой части, и каждый экран, а не только чат, заканчивается над
     //    клавиатурой. В первом случае свойство не пишется вовсе: смена
     //    наследуемого свойства на <html> — пересчёт стилей всего документа, а
-    //    Android во время анимации клавиатуры меняет высоту на каждом кадре;
+    //    Chrome на Android меняет высоту и на промежуточных шагах клавиатуры
+    //    (наша оболочка — один раз, `imeAnimationTarget` в MainActivity.kt);
     //  • `--kbd-inset` — сколько раскладки закрыто клавиатурой (для
     //    `position: fixed`, которые от `.app` не зависят);
     //  • `body.kbd-open` — клавиатура на экране. По нему прячется док, снимается
@@ -885,6 +909,14 @@ ZaliMixin(ZaliInterface, class {
         let lastAppTop = '';
         let pinned = false;
         let idleGap = 0;
+        let fullFor = 0;
+        // Android-оболочка (MainActivity.kt): высота клавиатуры приходит от неё, вебвью не сжимается.
+        // null — оболочка молчит (браузер, планшет): работает прежний разбор по вьюпорту.
+        let nativeKbd = null;
+        let overlayField = false;
+        // Окна с собственным `--kbd-inset` в style.css (и список, который под клавиатурой не сжимается).
+        const KEYBOARD_OVERLAYS = '.sidebar, .coin-transfer-modal, .rules-dialog, .voice-picker-overlay, '
+            + '.avatar-crop-overlay, .server-overlay, .profile-overlay, .auth-overlay, .tr-overlay, .profile-side';
         // iOS (Safari, PWA с главного экрана, WKWebView): клавиатура лежит поверх страницы, и iOS
         // двигает документ к полю. Только там каркас прибивается к видимой области (см. apply).
         const iosLike = /iP(hone|ad|od)/.test(navigator.userAgent)
@@ -905,15 +937,16 @@ ZaliMixin(ZaliInterface, class {
             if (vv && Math.abs((vv.scale || 1) - 1) > 0.01) return;
 
             const layoutH = window.innerHeight || root.clientHeight || 0;
-            const visibleH = vv ? vv.height : layoutH;
             const mobile = this.isMobileLayout();
+            const native = nativeKbd !== null && mobile;
+            const visibleH = native ? layoutH - nativeKbd : (vv ? vv.height : layoutH);
             // Без `- vv.offsetTop`: iOS на фокусе прокручивает документ к полю
             // (offsetTop > 0), и вычитание давало «клавиатуры нет» ровно пока
             // страница уехала вверх — шапка за краем, поле под клавиатурой
             // (запись экрана 2026-11-30). Верх мы всё равно возвращаем scrollTo ниже.
-            const rawInset = mobile && vv
+            const rawInset = native ? nativeKbd : (mobile && vv
                 ? Math.max(0, Math.round(layoutH - vv.height))
-                : 0;
+                : 0);
 
             // Полная высота для этой ширины — наибольшая из виденных. Поворот
             // экрана меняет ширину и начинает отсчёт заново.
@@ -929,8 +962,9 @@ ZaliMixin(ZaliInterface, class {
             // открылась уже с клавиатурой, «наибольшая виденная высота» сама мала и
             // `covered` врёт; `idleGap` (без клавиатуры, ≤ KEYBOARD_MIN) это не ломает.
             const shrunk = rawInset - idleGap;
-            const open = mobile && (covered > KEYBOARD_MIN || shrunk > KEYBOARD_MIN)
-                && isTextEntry(document.activeElement);
+            // Оболочка знает о клавиатуре точно — фокус не проверяем: поле может быть внутри аддона (iframe).
+            const open = native ? nativeKbd > KEYBOARD_MIN
+                : mobile && (covered > KEYBOARD_MIN || shrunk > KEYBOARD_MIN) && isTextEntry(document.activeElement);
             // Разница layout/visual viewport БЕЗ клавиатуры — не клавиатура. На iOS в
             // PWA с главного экрана `visualViewport.height` бывает короче `innerHeight`
             // на ~60 pt постоянно (баг-репорты 2026-11-27: поле ввода обрезано на этой
@@ -938,8 +972,18 @@ ZaliMixin(ZaliInterface, class {
             // разница считалась клавиатурой: `.app` ужимался до 791 pt навсегда, а
             // `--kbd-inset` поднимал список. Теперь вставка считается, только когда
             // клавиатура действительно открыта, и за вычетом этого «холостого» зазора.
-            if (!open && rawInset <= KEYBOARD_MIN) idleGap = rawInset;
+            if (!native && !open && rawInset <= KEYBOARD_MIN) idleGap = rawInset;
             const inset = open ? Math.max(0, rawInset - idleGap) : 0;
+            // Полная высота экрана — спрятанным вкладкам (style.css, `--m-full-h`): страница сжимается под
+            // клавиатуру, а их раскладка остаётся прежней. Пишется один раз на наибольшую высоту: запись на
+            // <html> — пересчёт стилей всего документа, а клавиатура проходит и промежуточные высоты.
+            if (mobile && covered === 0 && baselineHeight !== fullFor && root.classList.contains('is-android-shell')) {
+                const h = document.querySelector('.main')?.getBoundingClientRect().height || 0;
+                if (h > 0) {
+                    fullFor = baselineHeight;
+                    root.style.setProperty('--m-full-h', `${h}px`);
+                }
+            }
 
             const insetValue = `${inset}px`;
             if (insetValue !== lastInset) {
@@ -952,7 +996,13 @@ ZaliMixin(ZaliInterface, class {
             // каждого такого сдвига (запись экрана 2026-12-04). Android и Chrome сжимают вьюпорт
             // сами, и их путь не меняется.
             const pin = open && iosLike && !!vv;
-            const appH = (inset > 0 || pin) ? `${Math.round(visibleH)}px` : '';
+            // Оболочка Android: поле в окне или в списке поднимает само окно (`--kbd-inset`), а экран под ним
+            // остаётся как есть — иначе он сжимался и рисовался заново при каждом открытии и закрытии.
+            const field = document.activeElement;
+            // Решает только само поле: окно закрылось, фокус вернулся на кнопку, а клавиатура ещё уезжает —
+            // прежнее решение в силе.
+            if (native && (isTextEntry(field) || field?.tagName === 'IFRAME')) overlayField = !!field.closest(KEYBOARD_OVERLAYS);
+            const appH = ((inset > 0 && !(native && overlayField)) || pin) ? `${Math.round(visibleH)}px` : '';
             if (appH !== lastAppH) {
                 lastAppH = appH;
                 if (appH) root.style.setProperty('--app-h', appH);
@@ -986,12 +1036,28 @@ ZaliMixin(ZaliInterface, class {
                 this._kbdOpen = open;
                 body.classList.toggle('kbd-open', open);
                 if (open) this.revealFocusedField();
+                // Размер окна не меняется — то, что раньше делали обработчики resize.
+                if (native) {
+                    this.hideUserSuggest?.();
+                    // В кадре, а не здесь: читает прокрутку, а стили только что изменены.
+                    requestAnimationFrame(() => this.repinMessagesAfterViewportChange?.());
+                }
             }
         };
         const schedule = () => {
             if (raf) return;
             raf = requestAnimationFrame(apply);
         };
+        // Синхронно и до записи `--m-safe-bottom` (та же задача оболочки): сначала чтение размеров, потом все
+        // записи — стили считаются один раз.
+        window.__zaliKeyboard = (px) => {
+            const value = Number.isFinite(px) && px >= 0 ? Math.round(px) : null;
+            window.__zaliKeyboardInset = value;
+            if (value === nativeKbd) return;
+            nativeKbd = value;
+            apply();
+        };
+        if (Number.isFinite(window.__zaliKeyboardInset)) nativeKbd = window.__zaliKeyboardInset;
 
         if (vv) {
             vv.addEventListener('resize', schedule);
@@ -1137,8 +1203,8 @@ ZaliMixin(ZaliInterface, class {
         // 4. Открытый чат → список диалогов.
         if (!document.body?.classList.contains('mobile-sidebar-open')
             && this.currentMobileNavProgress() >= 0.5) {
-            // Ветка комментариев — шаг внутри канала: сначала к постам.
-            if (this.activeSpaceThread?.()) { this.closeSpaceThread(); return true; }
+            // Ветка комментариев и обсуждение — шаг внутри канала: сначала назад в нём.
+            if (this.stepBackInSpace?.()) return true;
             this.openChatView({ showList: true });
             return true;
         }
@@ -1173,7 +1239,8 @@ ZaliMixin(ZaliInterface, class {
             const rect = el.getBoundingClientRect();
             const box = scroller.getBoundingClientRect();
             const visibleBottom = Math.min(box.bottom,
-                window.visualViewport ? window.visualViewport.height : window.innerHeight);
+                (window.visualViewport ? window.visualViewport.height : window.innerHeight)
+                    - (window.__zaliKeyboardInset || 0));
             const margin = 16;
             if (rect.bottom > visibleBottom - margin) {
                 scroller.scrollTop += rect.bottom - (visibleBottom - margin);
@@ -1220,6 +1287,7 @@ ZaliMixin(ZaliInterface, class {
         if (contactsEl) {
             this.bindPressedState();
             this.bindPressPrerender(contactsEl);
+            this.bindRowTap(contactsEl);
             this.bindMobileLongPress(contactsEl, '.contact, .sidebar-channel[data-channel-id]', (row, x, y) => {
                 if (row.classList.contains('sidebar-channel')) {
                     if (row.getAttribute('data-channel-kind') === 'voice') return;
@@ -1324,6 +1392,7 @@ ZaliMixin(ZaliInterface, class {
             y = e.touches[0].clientY;
             stop = this.whilePressed(() => {
                 stop = null;
+                this.mobileUnshelveChat?.();
                 this.prerenderChat({ peer: row.dataset.name || '', channelId: row.dataset.channelId || '' });
             }, SETTLE_MS);
         }, { passive: true });
@@ -1333,6 +1402,75 @@ ZaliMixin(ZaliInterface, class {
         }, { passive: true });
         container.addEventListener('touchend', cancel, { passive: true });
         container.addEventListener('touchcancel', cancel, { passive: true });
+    }
+
+    /**
+     * Касание строки чата распознаём сами: щелчок браузера терялся, и чат открывался со второго раза.
+     *
+     * Chromium не присылает click, если палец сполз больше чем на 8 px (вбок список не едет, и строка просто
+     * сжималась без ответа) и если касание пришлось на докатывающийся список — даже почти стоящий: 18 из 18
+     * таких касаний пропали (V2036, 2026-12-22). Прокруткой по-прежнему считается сдвинувшийся список,
+     * быстрое движение и остановка летящего списка; свайп к чату начинается там, где кончается TAP_DRIFT.
+     */
+    bindRowTap(container) {
+        if (!container || container.__rowTapBound) return;
+        container.__rowTapBound = true;
+        const ROWS = '.contact[data-name], .contact[data-space-id], .sidebar-channel[data-channel-id]:not([data-channel-kind="voice"])';
+        const MAX_MS = 800;
+        const COAST_PX = 25; // столько за COAST_MS — список на глаз уже стоит
+        const COAST_MS = 100;
+        let trail = []; // последние положения прокрутки: [время, scrollTop]
+        let tap = null;
+        container.addEventListener('scroll', () => {
+            const now = performance.now();
+            trail = trail.filter(([at]) => now - at < COAST_MS);
+            trail.push([now, container.scrollTop]);
+        }, { passive: true });
+        const move = (e) => {
+            const t = e.touches[0];
+            if (!tap || !t) return;
+            tap.dx = Math.max(tap.dx, Math.abs(t.clientX - tap.x));
+            tap.dy = Math.max(tap.dy, Math.abs(t.clientY - tap.y));
+        };
+        const end = (e) => {
+            const was = tap;
+            tap = null;
+            if (!was || e.touches.length || !this.isMobileLayout()) return;
+            const ms = performance.now() - was.at;
+            if (ms > MAX_MS || (this._longPressAt || 0) >= was.at) return;
+            if (was.dx >= ZaliInterface.TAP_DRIFT || was.dy > 12) return;
+            if (was.dy > 8 && was.dy / ms > 0.25) return; // короткий бросок списка
+            if (Math.abs(container.scrollTop - was.top) > (was.coast ? 12 : 4)) return;
+            // Строку за это время могли перерисовать — нажата та же запись, а не тот же узел.
+            const target = was.target.isConnected ? was.target
+                : [...container.querySelectorAll(ROWS)].find((row) => this.rowTapKey(row) === was.key);
+            if (!target) return;
+            if (e.cancelable) e.preventDefault(); // свой click браузера был бы вторым
+            const focused = document.activeElement;
+            if (focused && focused !== document.body && focused.matches('input, textarea')) focused.blur();
+            target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window, detail: 1, clientX: was.x, clientY: was.y }));
+        };
+        container.addEventListener('touchstart', (e) => {
+            tap = null;
+            // Новое касание — новое намерение: щелчок после прошлого свайпа уже не придёт.
+            this._suppressNextSidebarClick = false;
+            const t = e.touches[0];
+            const row = e.target?.closest?.(ROWS);
+            if (!row || !t || e.touches.length !== 1 || !this.isMobileLayout() || e.target.closest('button, a, input')) return;
+            const now = performance.now();
+            const recent = trail.filter(([at]) => now - at < COAST_MS);
+            const coast = recent.length ? Math.abs(container.scrollTop - recent[0][1]) : 0;
+            if (coast > COAST_PX) return; // летящий список касание только останавливает
+            tap = { target: e.target, key: this.rowTapKey(row), x: t.clientX, y: t.clientY, dx: 0, dy: 0, at: now, top: container.scrollTop, coast: recent.length > 0 };
+            // На самом узле: у снятого со страницы touchend до контейнера не всплывает.
+            e.target.addEventListener('touchend', end, { once: true });
+        }, { passive: true });
+        container.addEventListener('touchmove', move, { passive: true });
+    }
+
+    rowTapKey(row) {
+        const d = row?.dataset || {};
+        return d.channelId ? `c:${d.channelId}` : d.spaceId ? `s:${d.spaceId}` : `n:${d.name || ''}`;
     }
 
     /**
@@ -1384,6 +1522,7 @@ ZaliMixin(ZaliInterface, class {
             target.classList.add('press-hold');
             timer = setTimeout(() => {
                 fired = true;
+                this._longPressAt = performance.now();
                 onLongPress(target, startX, startY);
                 if (navigator.vibrate) { try { navigator.vibrate(12); } catch (err) { /* no haptics */ } }
                 cancelPress();
@@ -1429,6 +1568,7 @@ ZaliMixin(ZaliInterface, class {
             if (sidebar) sidebar.style.transform = '';
             const viewChat = document.getElementById('viewChat');
             if (viewChat) viewChat.style.transform = '';
+            this.mobileUnshelveChat?.();
             document.body?.classList.remove('mobile-list-visible', 'mobile-nav-instant', 'mobile-nav-dragging');
         }
 
@@ -1436,6 +1576,8 @@ ZaliMixin(ZaliInterface, class {
         if (dock) {
             dock.classList.toggle('visible', isMobile);
         }
+        // Чат открыт любым путём — снять с полки: иначе «назад» увёз бы его рывком (mobileShelveChat).
+        if (isMobile && this.mobilePagerOnChatScreen?.()) this.mobileUnshelveChat?.();
 
         if (isMobile) {
             this.syncNativeMobileNav();
@@ -1660,3 +1802,6 @@ ZaliMixin(ZaliInterface, class {
         this.syncSidebarPanel?.();
     }
 });
+
+// Сколько px палец может сползти вбок и всё ещё нажимать (bindRowTap); дальше — свайп к чату.
+ZaliInterface.TAP_DRIFT = 16;

@@ -14,7 +14,16 @@ APP_BUNDLE="$PROJECT_ROOT/$APP_NAME.app"
 # MAJOR.MINOR{a|b|r}BUILD (r > b > a, see compareVersions in interface.js);
 # unlike apps/windows/Cargo.toml, CFBundleShortVersionString isn't SemVer-locked
 # so this can hold the display version directly.
-APP_VERSION="0.2b126"
+APP_VERSION="0.2b127"
+
+# CFBundleVersion — растущий номер сборки (формула versionCode Android: 0.2b126 → 2126).
+# Без него macOS считала все сборки одной версией «0.2» и держала в уведомлениях
+# закешированную стандартную иконку с тех времён, когда своей в бандле ещё не было.
+if [[ ! "$APP_VERSION" =~ ^([0-9]+)\.([0-9]+)[abr]([0-9]+)$ ]]; then
+    echo "❌ APP_VERSION=$APP_VERSION не по схеме MAJOR.MINOR{a|b|r}BUILD"
+    exit 1
+fi
+BUILD_NUMBER=$((10#${BASH_REMATCH[1]} * 10000 + 10#${BASH_REMATCH[2]} * 1000 + 10#${BASH_REMATCH[3]}))
 
 TURN_CONF="/opt/homebrew/etc/turnserver.conf"
 
@@ -141,6 +150,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
     <string>$APP_VERSION</string>
+    <key>CFBundleVersion</key>
+    <string>$BUILD_NUMBER</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

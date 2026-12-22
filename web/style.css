@@ -1458,14 +1458,16 @@ body.is-mobile-layout .view.active {
 }
 
 /* Постоянные экраны (телефон). Хаб и ZaliCoin не гасятся display:none, а стоят в раскладке
-   за нижним краем: слой остаётся растеризованным, и открытие — чистая композиция. С
+   сразу за правым краем: слой остаётся растеризованным, и открытие — чистая композиция. С
    display:none каждый тап по доку заново считал стили/раскладку экрана и растеризовал его
    на GPU одной задачей 30–60 мс (Adreno 610), то есть пропуск 2–4 кадров в начале
    перехода при свободном главном потоке (трасса 2026-12-19). .main обрезает по краю
-   (overflow:hidden), а aria-hidden (mobile_pager.js) убирает экран из скринридера. */
+   (overflow:hidden), а aria-hidden (mobile_pager.js) убирает экран из скринридера.
+   Именно сбоку, в шаге от экрана: дальше ~1100 px Chromium заранее не рисует, и стоявший на 115% высоты Хаб
+   приезжал пустым — растр шёл на въезде (2026-12-22). */
 body.is-mobile-layout:not([data-warm-screens="off"]) :is(#viewHub, #viewZaliCoin, #viewMap.is-warm):not(.active):not(.is-under) {
     display: grid;
-    transform: translate3d(0, 115%, 0);
+    transform: translate3d(100%, 0, 0);
 }
 /* Слой постоянный — иначе он снимается на паркинге и заводится (и рисуется) заново на каждом открытии. opacity —
    ради view-enter: проявление на ходу заводило слой прозрачности и снимало его в конце, и экран дважды
@@ -1474,13 +1476,14 @@ body.is-mobile-layout:not([data-warm-screens="off"]) :is(#viewHub, #viewZaliCoin
     will-change: transform, opacity;
 }
 /* То же — для того, что движется в правке Хаба и у листа карты: слой, заведённый на время анимации, рисовал
-   экран под собой заново на старте и в конце (выход из правки: 3,3 потерянных кадра → 1,0; лист вниз: 1,5 → 0). */
-body.is-mobile-layout #hubGrid .hub-tile-art,
+   экран под собой заново на старте и в конце (выход из правки: 3,3 потерянных кадра → 1,0; лист вниз: 1,5 → 0).
+   У плиток — только на время правки (.is-lifted, hub_tiles.js): постоянные слои каждой плитки спрятанный Хаб
+   заранее не рисовал, и все они (20 кусков) приходились на въезд вкладки — фриз первого открытия (2026-12-22). */
+body.is-mobile-layout #hubGrid.is-lifted .hub-tile-art,
 body.is-mobile-layout .gm-panel {
     will-change: transform;
 }
-body.is-mobile-layout #hubGrid :is(.hub-tile-text, .hub-tile-value),
-body.is-mobile-layout .hub-tools {
+body.is-mobile-layout #hubGrid.is-lifted :is(.hub-tile-text, .hub-tile-value, .hub-tools) {
     will-change: opacity;
 }
 /* Настройка — про телефон: на компьютере экраны и так гаснут, держать нечего. */
@@ -1505,6 +1508,12 @@ body.is-mobile-layout #viewChat:not(.active) {
     /* Та же запись, что у setMobileNavProgress: translate3d(100%, 0, 0) — для браузера другое значение, и каждая
        смена вкладки запускала у спрятанного чата переход из 100% в 100%. */
     transform: translateX(100%) !important;
+}
+/* Ездят вкладки — чат стоит далеко за краем и не занимает место среди нарисованного впрок (mobileShelveChat).
+   Правило действует, только пока чата не видно: забытая метка открытый чат не спрячет. */
+body.is-mobile-layout #viewChat[data-shelved]:not(.active),
+body.is-mobile-layout.mobile-sidebar-open #viewChat[data-shelved] {
+    translate: 0 -300%;
 }
 
 #viewChat {
@@ -6075,28 +6084,25 @@ span.msg-sender:hover {
     color: rgb(255, 108, 132);
 }
 
-/* Цитата ответа в верхней части пузыря. Без «карточки в карточке»: ни фона, ни
-   рамки — только тонкая полоса слева (цвет текста пузыря, приглушён) и две
-   строки текста. Полоса и подпись и отличают её от тела сообщения. */
+/* Цитата ответа в верхней части пузыря: сплошная плашка тоном от цвета текста
+   пузыря (одна формула на входящем и акцентном исходящем). Без полосы слева и
+   рамки. Радиус концентричен пузырю (18 − отступ). */
 .msg-quote {
     display: flex;
     flex-direction: column;
-    gap: 0;
-    max-width: 100%;
-    margin: 0 0 5px;
-    padding: 0 0 0 8px;
-    border-left: 2px solid currentColor;
-    border-radius: 1px;
-    background: none;
+    min-width: 0;
+    margin: 0 -4px 6px;
+    padding: 5px 10px 6px;
+    border-radius: 11px;
+    background: color-mix(in srgb, currentColor 9%, transparent);
     cursor: pointer;
-    opacity: .68;
-    transition: opacity .12s var(--ease-out);
+    transition: background .12s var(--ease-out);
 }
 
 .msg-quote:hover,
 .msg-quote:focus-visible:where([data-kbd-focus] *) {
     outline: none;
-    opacity: 1;
+    background: color-mix(in srgb, currentColor 15%, transparent);
 }
 
 .msg-quote-author {
@@ -6112,6 +6118,13 @@ span.msg-sender:hover {
     line-height: 1.35;
     text-overflow: ellipsis;
     white-space: nowrap;
+    opacity: .72;
+}
+
+/* Длинная цитата не распирает пузырь шире колонки сообщения (на телефоне он уезжал за край). */
+.bubble:has(> .msg-quote) {
+    min-width: 0;
+    max-width: 100%;
 }
 
 /* Flash used when jumping to a quoted original, so the eye lands on it. */
@@ -6124,16 +6137,22 @@ span.msg-sender:hover {
     animation: msg-flash-pulse 1.6s var(--ease-out);
 }
 
-/* Composer context bar: shown while replying or editing. */
+/* Строка «Ответ …» / «Редактирование» внутри облака поля ввода (#inputBar — сетка,
+   строка занимает её всю). Своих подложки, рамки и полосы у неё нет. */
 .composer-context {
+    grid-column: 1 / -1;
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 8px 12px;
-    border: 1px solid var(--border);
-    border-left: 3px solid var(--lime);
-    border-radius: 12px;
-    background: rgba(var(--ink-rgb),.04);
+    min-width: 0;
+    padding: 2px 6px 2px;
+}
+
+.composer-context-icon {
+    flex: none;
+    width: 20px;
+    height: 20px;
+    color: var(--accent-fg);
 }
 
 .composer-context[hidden] {
@@ -6166,16 +6185,22 @@ span.msg-sender:hover {
 
 .composer-context-close {
     flex: none;
-    width: 26px;
-    height: 26px;
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    margin-right: -1px;
     padding: 0;
     border: 0;
-    border-radius: 999px;
+    border-radius: 9px;
     background: transparent;
     color: var(--text2);
     cursor: pointer;
-    font-size: 13px;
-    line-height: 1;
+}
+
+.composer-context-close .ui-icon {
+    width: 16px;
+    height: 16px;
 }
 
 .composer-context-close:hover,
@@ -10691,6 +10716,20 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
 .presence-dot.idle[data-phase="3"] { --moon-at: 3.4px; --moon-cut: 4.95px; }
 .presence-dot.idle[data-phase="4"] { --moon-at: 2.5px; --moon-cut: 4.6px; }
 
+/* С телефона — тот же акцент, но силуэтом телефона (форма, а не цвет, как у луны).
+   Центр совпадает с центром точки, поэтому вырез в аватарке остаётся тем же. */
+.presence-dot.on.phone {
+    --phone-w: 9px;
+    --phone-h: 13.5px;
+    right: calc(-1px + (var(--pd, 12px) - var(--phone-w)) / 2);
+    bottom: calc(-1px + (var(--pd, 12px) - var(--phone-h)) / 2);
+    width: var(--phone-w);
+    height: var(--phone-h);
+    border-radius: 0;
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 14'%3E%3Cpath fill-rule='evenodd' d='M2.5 0h5A2.5 2.5 0 0 1 10 2.5v9A2.5 2.5 0 0 1 7.5 14h-5A2.5 2.5 0 0 1 0 11.5v-9A2.5 2.5 0 0 1 2.5 0zM2 2.5v7h6v-7z'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 14'%3E%3Cpath fill-rule='evenodd' d='M2.5 0h5A2.5 2.5 0 0 1 10 2.5v9A2.5 2.5 0 0 1 7.5 14h-5A2.5 2.5 0 0 1 0 11.5v-9A2.5 2.5 0 0 1 2.5 0zM2 2.5v7h6v-7z'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
+}
+
 .presence-dot:not(.on):not(.idle),
 .presence-dot[hidden] {
     display: none;
@@ -13344,6 +13383,8 @@ html[data-appearance="light"] body.is-mobile-layout :is(#viewHub, #viewZaliCoin)
     right: 0;
     z-index: 1;
     pointer-events: none;
+    /* Каждая — своим слоем: общий был во весь экран, 5 МБ впрок на экран ради двух полосок. */
+    will-change: transform;
 }
 html[data-appearance="light"] body.is-mobile-layout :is(#viewHub, #viewZaliCoin)::before {
     top: 0;
@@ -19492,7 +19533,10 @@ body[data-sidebar-panel] .sidebar .mode-switch {
     gap: 12px;
     padding: 12px 12px 12px 14px;
     border-radius: var(--f-radius-l, 16px);
-    background: var(--f-fill, rgba(var(--ink-rgb),.065));
+    /* Непрозрачная: плашка лежит поверх ленты, сквозь полутон просвечивали пузыри. */
+    background:
+        linear-gradient(var(--f-fill, rgba(var(--ink-rgb),.065)), var(--f-fill, rgba(var(--ink-rgb),.065))),
+        var(--bg);
     animation: scam-warning-in .18s ease-out;
 }
 .scam-warning[hidden] { display: none; }
@@ -23761,24 +23805,54 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
         visibility: hidden;
     }
 
+    /* Android: клавиатура наезжает поверх, страница под ней остаётся на месте. Списку сжиматься незачем — его
+       низ закроет клавиатура, а отступ снизу даёт докрутить до последней строки. Затемнение окна — во весь
+       экран, поднимается только сам лист. */
+    html.is-android-shell body .sidebar {
+        bottom: 0;
+    }
+    html.is-android-shell body :is(.coin-transfer-modal:not(.is-over-stage), .rules-dialog, .voice-picker-overlay, .avatar-crop-overlay) {
+        bottom: 0;
+        padding-bottom: var(--kbd-inset, 0px);
+    }
+
     /* Клавиатура на экране: нижний безопасный отступ (жестовая полоска) закрыт
-       ею и превращается в пустую полосу под полем ввода. */
-    html body.kbd-open {
+       ею и превращается в пустую полосу под полем ввода. На Android его обнуляет сама
+       оболочка (MainActivity.kt): второе обнуление здесь значило ещё один пересчёт стилей
+       всего документа, ~100 мс (V2036, 2026-12-22). */
+    html:not(.is-android-shell) body.kbd-open {
         --m-safe-bottom: 0px;
+    }
+    /* Спрятанным экранам клавиатура безразлична: отступ у них свой, и обнуление на <html>
+       до их содержимого не доходит — стили пересчитываются только у того, что на экране. */
+    html.is-android-shell :is(.view:not(.active), .sidebar.is-parked) {
+        --m-safe-bottom: var(--m-safe-nav, 0px);
+    }
+    /* И высота: страница сжимается под клавиатуру, а спрятанные Хаб, ZaliCoin, карта и чат раскладывались и
+       рисовались заново вместе с ней — 36–70 кусков в момент, когда едет меню. */
+    html.is-android-shell body.is-mobile-layout .view:not(.active) {
+        bottom: auto;
+        height: var(--m-full-h, 100%);
     }
     /* Док при клавиатуре не нужен: печатают, а не переключают разделы. Иначе он
        висит над клавиатурой поверх результатов поиска и последних строк списка.
        Transform у дока инлайновый (applyMobileDockTransform) — отсюда !important. */
     html body.kbd-open .mobile-dock {
-        transform: translate(-50%, 160%) !important;
+        /* Вместе с безопасным отступом: оболочка Android обнуляет его на 1–2 кадра позже, и край дока торчал. */
+        transform: translate(-50%, calc(160% + var(--m-safe-bottom))) !important;
         pointer-events: none;
     }
+    /* Android: страница к этому моменту уже ниже, и плавный уход показывал док над клавиатурой на ~0,1 с. */
+    html.is-android-shell body.kbd-open .mobile-dock { transition: none !important; }
     html body.kbd-open .contacts {
         padding-bottom: 12px;
     }
+    html.is-android-shell body.kbd-open .contacts {
+        padding-bottom: calc(12px + var(--kbd-inset, 0px));
+    }
     html body.kbd-open #viewSettings,
-    html body.kbd-open #viewHub > .hub-view,
-    html body.kbd-open #viewZaliCoin > .hub-view {
+    html body.kbd-open #viewHub.active > .hub-view,
+    html body.kbd-open #viewZaliCoin.active > .hub-view {
         padding-bottom: 12px;
     }
 
@@ -24010,6 +24084,11 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
         font-size: 11.5px;
         font-variant-numeric: tabular-nums;
     }
+    /* Под временем — комментарии поста: перенесённое на свою строку, оно не липнет к черте.
+       Двойной id перебивает правило выше без ещё одного префикса режима оформления. */
+    #viewChat#viewChat .bubble > .msg-time:has(+ .space-comments) {
+        margin-bottom: 6px;
+    }
 }
 
 /* ── Размытие на телефоне: только там, где за поверхностью что-то есть ────
@@ -24131,9 +24210,6 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
     }
     html body[data-design-mode] .zc-amount-max {
         border-radius: var(--m-r-xs);
-    }
-    html body[data-design-mode] #viewChat .composer-context {
-        border-radius: var(--m-r-md);
     }
 
     /* Список: поле поиска и «+» одной высоты; подпись раздела не липнет к линии. */
@@ -25967,6 +26043,9 @@ html body[data-design-mode] .voice-call-expanded-grid .voice-overflow {
     border-radius: var(--menu-radius, 16px) var(--menu-radius, 16px) 0 0;
     background: var(--menu-bg);
     box-shadow: var(--menu-shadow);
+    /* Слой не шире экрана и свой после въезда — как у нижних листов (раздел «НИЖНИЕ ЛИСТЫ»). */
+    clip-path: inset(-40px 0 0 0);
+    will-change: transform;
     animation: media-sheet-rise .22s var(--ease-out) backwards;
 }
 
@@ -28906,7 +28985,7 @@ html[data-appearance="light"] #hubViolationBody {
    Сообщение занимает облако #inputBar целиком (его подложка и тень остаются),
    прочее содержимое облака и соседние полосы композера скрыты. */
 .input-area.is-mod-blocked .input-bar > :not(.composer-mod-note),
-.input-area.is-mod-blocked > :is(.composer-context, .composer-focus-note, .draft-attachments) {
+.input-area.is-mod-blocked > :is(.composer-focus-note, .draft-attachments) {
     display: none !important;
 }
 
@@ -30290,17 +30369,6 @@ body[data-design-mode="focus"] .auth-overlay.is-flow[data-flow-kind="reset"] .au
     .account-keys-settings .email-row:has(.account-key-actions) { grid-template-columns: 36px minmax(0, 1fr); }
     .account-keys-settings .account-key-actions { grid-column: 2; }
 }
-
-/* Шапка личного чата: ключ собеседника сменился — кнопка, ведёт в профиль. */
-.chat-hdr-key.account-key-changed {
-    padding: 0;
-    border: 0;
-    background: none;
-    cursor: pointer;
-    text-align: left;
-}
-
-.chat-hdr-key.account-key-changed:hover { text-decoration: underline; }
 
 /* ── Диалог смены почты (каркас .coin-transfer-modal) ──────────────────── */
 
@@ -31939,6 +32007,9 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
         -webkit-overflow-scrolling: touch;
         transform: none;
         transition: none;
+        /* Свой слой и после въезда: иначе лист вливался в слой затемнения, и весь экран рисовался ещё раз
+           (20–24 куска) сразу после движения. Затемнение без него — сплошной цвет и памяти не занимает. */
+        will-change: transform;
     }
     /* Правила: прокручивается тело, а не весь лист; поля — у самого тела. */
     html body .rules-dialog > .rules-dialog-box {
@@ -31991,6 +32062,17 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
         justify-content: center;
     }
     html body .coin-transfer-head h2 { padding-right: 4px; }
+}
+
+/* Лист во всю ширину: тень видна только над верхней кромкой. С боков и снизу она уходила за экран и делала слой
+   шире экрана — вдвое больше кусков, и первые кадры въезда ждали их (V2036: до 109 мс, 2026-12-22). */
+@media (max-width: 560px) {
+    html body .coin-transfer-modal > .coin-transfer-box,
+    html body .rules-dialog > .rules-dialog-box,
+    html body .voice-picker-overlay > .voice-picker,
+    html body .avatar-crop-overlay > .avatar-crop-modal {
+        clip-path: inset(-40px 0 0 0);
+    }
 }
 
 @media (min-width: 761px) {
@@ -32199,6 +32281,13 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
 .ps-status.is-playing { color: var(--accent-fg); }
 .ps-dot { width: 8px; height: 8px; border-radius: 50%; background: rgb(var(--accent-rgb)); flex: 0 0 auto; }
 .ps-dot.idle { background: var(--text); opacity: var(--meta-45, .45); }
+.ps-dot.phone {
+    width: 8px;
+    height: 12px;
+    border-radius: 0;
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 14'%3E%3Cpath fill-rule='evenodd' d='M2.5 0h5A2.5 2.5 0 0 1 10 2.5v9A2.5 2.5 0 0 1 7.5 14h-5A2.5 2.5 0 0 1 0 11.5v-9A2.5 2.5 0 0 1 2.5 0zM2 2.5v7h6v-7z'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 14'%3E%3Cpath fill-rule='evenodd' d='M2.5 0h5A2.5 2.5 0 0 1 10 2.5v9A2.5 2.5 0 0 1 7.5 14h-5A2.5 2.5 0 0 1 0 11.5v-9A2.5 2.5 0 0 1 2.5 0zM2 2.5v7h6v-7z'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
+}
 .ps-hero-actions { display: flex; gap: 8px; width: 100%; margin-top: 14px; }
 .ps-hero-actions .ps-btn { flex: 1; }
 .ps-content { display: flex; flex-direction: column; gap: 12px; padding: 18px 16px 24px; }
@@ -32251,6 +32340,127 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
 .ps-hint { font-size: 12px; opacity: var(--meta-50, .5); }
 .ps-nick-edit, .ps-link-row { display: flex; gap: 8px; width: 100%; }
 .ps-games { display: flex; flex-direction: column; gap: 12px; width: 100%; }
+.ps-games-head { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; height: 18px; }
+.ps-games-head .ps-title { white-space: nowrap; }
+/* Кнопки карточки — значки без подложки: фон у них только под курсором и во включённом
+   состоянии. Картинка внутри кнопки отступает на 5 px, поля возвращают её к краю текста. */
+.ps-games-view {
+    position: relative;
+    flex: 0 0 auto;
+    width: 28px;
+    height: 28px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    border: 0;
+    border-radius: 9px;
+    background: none;
+    color: var(--text2, rgba(var(--ink-rgb),.65));
+    cursor: pointer;
+    transition: background .15s var(--ease-out, ease-out), color .15s var(--ease-out, ease-out);
+}
+.ps-games-head > .ps-games-view { margin: -5px -5px -5px 0; }
+/* Уходящая кнопка — копия, доигрывающая исчезновение на прежнем месте (animateGamesTools). */
+.ps-games-head > .ps-games-view.is-leaving { position: absolute; margin: 0; pointer-events: none; }
+.ps-games-view::after { content: ''; position: absolute; inset: -8px 0; }
+.ps-games-view:disabled { opacity: .35; cursor: default; }
+.ps-games-view:hover:not(:disabled) { background: var(--ps-fill-hover); color: var(--text); }
+.ps-games-view[aria-pressed="true"], .ps-games-view[aria-pressed="true"]:hover { background: var(--lime); color: var(--on-accent); }
+.ps-games-view:focus-visible:where([data-kbd-focus] *) { outline: 0; box-shadow: var(--f-ring, 0 0 0 3px rgba(var(--accent-rgb), .22)); }
+.ps-games-view .zali-sign { width: 18px; height: 18px; }
+/* Шкала времени: полоса на игру, вниз — в прошлое (profile_games.js). Высоту дней и полос,
+   ширину полосы --gt-dot и места под подписи --gt-axis ставит разметка.
+   Карточка собрана из шапки, дорожек и нижнего края: шапка прилипает к верху колонки,
+   край — к низу. Поэтому при прокрутке карточка сперва раздвигается на всю колонку, а
+   потом листаются дорожки; обратно — наоборот. Полоски фона колонки над шапкой и под
+   краем (12 px, зазор между карточками) прячут дорожки за скруглёнными углами. */
+.ps-gt {
+    --gt-row: 28px;
+    --gt-end: 0px;
+    --gt-inset: calc((var(--gt-tile) - var(--gt-dot)) / 2);
+    --gt-top: calc(61px + var(--gt-row));
+    --gt-tone: linear-gradient(var(--ps-fill), var(--ps-fill)), var(--ps-solid);
+    /* Нижнее поле колонки шкала забирает себе: край встаёт в 12 px от низа. */
+    margin: -12px 0 calc(-24px - var(--gt-end));
+}
+/* Заход на 1 px за край колонки: на дробном масштабе экрана дорожки просвечивали щелью. */
+.ps-gt-top { position: sticky; top: -1px; z-index: 2; padding-top: 12px; background: var(--ps-solid); }
+.ps-gt-plate { background: var(--gt-tone); }
+.ps-gt-top .ps-gt-plate { padding: 14px 16px 6px; border-radius: var(--f-radius-l, 16px) var(--f-radius-l, 16px) 0 0; }
+.ps-gt-foot { position: sticky; bottom: 0; z-index: 2; padding-bottom: calc(12px + var(--gt-end)); background: var(--ps-solid); box-shadow: 0 2px 0 var(--ps-solid); }
+.ps-gt-foot .ps-gt-plate { height: 16px; border-radius: 0 0 var(--f-radius-l, 16px) var(--f-radius-l, 16px); }
+/* Под шапкой и над нижним краем дорожки растворяются в карточке, а не обрываются. */
+.ps-gt-top::after, .ps-gt-foot::before { content: ''; position: absolute; left: 0; right: 0; background: var(--gt-tone); pointer-events: none; }
+.ps-gt-top::after { top: 100%; height: 12px; -webkit-mask-image: linear-gradient(to bottom, #000, transparent); mask-image: linear-gradient(to bottom, #000, transparent); }
+.ps-gt-foot::before { bottom: 100%; height: 32px; -webkit-mask-image: linear-gradient(to top, #000, transparent); mask-image: linear-gradient(to top, #000, transparent); }
+/* Угол над подписями занят управлением шкалой, над каждой полосой — её игра. */
+.ps-gt-head { display: flex; align-items: center; height: var(--gt-row); margin-top: 12px; padding-right: var(--gt-inset); }
+.ps-gt-tools { flex: 1 0 var(--gt-axis); display: flex; margin-left: -5px; }
+.ps-gt-game, .ps-gt-lane { flex: 0 0 calc(var(--gt-dot) + 2px); }
+/* Значок бывает шире полосы: место занимает полоса, значок стоит по её середине. */
+.ps-gt-game { display: grid; grid-template-columns: 100%; justify-items: end; min-width: 0; outline: 0; }
+.ps-gt-game .ps-tile { width: var(--gt-tile); height: var(--gt-tile); margin-right: calc(var(--gt-inset) * -1); border-radius: calc(var(--gt-tile) * .32); font-size: calc(var(--gt-tile) * .52); }
+/* Игр много, полосы узкие: значки в два ряда через один, от верхнего вниз идёт его нить. */
+.ps-gt.is-staggered { --gt-row: calc(var(--gt-tile) * 2 + 3px); }
+.is-staggered .ps-gt-tools { align-self: flex-start; }
+.is-staggered .ps-gt-game { position: relative; height: 100%; align-items: end; }
+.is-staggered .ps-gt-game:nth-of-type(odd) { align-items: start; }
+.is-staggered .ps-gt-game:nth-of-type(odd)::after { content: ''; position: absolute; top: var(--gt-tile); bottom: -6px; right: calc(var(--gt-dot) / 2); width: 1px; background: var(--ps-hairline); }
+.ps-gt-body { position: relative; padding: 12px 16px 32px; background: var(--gt-tone); }
+.ps-gt-day { box-sizing: border-box; border-top: 1px solid var(--ps-hairline); }
+.ps-gt-day:first-child { border-color: transparent; }
+.ps-gt-date { position: sticky; top: calc(var(--gt-top) + 10px); display: block; width: 46px; font-size: 11px; font-weight: 600; line-height: 14px; white-space: nowrap; }
+/* Время — вплотную к полосам. */
+.ps-gt-times { position: absolute; top: 12px; right: calc(16px + var(--gt-inset) + var(--gt-lanes)); font-variant-numeric: tabular-nums; }
+.ps-gt-times i { position: absolute; right: 8px; transform: translateY(-50%); font-size: 11px; line-height: 14px; font-style: normal; font-weight: 500; color: var(--text2, rgba(var(--ink-rgb),.65)); }
+.ps-gt-times i.is-edge { color: var(--text); }
+.ps-gt-lanes { position: absolute; inset: 12px calc(16px + var(--gt-inset)) 0 auto; display: flex; }
+.ps-gt-lane { position: relative; }
+/* Дорожка — тонкая нить от значка игры, полосы нанизаны на неё. */
+.ps-gt-lane::before { content: ''; position: absolute; top: -12px; bottom: 0; right: calc(var(--gt-dot) / 2); width: 1px; background: var(--ps-hairline); }
+/* Время без игр вырезано: куски стоят вплотную, у стыка — конец одного и начало другого. */
+.ps-gt-cut { position: absolute; left: calc(16px + 50px); right: 16px; margin-top: 12px; border-top: 1px dashed var(--text2, rgba(var(--ink-rgb),.65)); opacity: .45; pointer-events: none; }
+/* Место, высоту и слияние соседних считает разметка (gameScaleBars); кружок у коротких. */
+.ps-gt-bar { position: absolute; right: 0; width: var(--gt-dot); border-radius: 999px; background: var(--gt-color, rgb(var(--accent-rgb))); outline: 0; }
+.ps-gt-bar.is-hot { box-shadow: 0 0 0 2px var(--ps-solid), 0 0 0 4px var(--text); z-index: 1; }
+.ps-gt-game.is-hot .ps-tile { box-shadow: 0 0 0 2px var(--text); }
+.ps-gt-tip {
+    position: fixed;
+    top: 0;
+    left: 0;
+    z-index: 10000;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-width: min(320px, calc(100vw - 16px));
+    padding: 9px 12px;
+    border-radius: 12px;
+    background: var(--menu-bg, rgb(var(--surface-rgb)));
+    box-shadow: var(--menu-shadow);
+    color: var(--text);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity .12s var(--ease-out, ease-out);
+}
+.ps-gt-tip.visible { opacity: 1; }
+.ps-gt-tip-title { font-size: 13px; font-weight: 700; overflow-wrap: anywhere; }
+.ps-gt-tip-when { white-space: pre-line; color: var(--text2, rgba(var(--ink-rgb),.65)); }
+.ps-gt-tip-length { font-weight: 600; }
+@media (max-width: 760px) {
+    .ps-gt { --gt-row: 32px; --gt-end: env(safe-area-inset-bottom, 0px); }
+    .ps-games-view { width: 32px; height: 32px; }
+    .ps-games-view .zali-sign { width: 22px; height: 22px; }
+    .ps-games-head > .ps-games-view { margin-block: -7px; }
+    /* Прокрутка начинается под статус-баром: иначе дорожки ехали бы под ним над шапкой. */
+    .ps-scroll:has(.ps-gt) { margin-top: var(--m-safe-top); }
+    .ps-scroll:has(.ps-gt) .ps-cover { height: 92px; }
+    .ps-scroll:has(.ps-gt) .ps-close { top: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .ps-gt-tip, .ps-games-view { transition: none; }
+}
 .ps-live {
     flex: 0 0 auto;
     padding: 3px 9px;
@@ -32364,7 +32574,7 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
 @media (max-width: 760px) {
     .profile-side {
         position: fixed;
-        inset: 0;
+        inset: 0 0 var(--kbd-inset, 0px) 0;
         z-index: 80;
         border-radius: 0;
     }
@@ -32668,7 +32878,7 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
 
 @media (max-width: 760px) {
     .mn-wrap {
-        padding: calc(env(safe-area-inset-top, 0px) + 28px) 16px 20px;
+        padding: calc(var(--m-safe-top, env(safe-area-inset-top, 0px)) + 28px) 16px 20px;
     }
     .mn-hero {
         flex-wrap: wrap;
@@ -32871,6 +33081,9 @@ body[data-msg-side="one"] .msg.out .msg-state.is-pending {
 /* Надпись в заголовке окна — тем же алым, что и экран. */
 body .tb-brand.is-update.is-critical { color: rgb(var(--critical-rgb)); }
 
+/* Нужна только iOS-приложению с экрана «Домой» — правило ниже включает её. */
+.ios-status-tint { display: none; }
+
 /* iOS, приложение с домашнего экрана (PWA): нижний безопасный отступ — 34 pt под жестовую полоску.
    Поле ввода и док целиком стояли над ним, то есть в 42–44 pt от края экрана: «сильный отступ снизу»
    (репорты 2026-11-27/30). Полоска занимает нижние ~13 pt, поэтому все, что прижато к низу
@@ -32880,18 +33093,41 @@ body .tb-brand.is-update.is-critical { color: rgb(var(--critical-rgb)); }
     @supports (-webkit-touch-callout: none) {
         :root {
             --m-safe-bottom: max(0px, calc(env(safe-area-inset-bottom, 0px) - 14px));
+            /* Значок, добавленный ещё с `black-translucent`, так с ним и живёт: страница идёт под
+               статус-бар (отступ не нулевой), и iOS размывает около 40 pt ниже него. Всё, что считает
+               от `--m-safe-top`, уходит из этой полосы. У новой установки отступ 0 — добавки нет. */
+            --m-safe-top: calc(env(safe-area-inset-top, 0px) + min(env(safe-area-inset-top, 0px), 40px));
         }
         /* iOS 26+ в PWA: окно раскладки (`innerHeight`, `100vh`/`100dvh`, `100%`) короче экрана ровно на верхний
            безопасный отступ — 844 вместо 912 pt в симуляторе iPhone Air (замер в PWA, 2026-11-30), а нижние
            68 pt экрана раскладке недоступны: каркас и док кончались над ними — это и был «сильный отступ
            снизу» (~100 pt). `100lvh` — весь экран; замер после правки: `.app` 912 pt, док в 30 pt от края. Под клавиатурой iOS кладёт её поверх,
-           `mobile.js` считает вставку по `visualViewport` — этот случай в PWA не проверялся. */
+           `mobile.js` считает вставку по `visualViewport` — этот случай в PWA не проверялся.
+           У установленных со статус-баром `default` страница начинается под ним, отступ равен нулю,
+           а `100lvh` всё равно включает статус-бар (WebKit 316008) — отсюда `min()`. */
         html,
         body {
-            height: 100lvh;
+            height: min(100lvh, calc(100dvh + env(safe-area-inset-top, 0px)));
         }
         html body .app {
-            height: var(--app-h, 100lvh);
+            height: var(--app-h, min(100lvh, calc(100dvh + env(safe-area-inset-top, 0px))));
+        }
+        /* iOS 26+ размывает верх приложения, пока не найдёт в 4 px от края закреплённый блок во всю
+           ширину с непрозрачным фоном; этим цветом он и красит статус-бар. Полоска ничего не рисует
+           (`background-clip: text`) — ей нужен только объявленный цвет, выше 10 px. */
+        .ios-status-tint {
+            display: block;
+            position: fixed;
+            top: 0;
+            left: 0;
+            right: 0;
+            height: 11px;
+            z-index: 2147483647;
+            pointer-events: none;
+            color: transparent;
+            background-color: var(--bg);
+            -webkit-background-clip: text;
+            background-clip: text;
         }
     }
 }
@@ -33434,6 +33670,8 @@ html body[data-design-mode]:not([data-msg-side="one"]) #viewChat .msg.out:not(.s
 /* Комментарии под постом канала (spaces.js: spaceCommentsFooter): строка внутри пузыря, как в Telegram —
    аватарки комментаторов, «N комментариев», стрелка; сверху тонкая черта. Цвет — от пузыря. */
 .space-comments {
+    /* Время стоит в разметке перед этой строкой и на телефоне плавает вправо: комментарии — низ пузыря. */
+    clear: both;
     display: flex;
     align-items: center;
     gap: 10px;
@@ -33504,7 +33742,13 @@ html body[data-design-mode]:not([data-msg-side="one"]) #viewChat .msg.out:not(.s
     border-radius: 50%;
     background: var(--accent, #cbff00);
 }
-/* Черта «N комментариев» под постом в ветке: отделяет пост канала от ответов людей. */
+/* Кнопка обсуждения канала: нажата — пока обсуждение открыто. */
+#spaceDiscussionBtn.server-settings-btn.chat-call-btn[aria-pressed="true"] {
+    background: var(--lime);
+    color: var(--on-accent);
+}
+
+/* «Комментариев пока нет» под постом в пустой ветке. */
 .space-thread-sep {
     margin-top: 14px;
 }
@@ -34917,6 +35161,9 @@ body[data-geo-sidebar] .sidebar-settings {
         max-height: calc(min(34%, 280px) + var(--gm-dock-room));
         padding-bottom: var(--gm-dock-room);
         border-radius: 24px 24px 0 0;
+        /* Тень видна только сверху. С боков она уходила за экран и делала слой шире экрана: вместо одного ряда
+           кусков — два, 16 МБ вместо 8 (лимит WebView — 100 МБ на всё нарисованное впрок). */
+        clip-path: inset(-80px 0 0 0);
         /* Высота меняется без перехода: движение листа — transform (geoAnimateSheet). */
         transition: transform .26s var(--ease-out, ease-out), visibility .26s;
     }

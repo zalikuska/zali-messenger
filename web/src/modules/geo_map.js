@@ -121,6 +121,8 @@
             this.peekTile = options.peekTile || null;
             this.onViewChange = options.onViewChange || null;
             this.onMapClick = options.onMapClick || null;
+            /** Не рисовать сейчас: 'hidden' — карту не видно, 'busy' — экран едет, '' — можно. */
+            this.paused = options.paused || null;
             this.center = options.center || { lat: 55.751244, lon: 37.618423 };
             this.zoom = clamp(options.zoom ?? 11, MIN_ZOOM, MAX_ZOOM);
             this.width = 0;
@@ -194,11 +196,16 @@
             // Не дождались `load` (все тайлы первого вида): если стиль уже разобран и MapLibre
             // рисует, остаёмся на векторе — медленный тайл с холодного кеша сервера догрузится
             // сам (2026-12-19: на проде векторная показывалась и через 8 с сменялась растром).
-            const giveUp = setTimeout(() => {
+            let giveUp = 0;
+            const check = () => {
+                if (this.destroyed) return;
+                // Экран спрятан, и карта не рисует — ждать подложку начнём, когда её откроют.
+                if (this.paused?.() === 'hidden') { giveUp = setTimeout(check, VECTOR_WAIT_MS); return; }
                 const ml = this.vector?.ml;
                 if (ml && this.basemap === 'pending' && ml.style?._loaded) this.becomeVector();
                 else this.fallbackToRaster('не дождались подложки');
-            }, VECTOR_WAIT_MS);
+            };
+            giveUp = setTimeout(check, VECTOR_WAIT_MS);
             try {
                 await vector.load();
                 if (this.destroyed || this.basemap !== 'pending') return;
@@ -295,6 +302,7 @@
             this.resizeObserver?.disconnect();
             cancelAnimationFrame(this.raf);
             clearTimeout(this._settleTimer);
+            clearTimeout(this._pausedTimer);
             clearTimeout(this._notifyTimer);
             clearTimeout(this._wheelTimer);
             this.stopAnimation();
@@ -311,6 +319,26 @@
             for (const type of ['gesturestart', 'gesturechange', 'gestureend']) this.root.removeEventListener(type, this._onGesture);
         }
 
+        /** Самый мелкий масштаб: мир не ниже карты. На окне выше 1024 px это крупнее MIN_ZOOM. */
+        minZoom() {
+            return this.height ? Math.max(MIN_ZOOM, Math.log2(this.height / TILE)) : MIN_ZOOM;
+        }
+
+        /**
+         * Камера не заезжает за верхний и нижний край мира. Векторный движок ограничивает так свою
+         * камеру сам и молча: без того же правила здесь подложка стояла на месте, а маркеры ехали
+         * дальше — на отдалённой карте, утащенной на север, все люди и метки оказывались в Африке.
+         */
+        constrain() {
+            if (!this.height) return;
+            this.zoom = Math.max(this.zoom, this.minZoom());
+            const c = project(this.center.lat, this.center.lon, this.zoom);
+            const half = this.height / 2;
+            const world = TILE * Math.pow(2, this.zoom);
+            const y = clamp(c.y, half, Math.max(half, world - half));
+            if (Math.abs(y - c.y) > 1e-6) this.center = { lat: unproject(c.x, y, this.zoom).lat, lon: this.center.lon };
+        }
+
         measure() {
             const w = this.root.clientWidth;
             const h = this.root.clientHeight;
@@ -321,6 +349,7 @@
             if (w === this.width && h === this.height) return;
             this.width = w;
             this.height = h;
+            this.constrain();
             this.markersDirty = true;
             try { this.vector?.ml?.resize(); } catch (e) {}
             this.invalidatePaths();
@@ -446,6 +475,7 @@
                 this.stopAnimation();
                 this.center = { lat: target.lat, lon: target.lon };
                 this.zoom = target.zoom;
+                this.constrain();
                 this.schedule(true);
                 return;
             }
@@ -475,11 +505,12 @@
             }
             let zoom = list.length === 1 ? Math.max(this.zoom, Math.min(maxZoom, 15)) : maxZoom;
             if (list.length > 1) {
-                for (; zoom > MIN_ZOOM; zoom -= 0.25) {
+                for (; zoom > this.minZoom(); zoom -= 0.25) {
                     const k = Math.pow(2, zoom);
                     if ((maxX - minX) * k <= boxW && (maxY - minY) * k <= boxH) break;
                 }
             }
+            zoom = Math.max(zoom, this.minZoom());
             const k = Math.pow(2, zoom);
             const cx = (minX + maxX) / 2 * k;
             const cy = (minY + maxY) / 2 * k;
@@ -511,7 +542,7 @@
         }
 
         zoomAround(px, py, newZoom) {
-            const z = clamp(newZoom, MIN_ZOOM, MAX_ZOOM);
+            const z = clamp(newZoom, this.minZoom(), MAX_ZOOM);
             if (z === this.zoom) return;
             this.zoomAnchor = { x: px, y: py };
             const anchor = this.pointToLatLon(px, py);
@@ -520,6 +551,7 @@
             const a = project(anchor.lat, anchor.lon, z);
             const c = unproject(a.x - (px - this.width / 2), a.y - (py - this.height / 2), z);
             this.center = { lat: clamp(c.lat, -MAX_LAT, MAX_LAT), lon: c.lon };
+            this.constrain();
             this.zoomQuietAt = now() + ZOOM_SETTLE_MS;
             this.schedule(true);
         }
@@ -528,6 +560,7 @@
             const c = project(this.center.lat, this.center.lon, this.zoom);
             const n = unproject(c.x - dx, clamp(c.y - dy, 0, TILE * Math.pow(2, this.zoom)), this.zoom);
             this.center = { lat: clamp(n.lat, -MAX_LAT, MAX_LAT), lon: n.lon };
+            this.constrain();
             this.schedule(true);
         }
 
@@ -745,7 +778,7 @@
 
         /** Плавная доводка зума колесом мыши к `target` вокруг точки (px, py). */
         wheelZoomTo(px, py, target) {
-            target = clamp(target, MIN_ZOOM, MAX_ZOOM);
+            target = clamp(target, this.minZoom(), MAX_ZOOM);
             if (this.anim?.wheel) {
                 this.anim.target = target;
                 this.anim.px = px;
@@ -931,6 +964,15 @@
 
         renderNow() {
             if (this.destroyed || !this.width || !this.height) return;
+            // Сюда приходит всё, что двигает камеру мимо panBy/zoomAround (анимации, двойной клик).
+            this.constrain();
+            const paused = this.paused?.();
+            if (paused) {
+                // 'hidden' — нарисует schedule() при открытии, опрашивать нечего.
+                clearTimeout(this._pausedTimer);
+                if (paused === 'busy') this._pausedTimer = setTimeout(() => this.schedule(), 120);
+                return;
+            }
             // Слои — отдельными слоями композиции только на время движения (style.css: .gm-map.is-moving).
             const moving = this.interacting();
             if (moving !== this.moving) {
@@ -1007,7 +1049,7 @@
          * Устоявшийся зум доезжает до целого, точка под курсором остаётся на месте.
          */
         snapZoom() {
-            const target = clamp(Math.round(this.zoom), MIN_ZOOM, MAX_ZOOM);
+            const target = clamp(Math.round(this.zoom), this.minZoom(), MAX_ZOOM);
             if (Math.abs(this.zoom - target) < 1e-6) {
                 this.zoomAnchor = null;
                 if (this.zoom !== target) { this.zoom = target; this.schedule(); }

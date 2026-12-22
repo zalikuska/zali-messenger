@@ -449,7 +449,7 @@ ZaliMixin(ZaliInterface, class {
         modal.hidden = false;
         // Сумма — ползунок: на телефоне фокус в числовом поле сразу поднял бы
         // клавиатуру. Курсор в поле — только когда получателя надо вписать.
-        if (!isGift && !recipient) recipientInput?.focus();
+        if (!isGift && !recipient) this.focusSheetField(recipientInput);
         else (document.getElementById('coinTransferSlider') || modal.querySelector('button'))?.focus?.();
         // Баланс на экране мог устареть (его грузит только вкладка ZaliCoin).
         // Показываем, что есть, и уточняем; блокировать отправку по нему можно

@@ -90,9 +90,55 @@ ZaliMixin(ZaliInterface, class {
         const bento = items.length
             ? `<div class="hub-bento hub-bento--main${editing ? ' is-editing' : ''}" style="--hb-cols:${this.esc(cols)}"${editing ? ' data-no-swipe' : ''}>${tiles}</div>`
             : '<p class="hub-empty">Плиток на панели не осталось.</p>';
-        this.setHTMLIfChanged(grid, `${update}${this.hubToolsHTML(editing)}${eventRow}${bento}${editing ? this.hubGalleryHTML(items, catalog) : ''}`);
+        this.patchHubGrid(grid, `${update}${this.hubToolsHTML(editing)}${eventRow}${bento}${editing ? this.hubGalleryHTML(items, catalog) : ''}`, editing);
         this.applyHubBackgrounds(grid, catalog);
         this.scheduleHubClock(items);
+    }
+
+    /**
+     * Меняется обычно одна подпись (баланс, «Нарушений нет», минута на часах). Замена всей разметки пересоздавала
+     * слои каждой плитки, и на въезде Хаба все они рисовались заново (2026-12-22) — поэтому переносится только
+     * разница. Другой набор плиток и правка (у неё своя анимация по старым узлам) — целиком, как раньше.
+     */
+    patchHubGrid(grid, html, editing) {
+        const prev = this._htmlSigCache?.get(grid);
+        const whole = editing || this._hubDrawnEditing;
+        this._hubDrawnEditing = editing;
+        // Слои плиток нужны правке и выходу из неё; потом снять — въезду Хаба они мешают (style.css: .is-lifted).
+        if (editing) grid.classList?.add('is-lifted');
+        else if (whole) this.whenMobileQuiet?.(() => { if (!this._hubDrawnEditing) grid.classList?.remove('is-lifted'); }, { quiet: 1200, limit: 60000 });
+        if (!whole && prev && prev !== html && grid.childElementCount > 0) {
+            const parse = (markup) => {
+                const box = document.createElement('template');
+                box.innerHTML = markup;
+                return box.content;
+            };
+            const was = parse(prev);
+            const now = parse(html);
+            const ids = (root) => [...(root?.querySelectorAll?.('.hub-tile') || [])].map((el) => el.getAttribute('data-hub-id')).join();
+            const same = was?.childNodes?.length === now?.childNodes?.length && was?.childNodes?.length === grid.childNodes?.length
+                && ids(was) === ids(now) && ids(was) === ids(grid);
+            if (same && was.childNodes.length) {
+                this.morphListChildren(grid, [...was.childNodes], [...now.childNodes], [...grid.childNodes]);
+                this._htmlSigCache.set(grid, html);
+                return;
+            }
+        }
+        this.setHTMLIfChanged(grid, html);
+    }
+
+    /**
+     * Пришли данные для плиток. Открытый Хаб обновляется сразу; спрятанный на телефоне — в тишине, чтобы при
+     * открытии рисовать было нечего.
+     */
+    hubDataChanged() {
+        if (this.isHubViewActive()) { this.renderHub(); return; }
+        if (this._hubStale || !this.mobilePagerLive?.() || !this.mobilePagerState().screensWarm) return;
+        this._hubStale = true;
+        this.whenMobileQuiet(() => {
+            this._hubStale = false;
+            if (!this.isHubViewActive()) this.renderHub();
+        });
     }
 
     hubColumns(grid = document.getElementById('hubGrid')) {

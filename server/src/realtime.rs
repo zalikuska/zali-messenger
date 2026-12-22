@@ -421,6 +421,7 @@ pub(crate) async fn ws_handler(
 ) -> impl IntoResponse {
     // Нативные оболочки называют устройство заголовком апгрейда; браузер — кадрами.
     let device_id = crate::header_device_id(&headers);
+    let phone = crate::presence::is_phone_client(&headers);
     // Отозванное устройство не получает живой канал (его JWT аккаунтный и сам по себе
     // не гаснет при отзыве).
     if let Some(device) = device_id.as_deref() {
@@ -458,7 +459,7 @@ pub(crate) async fn ws_handler(
     // по умолчанию библиотека принимает кадры до 16 МиБ и сообщения до 64 МиБ.
     ws.max_message_size(WS_MAX_INBOUND_BYTES)
         .max_frame_size(WS_MAX_INBOUND_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, username, device_id))
+        .on_upgrade(move |socket| handle_socket(socket, state, username, device_id, phone))
 }
 
 pub(crate) async fn handle_socket(
@@ -466,6 +467,7 @@ pub(crate) async fn handle_socket(
     state: Arc<AppState>,
     username: String,
     device_id: Option<String>,
+    phone: bool,
 ) {
     let capacity = state.config.ws_channel_capacity;
     let (tx, mut rx) = mpsc::channel::<String>(capacity);
@@ -477,10 +479,14 @@ pub(crate) async fn handle_socket(
         .push(tx.clone());
     // Для решения «слать ли Web Push на это устройство» — см. push.rs::push_suppressed_for.
     let was_online = crate::presence::is_online(&state, &username);
+    let was_phone = crate::presence::on_phone(&state, &username);
     let presence_id = crate::register_connection_presence(&state, &username);
     crate::set_connection_device(&state, presence_id, device_id.as_deref());
+    if let Some(mut entry) = state.push_presence.get_mut(&presence_id) {
+        entry.phone = phone;
+    }
     // «В сети» у собеседников загорается сразу (presence.rs).
-    crate::presence::connection_opened(&state, &username, was_online);
+    crate::presence::connection_opened(&state, &username, was_online, was_phone);
 
     info!(
         "[WS] '{}' подключился (voice_rooms={}, active_ws={})",
@@ -687,9 +693,10 @@ pub(crate) async fn handle_socket(
         }
     }
 
+    let was_phone = crate::presence::on_phone(&state, &username);
     // Вместе с записью присутствия уходит и игровой статус этого соединения.
     crate::activity::connection_closed(&state, presence_id, &username).await;
-    crate::presence::connection_closed(&state, &username);
+    crate::presence::connection_closed(&state, &username, was_phone);
 
     // Clean up closed senders
     if let Some(mut conns) = state.user_connections.get_mut(&username) {

@@ -76,12 +76,16 @@ description: Android-шелл (apps/android/) — NativeBridge.kt/ZaliCoreBridge
   (`background: transparent`, фон там даёт `.main`) перебивает мобильное по
   специфичности — отсюда отдельный override в `@media (max-width: 760px)` блока
   «Фокус». Проверять живьём: `getComputedStyle(#viewChat).backgroundColor`.
-- **Клавиатура: вебвью сжимается по IME сам.** Приложение edge-to-edge
-  (targetSdk 35), `adjustResize` окно больше не ресайзит — без
-  `Modifier.imePadding()` на `AndroidView` поле ввода уходит ПОД клавиатуру, а
-  `visualViewport`/`--kbd-inset` остаются нулями (веб это не увидит). Нижний
-  отступ веба `--m-safe-bottom` обязан быть `max(0, навбар − IME)`: IME-инсет
-  включает полосу навигации, и без вычитания под полем остаётся пустой зазор.
+- **Клавиатура: на телефоне вебвью НЕ сжимается** (2026-12-22). Приложение edge-to-edge
+  (targetSdk 35), `adjustResize` окно не ресайзит, `visualViewport` о клавиатуре не знает. Оболочка
+  сообщает её высоту вебу — `window.__zaliKeyboard(dp)` из `applySafeAreaInsets`, по
+  `WindowInsets.imeAnimationTarget` (один раз, сразу конечную), а содержимое поднимает веб путём iOS:
+  `--kbd-inset`, `--app-h`, `body.kbd-open` (`setupMobileKeyboardAvoidance`, `mobile.js`). Прежний
+  `Modifier.imePadding()` менял размер на каждом шаге: стили всего документа 60–140 мс до семи раз, а
+  сжатый вебвью ~0,2 с показывал пустую полосу вместо низа экрана. На ширине > 760dp (раскладка
+  «настольная») веб клавиатуру не разбирает — там сжатие по IME осталось (не проверено на планшете).
+  `window.innerHeight` клавиатуру больше не учитывает: положение меню — через `zaliUsableViewportHeight()`.
+  `--m-safe-bottom` = `max(0, навбар − IME)`, `--m-safe-nav` — навбар без вычета, для спрятанных экранов.
 - **Системное «назад» идёт через веб** (`BackHandler` в `MainActivity`,
   2026-11-10). Оболочка вызывает `window.__zaliHandleBack()`; `true` — веб закрыл
   верхний слой (окно, меню, вложенный экран, чат), `false` — `moveTaskToBack`,

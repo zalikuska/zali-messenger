@@ -29,8 +29,8 @@ android {
         // (MAJOR.MINOR{a|b|r}BUILD) в него не укладывается — считаем как
         // MAJOR*10000 + MINOR*1000 + BUILD: 0.2b33 → 2033. Порядок сохраняется, пока
         // BUILD < 1000, чего с запасом хватает.
-        versionCode = 2126
-        versionName = "0.2b126"
+        versionCode = 2127
+        versionName = "0.2b127"
     }
 
     // Ключ подписи — debug.keystore разработчика: им подписаны все установленные копии,
@@ -86,6 +86,11 @@ dependencies {
 val copyWebAssets by tasks.registering(Copy::class) {
     from(rootProject.projectDir.parentFile.parentFile.resolve("web")) {
         include("index.html", "style.css", "app.js")
+    }
+    // Без значка вкладки: вебвью рисовал его заново на каждую смену высоты (см. bundle_web.py, шаг 6b).
+    filteringCharset = "UTF-8"
+    filesMatching("index.html") {
+        filter { line: String -> if (line.contains("<link rel=\"icon\"")) "" else line }
     }
     into(layout.projectDirectory.dir("src/main/assets/web"))
 }

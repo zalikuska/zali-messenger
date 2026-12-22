@@ -16,7 +16,8 @@ const API_REQUEST_TIMEOUT_MS = 8000;
 function zaliUsableViewportHeight() {
     const raw = getComputedStyle(document.documentElement).getPropertyValue('--m-safe-bottom');
     const inset = parseFloat(raw) || 0;
-    return Math.max(0, window.innerHeight - inset);
+    // Клавиатура Android-оболочки ложится поверх страницы (mobile.js, `__zaliKeyboard`).
+    return Math.max(0, window.innerHeight - inset - (window.__zaliKeyboardInset || 0));
 }
 const NETWORK_FAILURE_TEXT_RE =/load failed|failed to fetch|network error|abort|failed to connect|unable to resolve|unreachable|connection (refused|reset|failed)|timed out|timeout|не удалось связаться/i;
 // Bulk transfers — an upload of a multipart body, or a download of a `.zali`

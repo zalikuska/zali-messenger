@@ -63,6 +63,21 @@ console.log('\n──────── ветки комментариев\n');
     check('root переживает разбор цитаты', api.normalizeReplyQuote(J(nested))?.root === 'p1');
 }
 
+{
+    // Вышли из ветки в личку или на сервер: цитата поста не должна ехать с сообщениями туда.
+    const places = [['личка', { navMode: 'dm', current: 'bob' }], ['другой сервер', { activeServer: 'srv', activeChannel: 'c1' }]];
+    for (const [where, place] of places) {
+        const api = client();
+        api.renderComposerContext = () => {};
+        api.S.activeChannel = COMMENTS;
+        api.S.spaceThread = { serverId: CH, postId: 'p1', quote: { id: 'p1', sender: '@channel', text: 'x', attachmentCount: 0 } };
+        Object.assign(api.S, place);
+        check(`после ветки, ${where}: сообщение уходит без цитаты поста`, api.spaceThreadReplyQuote(null) === null);
+        api.armSpaceThreadReply();
+        check(`после ветки, ${where}: после отправки ответ на пост не ставится`, api.S.replyDraft === null, J(api.S.replyDraft));
+    }
+}
+
 console.log('\n──────── счётчик ответов\n');
 {
     const api = client();

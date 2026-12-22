@@ -61,6 +61,79 @@ ZaliMixin(ZaliInterface, class {
         return value;
     }
 
+    // ---- Обсуждение канала: группа внутри канала ----
+    // Тот же канал комментариев, показанный целиком: посты канала и все сообщения в одной ленте по
+    // времени, комментарий — ответ на свой пост. Писать можно и без привязки к посту.
+
+    /** Открыто обсуждение этого канала: {serverId, from} (`from` — пост, из ветки которого пришли), иначе null. */
+    activeSpaceDiscussion() {
+        const state = this.S.spaceDiscussion;
+        const info = this.spaceThreadInfo();
+        if (this.S.navMode !== 'servers' || !state || this.S.spaceThread || !info || state.serverId !== info.server.id || this.S.activeChannel !== info.space.commentChannelId) return null;
+        return state;
+    }
+
+    /**
+     * Посты и сообщения обсуждения по времени. Правка и реакция подменяют объект внутри того же
+     * списка, поэтому память сверяется по самим сообщениям, а не по длине: пересортировка только
+     * когда что-то из них сменилось.
+     */
+    spaceDiscussionMessages() {
+        const server = this.currentServer();
+        const posts = this.S.serverChats?.[`${server.id}:${server.space.postChannelId}`] || [];
+        const talk = this.S.serverChats?.[`${server.id}:${server.space.commentChannelId}`] || [];
+        const source = posts.concat(talk);
+        const memo = this._spaceDiscussionMemo;
+        if (memo && memo.source.length === source.length && source.every((msg, i) => msg === memo.source[i])) return memo.list;
+        const list = source.slice().sort((a, b) => this.compareMessagesByTime(a, b));
+        this._spaceDiscussionMemo = { source, list };
+        return list;
+    }
+
+    /** Кнопка справа в шапке: из ленты постов или ветки — в обсуждение, из обсуждения — обратно. */
+    toggleSpaceDiscussion() {
+        const state = this.activeSpaceDiscussion();
+        if (!state) {
+            this.openSpaceDiscussion(this.activeSpaceThread()?.postId || '');
+        } else if (state.from && this.findMessageById(state.from)) {
+            this.openSpaceThread(state.from);
+        } else {
+            this.closeSpaceThread();
+        }
+    }
+
+    openSpaceDiscussion(fromPostId = '') {
+        const info = this.spaceThreadInfo();
+        if (!info) return;
+        const key = `${info.server.id}:${info.space.commentChannelId}`;
+        this.slideSpaceMessages('forward', () => {
+            this.S.spaceThread = null;
+            this.S.spaceDiscussion = { serverId: info.server.id, from: String(fromPostId || '') };
+            // Цитата ветки не должна переехать в общее сообщение.
+            this.cancelComposerContext();
+            // Из ветки канал уже выбран, и setActiveChannel ничего не делает — отмечаем и рисуем сами.
+            this.setActiveChannel(info.space.commentChannelId);
+            this.markConversationRead(true, key);
+            this.clearChannelUnread(key);
+            this.requestMessagesScroll('bottom');
+            this.scheduleRenderMessages();
+            this.renderServerToolbar();
+            this.updateSendButtonState();
+        });
+        this.syncTaskbarBadge();
+        this.clearConversationNotifications?.(key);
+        // Из ветки — к тому же посту в общей ленте.
+        if (fromPostId) setTimeout(() => { if (this.activeSpaceDiscussion()) this.scrollToMessage(fromPostId); }, 450);
+        void this.fillSpaceComments(info.server);
+    }
+
+    /** «Назад» внутри канала (кнопка телефона, свайп): из обсуждения — откуда пришли, из ветки — к постам. */
+    stepBackInSpace() {
+        if (this.activeSpaceDiscussion()) { this.toggleSpaceDiscussion(); return true; }
+        if (this.activeSpaceThread()) { this.closeSpaceThread(); return true; }
+        return false;
+    }
+
     // ---- Профиль группы и канала: колонка справа, как у человека (profile_side.js) ----
 
     async openSpaceProfile(serverId) {
@@ -284,7 +357,7 @@ ZaliMixin(ZaliInterface, class {
     isServerMessageAttended(key, msg) {
         if (!this.isServerChatAttended(key)) return false;
         const server = this.spaceByCommentKey(key);
-        return !server || this.S.spaceThread?.postId === this.spaceCommentPostId(server, msg);
+        return !server || !!this.activeSpaceDiscussion() || this.S.spaceThread?.postId === this.spaceCommentPostId(server, msg);
     }
 
     /** Непрочитанные ответы на мои комментарии по всем постам — столько и должен показывать счётчик. */
@@ -317,20 +390,31 @@ ZaliMixin(ZaliInterface, class {
     messageViewKey() {
         if (this.S.navMode !== 'servers') return String(this.S.current || '').trim();
         const key = this.currentServerChatKey();
+        if (this.activeSpaceDiscussion?.()) return `${key}#all`;
         const thread = this.activeSpaceThread?.();
         return thread ? `${key}#${thread.postId}` : key;
     }
 
-    /** На экране лента постов этого канала, а сообщение — комментарий: под постом меняется счётчик. */
+    /**
+     * Сообщения этого ключа видны в открытой ленте, хотя выбран другой канал: под постом меняется
+     * счётчик комментариев, а в обсуждении стоят сами посты.
+     */
     spaceFeedShowsCommentsOf(key) {
+        if (this.spaceDiscussionShowsPosts(key)) return true;
         const server = this.spacePostFeedServer();
         return !!server?.space.commentChannelId && key === `${server.id}:${server.space.commentChannelId}`;
+    }
+
+    spaceDiscussionShowsPosts(key) {
+        const state = this.activeSpaceDiscussion?.();
+        const space = state && this.currentServer()?.space;
+        return !!space && key === `${state.serverId}:${space.postChannelId}`;
     }
 
     /** Лента ветки, как в Telegram: сам пост, под ним комментарии. */
     spaceThreadMessages(thread) {
         const server = this.currentServer();
-        const post = this.findMessageById(thread.postId)?.msg;
+        const post = this.findMessageById(thread.postId)?.msg || thread.post;
         const comments = this.spaceCommentsOf(server, thread.postId);
         return post ? [post, ...comments] : comments;
     }
@@ -339,6 +423,10 @@ ZaliMixin(ZaliInterface, class {
     messageSpaceChannel(msg) {
         const feed = this.spacePostFeedServer();
         if (feed) return feed;
+        if (msg && this.activeSpaceDiscussion?.()) {
+            const server = this.currentServer();
+            return String(msg.channelId || '') === server.space.postChannelId ? server : null;
+        }
         if (!this.S.spaceThread || !msg) return null;
         const thread = this.activeSpaceThread();
         return thread && String(msg.id || '') === thread.postId ? this.currentServer() : null;
@@ -347,6 +435,7 @@ ZaliMixin(ZaliInterface, class {
     /** Пустая лента группы, канала или ветки: [заголовок, подсказка]. */
     spaceEmptyText(server) {
         if (this.activeSpaceThread()) return ['Комментариев пока нет', 'Напишите первый'];
+        if (this.activeSpaceDiscussion()) return ['Пока тихо', 'Напишите первым'];
         if (server.space.kind === 'group') return ['Нет сообщений', 'Начните разговор'];
         return ['Постов пока нет', server.canManage ? 'Опубликуйте первый' : 'Здесь появятся посты канала'];
     }
@@ -359,12 +448,17 @@ ZaliMixin(ZaliInterface, class {
             .filter(Boolean).join(' · ');
     }
 
-    /** Черта между постом и комментариями. */
-    spaceThreadSeparatorHTML(count) {
-        const label = count
-            ? `${count} ${this.ruPlural(count, 'комментарий', 'комментария', 'комментариев')}`
-            : 'Комментариев пока нет';
-        return `<div class="date-sep space-thread-sep"><span>${label}</span></div>`;
+    /** Подпись под постом, пока комментариев нет. */
+    spaceThreadEmptyHTML() {
+        return '<div class="date-sep space-thread-sep"><span>Комментариев пока нет</span></div>';
+    }
+
+    /** Заголовок ветки — число комментариев, как в Telegram. */
+    spaceThreadTitle() {
+        const thread = this.activeSpaceThread();
+        if (!thread) return '';
+        const count = this.spaceCommentsOf(this.currentServer(), thread.postId).length;
+        return count ? `${count} ${this.ruPlural(count, 'комментарий', 'комментария', 'комментариев')}` : 'Комментарии';
     }
 
     /**
@@ -427,7 +521,8 @@ ZaliMixin(ZaliInterface, class {
      * «N комментариев», стрелка. Пустая вне ленты постов канала с комментариями.
      */
     spaceCommentsFooter(msg) {
-        const server = this.spacePostFeedServer();
+        // Подвал «N комментариев» — у постов ленты и обсуждения; в ветке пост уже стоит над ними.
+        const server = this.spacePostFeedServer() || (this.activeSpaceDiscussion() ? this.messageSpaceChannel(msg) : null);
         const postId = String(msg?.id || '').trim();
         // Пост ещё отправляется — его id временный, и комментарий к нему потерялся бы.
         if (!server?.space.commentChannelId || !postId || msg.status === 'sending' || msg.status === 'error') return '';
@@ -511,12 +606,22 @@ ZaliMixin(ZaliInterface, class {
         const found = info ? this.findMessageById(postId) : null;
         const quote = found ? this.buildReplyQuote(found.msg) : null;
         if (!quote) return;
+        // Как в Telegram: ветка открывается с поста. С непрочитанными — внизу, у них.
+        const fromStart = !this.spaceCommentsUnread(info.server, quote.id);
         this.slideSpaceMessages('forward', () => {
-            this.S.spaceThread = { serverId: info.server.id, postId: quote.id, quote };
+            // `post` — снимок на случай, если лента постов уедет из памяти, пока ветка открыта.
+            // Пришли из обсуждения — черновик ответа оттуда здесь не нужен.
+            if (this.S.spaceDiscussion) this.cancelComposerContext();
+            this.S.spaceDiscussion = null;
+            this.S.spaceThread = { serverId: info.server.id, postId: quote.id, quote, post: found.msg };
             this.setActiveChannel(info.space.commentChannelId);
+            this.requestMessagesScroll(fromStart ? 'top' : 'bottom');
             this.markSpaceCommentsRead(info.server, quote.id);
             this.armSpaceThreadReply();
             this.scheduleRenderMessages();
+            // Из обсуждения канал уже выбран — плейсхолдер поля и кнопка шапки сами не обновятся.
+            this.renderServerToolbar();
+            this.updateSendButtonState();
         });
         const key = `${info.server.id}:${info.space.commentChannelId}`;
         if (!Number(this.S.channelUnread?.[key] || 0)) this.clearConversationNotifications?.(key);
@@ -535,8 +640,15 @@ ZaliMixin(ZaliInterface, class {
         for (let attempt = 0; attempt < 32; attempt += 1) {
             const comment = messageId ? (this.S.serverChats?.[key] || []).find(msg => msg.id === messageId) : null;
             const postId = comment ? this.spaceCommentPostId(server, comment) : '';
-            if (postId && this.findMessageById(postId)) {
+            const found = postId ? this.findMessageById(postId) : null;
+            if (found && found.serverKey === `${server.id}:${server.space.postChannelId}`) {
                 this.openSpaceThread(postId);
+                return;
+            }
+            // Ответили на сообщение обсуждения, не привязанное к посту, — ветки у него нет.
+            if (found && found.serverKey === key) {
+                this.openSpaceDiscussion();
+                setTimeout(() => { if (this.activeSpaceDiscussion()) this.scrollToMessage(messageId); }, 450);
                 return;
             }
             await new Promise(resolve => setTimeout(resolve, 250));
@@ -548,6 +660,7 @@ ZaliMixin(ZaliInterface, class {
         const info = this.spaceThreadInfo();
         this.slideSpaceMessages('back', () => {
             this.S.spaceThread = null;
+            this.S.spaceDiscussion = null;
             if (info) this.setActiveChannel(info.space.postChannelId);
         });
     }
@@ -613,9 +726,22 @@ ZaliMixin(ZaliInterface, class {
         setTimeout(go, 200);
     }
 
+    /** Отправил комментарий с начала ветки — лента доезжает до него. */
+    followSpaceThreadEnd() {
+        if (!this.activeSpaceThread()) return;
+        const box = document.getElementById('msgs');
+        if (!box) return;
+        this.markProgrammaticScroll?.();
+        box.scrollTop = box.scrollHeight;
+        this.pinToBottomAfterLayout?.(box);
+        this.scheduleRenderMessages();
+    }
+
     /** Поле ввода в ветке всегда отвечает на пост — и после отправки. */
     armSpaceThreadReply() {
-        const thread = this.S.spaceThread;
+        // Только ветка на экране: S.spaceThread переживает уход в личку, и после каждой отправки
+        // там снова ставился ответ на пост канала.
+        const thread = this.activeSpaceThread();
         if (!thread || this.S.editDraft) return;
         this.S.replyDraft = thread.quote;
         this.renderComposerContext();
@@ -628,16 +754,29 @@ ZaliMixin(ZaliInterface, class {
      */
     spaceThreadReplyQuote(draft) {
         const thread = this.activeSpaceThread();
-        if (!thread) return null;
+        if (!thread) return this.spaceDiscussionReplyQuote(draft);
         if (!draft || draft.id === thread.postId) return thread.quote;
         const liveId = String(this.findMessageById(draft.id)?.msg.id || '').trim();
         return { ...draft, id: liveId || draft.id, root: thread.postId };
+    }
+
+    /** Ответ на комментарий из обсуждения тоже несёт свой пост (`root`), как из ветки. Иначе null. */
+    spaceDiscussionReplyQuote(draft) {
+        if (!draft || !this.activeSpaceDiscussion()) return null;
+        const server = this.currentServer();
+        const target = this.findMessageById(draft.id)?.msg;
+        if (!target || String(target.channelId || '') !== server.space.commentChannelId) return null;
+        const root = this.spaceCommentPostId(server, target);
+        const posts = this.S.serverChats?.[`${server.id}:${server.space.postChannelId}`] || [];
+        if (!root || !posts.some(post => post.id === root)) return null;
+        return { ...draft, id: String(target.id || draft.id), root };
     }
 
     composerSpacePlaceholder() {
         const space = this.currentServer()?.space;
         if (!space) return '';
         if (this.activeSpaceThread()) return 'Комментарий...';
+        if (this.activeSpaceDiscussion()) return 'Сообщение...';
         return space.kind === 'channel' ? 'Новый пост...' : '';
     }
 
@@ -645,13 +784,29 @@ ZaliMixin(ZaliInterface, class {
     activeSpaceThread() {
         const thread = this.S.spaceThread;
         const info = this.spaceThreadInfo();
-        if (!thread || !info || thread.serverId !== info.server.id || this.S.activeChannel !== info.space.commentChannelId) return null;
+        // navMode: в личке activeServer и activeChannel остаются от канала — цитата поста уезжала в личные сообщения.
+        if (this.S.navMode !== 'servers' || !thread || !info || thread.serverId !== info.server.id || this.S.activeChannel !== info.space.commentChannelId) return null;
         return thread;
     }
 
     /** Группы и каналы пользователя. */
     spaceServers() {
         return (this.S.servers || []).filter(server => server && server.space);
+    }
+
+    /** Кнопка «Обсуждение» в шапке: есть только у канала с комментариями, нажата — пока обсуждение открыто. */
+    syncSpaceDiscussionButton() {
+        const btn = document.getElementById('spaceDiscussionBtn');
+        if (!btn) return;
+        const info = this.S.navMode === 'servers' ? this.spaceThreadInfo() : null;
+        const state = info ? this.activeSpaceDiscussion() : null;
+        const onSpace = !!info && [info.space.postChannelId, info.space.commentChannelId].includes(this.S.activeChannel);
+        btn.hidden = !onSpace;
+        if (!onSpace) return;
+        const label = !state ? 'Обсуждение' : (state.from ? 'К комментариям поста' : 'К постам');
+        btn.title = label;
+        btn.setAttribute('aria-label', label);
+        btn.setAttribute('aria-pressed', String(!!state));
     }
 
     spaceKindLabel(space) {
@@ -785,6 +940,7 @@ ZaliMixin(ZaliInterface, class {
      */
     leaveLostSpace(server) {
         this.S.spaceThread = null;
+        this.S.spaceDiscussion = null;
         this.setNavMode('dm');
         if (this.isMobileLayout()) this.openChatView({ showList: true });
         if (this._leavingSpaceId === server.id) return;
@@ -854,6 +1010,7 @@ ZaliMixin(ZaliInterface, class {
         const server = (this.S.servers || []).find(item => item && item.id === serverId && item.space);
         if (!server) return;
         this.S.spaceThread = null;
+        this.S.spaceDiscussion = null;
         this.setActiveServer(server.id, { persist: true });
         const post = server.space.postChannelId;
         if (post && (server.channels || []).some(ch => ch.id === post) && this.S.activeChannel !== post) {

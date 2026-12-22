@@ -490,6 +490,7 @@ ZaliMixin(ZaliInterface, class {
             });
         }
 
+        document.getElementById('spaceDiscussionBtn')?.addEventListener('click', () => this.toggleSpaceDiscussion());
         const serverMenuBtn = document.getElementById('serverMenuBtn');
         if (serverMenuBtn) {
             serverMenuBtn.addEventListener('click', () => {
@@ -532,9 +533,8 @@ ZaliMixin(ZaliInterface, class {
         const chatBackBtn = document.getElementById('chatBackBtn');
         if (chatBackBtn) {
             chatBackBtn.addEventListener('click', () => this.outsideInteraction(() => {
-                // Из ветки комментариев — к постам канала, а не сразу к списку чатов.
-                if (this.activeSpaceThread?.()) this.closeSpaceThread();
-                else this.openChatView({ showList: true });
+                // Из ветки или обсуждения — шаг внутри канала, а не сразу к списку чатов.
+                if (!this.stepBackInSpace?.()) this.openChatView({ showList: true });
             }));
         }
 

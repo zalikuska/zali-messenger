@@ -9,6 +9,10 @@
 //! - **Неактивен** — в сети, но ни на одном устройстве давно ничего не делали:
 //!   `idleMinutes` из `device_activity` (0, пока хоть одно устройство активно). Порог
 //!   луны (15 минут) и её фазы решает клиент — так же, как для своей точки.
+//! - **С телефона** (`phone`) — отдельная метка: есть живой сокет телефона, а за
+//!   компьютером сейчас никого. Телефон узнаётся по `User-Agent` апгрейда, так что
+//!   старым клиентам обновляться не нужно. Открытый на компьютере, но брошенный
+//!   мессенджер метке не мешает, если телефон трогали позже него (`on_phone`).
 //! - **Кто видит.** Контакты (в любую сторону), собеседники по личке, друзья и
 //!   участники общих серверов. Отношение симметрично, поэтому «кому разослать
 //!   перемену» и «чей статус отдать» — один запрос (`presence_audience`). Всем
@@ -61,6 +65,44 @@ pub(crate) fn is_online(state: &AppState, username: &str) -> bool {
         .push_presence
         .iter()
         .any(|entry| entry.username == username && entry.last_inbound.elapsed() <= ONLINE_FRESH)
+}
+
+/// Апгрейд пришёл с телефона: Android-приложение ходит через OkHttp со своим
+/// `User-Agent`, iOS-приложение называет себя само, телефонный браузер (и PWA) —
+/// iPhone или «Android … Mobile» (планшет без `Mobile` телефоном не считается).
+pub(crate) fn is_phone_client(headers: &axum::http::HeaderMap) -> bool {
+    let Some(agent) = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let agent = agent.to_ascii_lowercase();
+    agent.starts_with("okhttp/")
+        || agent.starts_with("zalimessenger-ios")
+        || agent.contains("iphone")
+        || agent.contains("ipod")
+        || (agent.contains("android") && agent.contains("mobile"))
+}
+
+/// Человек сейчас «с телефона»: живой сокет телефона есть, и либо других живых
+/// сокетов нет, либо на них давно ничего не делали, а телефон трогали позже.
+pub(crate) fn on_phone(state: &AppState, username: &str) -> bool {
+    let mut phones: Vec<Option<String>> = Vec::new();
+    let mut others: Vec<Option<String>> = Vec::new();
+    for entry in state.push_presence.iter() {
+        if entry.username == username && entry.last_inbound.elapsed() <= ONLINE_FRESH {
+            let list = if entry.phone { &mut phones } else { &mut others };
+            list.push(entry.device_id.clone());
+        }
+    }
+    if phones.is_empty() {
+        return false;
+    }
+    if others.is_empty() {
+        return true;
+    }
+    crate::device_activity::phone_used_last(state, username, &phones, &others)
 }
 
 /// Кто вправе видеть статус `username` (и чей статус вправе видеть он сам).
@@ -117,6 +159,7 @@ pub(crate) async fn publish_presence(state: &Arc<AppState>, username: &str) {
         "username": username,
         "online": online,
         "idleMinutes": idle,
+        "phone": online && on_phone(state, username),
         "lastSeen": last_seen,
     });
     let audience = presence_audience(state, username).await;
@@ -136,9 +179,10 @@ pub(crate) async fn publish_presence(state: &Arc<AppState>, username: &str) {
     }
 }
 
-/// Сокет открылся: если человек до этого был не в сети — сообщить.
-pub(crate) fn connection_opened(state: &Arc<AppState>, username: &str, was_online: bool) {
-    if was_online {
+/// Сокет открылся: если человек до этого был не в сети (или сменилась метка «с
+/// телефона») — сообщить.
+pub(crate) fn connection_opened(state: &Arc<AppState>, username: &str, was_online: bool, was_phone: bool) {
+    if was_online && on_phone(state, username) == was_phone {
         return;
     }
     let state = Arc::clone(state);
@@ -148,8 +192,20 @@ pub(crate) fn connection_opened(state: &Arc<AppState>, username: &str, was_onlin
 
 /// Сокет закрылся: через `OFFLINE_GRACE`, если других живых сокетов так и не
 /// появилось, — «вышел».
-pub(crate) fn connection_closed(state: &Arc<AppState>, username: &str) {
+pub(crate) fn connection_closed(state: &Arc<AppState>, username: &str, was_phone: bool) {
     if is_online(state, username) {
+        // Остался другой сокет: метка могла смениться. Ждём ту же паузу, чтобы
+        // переподключение компьютера не мигнуло телефоном.
+        if on_phone(state, username) != was_phone {
+            let state = Arc::clone(state);
+            let username = username.to_string();
+            tokio::spawn(async move {
+                tokio::time::sleep(OFFLINE_GRACE).await;
+                if is_online(&state, &username) && on_phone(&state, &username) != was_phone {
+                    publish_presence(&state, &username).await;
+                }
+            });
+        }
         return;
     }
     let state = Arc::clone(state);
@@ -210,7 +266,7 @@ pub(crate) async fn get_presence(
     let mut users = serde_json::Map::new();
     for name in online.iter().filter(|name| audience.contains(*name)) {
         let idle = crate::device_activity::user_idle_minutes(&state, name);
-        users.insert(name.clone(), json!({ "idleMinutes": idle }));
+        users.insert(name.clone(), json!({ "idleMinutes": idle, "phone": on_phone(&state, name) }));
     }
     let mut offline: Vec<String> = audience.iter().filter(|name| !online.contains(*name)).cloned().collect();
     offline.sort();
@@ -242,6 +298,51 @@ mod tests {
         state.push_presence.get_mut(&id).unwrap().last_inbound =
             Instant::now() - ONLINE_FRESH - Duration::from_secs(1);
         assert!(!is_online(&state, "alice"), "полуоткрытый сокет не держит «в сети»");
+    }
+
+    #[test]
+    fn phone_is_told_by_user_agent() {
+        let phone = |agent: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(axum::http::header::USER_AGENT, agent.parse().unwrap());
+            is_phone_client(&headers)
+        };
+        assert!(phone("okhttp/4.12.0"));
+        assert!(phone("ZaliMessenger-iOS"));
+        assert!(phone("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148"));
+        assert!(phone("Mozilla/5.0 (Linux; Android 14; K) Chrome/130 Mobile Safari/537.36"));
+        assert!(!phone("Mozilla/5.0 (Linux; Android 14; K) Chrome/130 Safari/537.36"));
+        assert!(!phone("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605.1.15"));
+        assert!(!phone("ZaliMessenger/123 CFNetwork/1490 Darwin/23.0.0"));
+        assert!(!is_phone_client(&axum::http::HeaderMap::new()));
+    }
+
+    #[tokio::test]
+    async fn phone_mark_yields_to_computer_in_use() {
+        let state = state().await;
+        let phone = register_connection_presence(&state, "alice");
+        {
+            let mut entry = state.push_presence.get_mut(&phone).unwrap();
+            entry.phone = true;
+            entry.device_id = Some("phone".into());
+        }
+        assert!(on_phone(&state, "alice"), "только телефон");
+
+        let desk = register_connection_presence(&state, "alice");
+        state.push_presence.get_mut(&desk).unwrap().device_id = Some("desk".into());
+        crate::device_activity::note_device_activity(&state, "alice", "desk", 0, Some("desktop"));
+        crate::device_activity::note_device_activity(&state, "alice", "phone", 0, Some("mobile"));
+        assert!(!on_phone(&state, "alice"), "за компьютером работают");
+
+        state.device_activity.get_mut("alice").unwrap().get_mut("desk").unwrap().last_active -= 3600;
+        assert!(on_phone(&state, "alice"), "компьютер брошен, телефон в руках");
+
+        state.device_activity.get_mut("alice").unwrap().get_mut("phone").unwrap().last_active -= 7200;
+        assert!(!on_phone(&state, "alice"), "телефон трогали раньше компьютера");
+
+        state.push_presence.remove(&desk);
+        assert!(on_phone(&state, "alice"));
+        assert!(!on_phone(&state, "bob"));
     }
 
     #[tokio::test]

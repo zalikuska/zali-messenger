@@ -88,6 +88,12 @@ $env:ZALI_WS_BASE_URL  = "wss://msgs.zalikus.org"
 опубликованную версию — пересобирать инсталлятор на каждый релиз не нужно,
 только `POST /api/version`.
 
+**Сайт отдаёт именно установщик:** job `web` в `build.yml` берёт артефакт job
+`windows-installer` и кладёт его в дерево сайта
+(`build_site_dist.py --windows-installer` → `msg.zalikus.org/ZaliMessengerOnlineSetup.exe`);
+без ключа кнопка Windows остаётся на exe релиза. `/api/version` по-прежнему отдаёт голый
+exe — им пользуются апдейтер и сам установщик.
+
 Требуется [Inno Setup](https://jrsoftware.org/isinfo.php) **6.7+** (`ISCC.exe` в PATH):
 тёмная тема мастера (`WizardStyle=modern dark hidebevels` — 6.6), цвет страниц
 `WizardBackColor=#090b0e` (= `--bg`, 6.7), PNG-картинки (6.5.2). Старый компилятор

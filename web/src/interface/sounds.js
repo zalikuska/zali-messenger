@@ -616,6 +616,7 @@ self.onmessage = (event) => {
         if (this.voiceSoundsEnabled()) {
             for (const sound of this.soundCatalog('voice')) queue.push(['voice', sound.id]);
         }
+        const still = { quiet: 1200, limit: 60000 };
         const step = () => {
             const next = queue.shift();
             const ctx = this.sound.ctx;
@@ -631,10 +632,13 @@ self.onmessage = (event) => {
             // Раньше soundBuffer() считал здесь же синхронно — 50+ мс на компьютере и в
             // разы больше на телефоне, длинная задача после первого касания (замер
             // 2026-11-15: 56 мс). Без воркера — как прежде, по звуку на простой.
-            const next2 = () => (this.sound.worker ? step() : idle(step, 8000));
+            const next2 = () => (this.sound.worker ? this.whenMobileQuiet(step, still) : idle(step, 8000));
             this.soundBufferAsync(kind, id, ctx).then(next2, next2);
         };
-        idle(step, 5000);
+        // Первое касание — обычно вкладка: чтение базы и копии звуков ложились прямо на её въезд (2026-12-22).
+        // Простой браузера приходит и посреди въезда (главный поток там свободен) — тишину проверяем ещё раз внутри.
+        const first = () => { if (this.mobileInTransition?.()) this.whenMobileQuiet(first, still); else step(); };
+        this.whenMobileQuiet(() => idle(first, 5000), still);
     }
 
     // ── Голосовой канал ───────────────────────────────────────────────────────

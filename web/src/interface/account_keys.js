@@ -997,8 +997,6 @@ ZaliMixin(ZaliInterface, class {
     // Проверенные версии ключа аккаунта `user` и их статус относительно закрепления:
     //   none     — ключа нет (старый клиент, аккаунт не переведён);
     //   ok       — закреплённый ключ или его подписанное продолжение;
-    //   changed  — ключ сменился без подписи прежним (сброс пароля — или подмена):
-    //              ждёт подтверждения человеком;
     //   withheld — ключ был закреплён, а сервер его больше не показывает.
     async accountKeysOf(user, { fresh = false } = {}) {
         const owner = String(user || '').trim().toLowerCase();
@@ -1093,11 +1091,18 @@ ZaliMixin(ZaliInterface, class {
                 this.saveAccountKeyPin(owner, { ...pin, version: info.current.version, sig: info.current.publicKey.sig, at: new Date().toISOString() });
                 info.pin = this.loadAccountKeyPins()[owner];
             }
-            info.status = 'ok';
         } else {
-            info.status = 'changed';
-            this.warnAccountKeyChanged(owner, pin);
+            // Ключ сменился без подписи прежним (сброс пароля). Принимаем сразу, без
+            // подтверждения (решение пользователя); отметка «сверен» снимается.
+            this.saveAccountKeyPin(owner, { version: info.current.version, sig: info.current.publicKey.sig, verified: false, at: new Date().toISOString() });
+            info.pin = this.loadAccountKeyPins()[owner];
+            this.addLogEntry({
+                type: 'WARN',
+                msg: `Ключи: ключ аккаунта ${owner} сменился без подписи прежним${pin.verified ? ' (код безопасности был сверен)' : ''} — принят новый`,
+                ts: new Date().toLocaleTimeString(),
+            });
         }
+        info.status = 'ok';
         return info;
     }
 
@@ -1111,42 +1116,6 @@ ZaliMixin(ZaliInterface, class {
         const [lo, hi] = idx < pinIdx ? [idx, pinIdx] : [pinIdx, idx];
         for (let i = lo + 1; i <= hi; i++) if (!info.versions[i].linkedToPrev) return false;
         return true;
-    }
-
-    warnAccountKeyChanged(owner, pin) {
-        if (!this._accountKeyWarned) this._accountKeyWarned = new Set();
-        if (this._accountKeyWarned.has(owner)) return;
-        this._accountKeyWarned.add(owner);
-        this.addLogEntry({
-            type: 'WARN',
-            msg: `Ключи: ключ аккаунта ${owner} сменился без подписи прежним${pin?.verified ? ' (код безопасности был сверен!)' : ''} — ключи переписок ему не отправляются, пока вы не подтвердите смену`,
-            ts: new Date().toLocaleTimeString(),
-        });
-        this.S.accountKeyChanged = { ...(this.S.accountKeyChanged || {}), [owner]: true };
-        this.updateAccountKeyNotice?.();
-    }
-
-    // Человек подтвердил смену ключа собеседника (сверил код или знает про сброс).
-    async confirmAccountKeyChange(user) {
-        const owner = String(user || '').trim().toLowerCase();
-        this.invalidateAccountKeysCache(owner);
-        const pins = this.loadAccountKeyPins();
-        const stale = pins[owner];
-        this.saveAccountKeyPin(owner, null);
-        const info = await this.accountKeysOf(owner, { fresh: true });
-        if (info.status !== 'ok') {
-            if (stale) this.saveAccountKeyPin(owner, stale);
-            throw new Error('Ключ собеседника не прошёл проверку');
-        }
-        this._accountKeyWarned?.delete(owner);
-        if (this.S.accountKeyChanged) delete this.S.accountKeyChanged[owner];
-        this.updateAccountKeyNotice?.();
-        // Подтверждённый ключ — сразу вывести ключ переписки на него.
-        if (this.S.navMode !== 'servers' && String(this.S.current || '').trim().toLowerCase() === owner) {
-            void this.resolveDerivedDmKey?.(owner, { reason: 'account-key-confirmed' });
-        }
-        void this.refreshIncomingDmKeys?.(owner, { reason: 'account-key-confirmed', force: true });
-        return info;
     }
 
     async markAccountKeyVerified(user, verified = true) {
@@ -1380,11 +1349,9 @@ ZaliMixin(ZaliInterface, class {
             this.rememberLegacyDevices(owner, devices);
             return { account: null, devices };
         }
-        // Ключ сменился без подписи прежним или закреплённый ключ пропал из справочника:
-        // до подтверждения человеком (account_keys_ui.js, диалог «Ключ … сменился») ключи
-        // переписки не уходят никуда — и старым устройствам тоже. «Известное» устройство
+        // Закреплённый ключ пропал из справочника: ключи переписки не уходят никуда — и старым устройствам тоже. «Известное» устройство
         // закреплено лишь по id, без ключа: подменить его открытый ключ сервер может.
-        if (info.status === 'changed' || info.status === 'withheld') {
+        if (info.status === 'withheld') {
             this.trace(`accountEnvelopeRoute hold owner=${owner} status=${info.status} devices=${(devices || []).length}`);
             return { account: null, devices: [], status: info.status };
         }

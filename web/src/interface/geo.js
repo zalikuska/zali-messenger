@@ -528,6 +528,8 @@ ZaliMixin(ZaliInterface, class {
                     const probe = await this.apiFetch('/api/geo/sprite/ofm.json', { interactive: false });
                     if (!probe?.ok) throw new Error(`сервер не отдаёт векторную подложку (${probe?.status})`);
                 }
+                // Разбор движка — одна задача на сотни миллисекунд: не под пальцем и не посреди перехода.
+                await new Promise((resolve) => this.whenMobileQuiet(resolve, { limit: 4000 }));
                 await window.ZaliLazy.load('maplibre');
                 if (!window.maplibregl || !window.ZaliGeoStyles) throw new Error('MapLibre не загрузился');
                 if (!geo.vectorDirect) {
@@ -545,6 +547,14 @@ ZaliMixin(ZaliInterface, class {
             geo.vectorReady.catch(() => { geo.vectorReady = null; });
         }
         return geo.vectorReady;
+    }
+
+    /** Кто уже пользовался картой — движок разобрать заранее, в тишине. Остальным он не нужен: память. */
+    geoWarmEngine() {
+        let used = false;
+        try { used = !!localStorage.getItem('zali_geo_view_v1'); } catch (e) {}
+        if (!used || !window.ZaliLazy) return;
+        this.whenMobileQuiet(() => { window.ZaliLazy.load('maplibre').catch(() => {}); }, { quiet: 2500, limit: Infinity });
     }
 
     geoVectorBase() {

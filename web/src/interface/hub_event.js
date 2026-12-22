@@ -48,7 +48,7 @@ ZaliMixin(ZaliInterface, class {
 
     setHubPackState(digest, status, error = '') {
         this._hubPack = digest ? { digest, status, error } : null;
-        if (this.isHubViewActive()) this.renderHub();
+        this.hubDataChanged();
     }
 
     /** Привести установленное в соответствие с объявленным. Вызовы идут по очереди. */
@@ -142,7 +142,7 @@ ZaliMixin(ZaliInterface, class {
     /** Вход и каждое переподключение: настройка и пакет подтягиваются заранее. */
     hubEventOnConnected() {
         void this.loadHubRemote({ force: true }).then(() => {
-            if (this.isHubViewActive()) this.renderHub();
+            this.hubDataChanged();
         });
     }
 

@@ -45,6 +45,12 @@ ZaliMixin(ZaliInterface, class {
             'shield-check': `<path d="M12 3.6l7 2.6v5.3c0 4.4-2.9 7.6-7 9-4.1-1.4-7-4.6-7-9V6.2z" ${t}/><path d="M8.8 12.1l2.3 2.3 4.2-4.5" stroke-width="1.7"/>`,
             calendar: `<rect x="4" y="5.6" width="16" height="14.4" rx="2.2" ${t}/><path d="M4 10h16M8.4 3.8v3.4M15.6 3.8v3.4"/><path d="M8 13.6h2.2M13.8 13.6H16M8 16.6h2.2" ${d}/>`,
             gamepad: `<path d="M7.4 8.2h9.2a4.4 4.4 0 0 1 4.3 3.5l.7 3.6a2.5 2.5 0 0 1-4.3 2.1l-1.7-1.8H8.4l-1.7 1.8a2.5 2.5 0 0 1-4.3-2.1l.7-3.6a4.4 4.4 0 0 1 4.3-3.5z" ${t}/><path d="M8 10.9v3M6.5 12.4h3"/><circle cx="15.6" cy="11.6" r=".9" fill="currentColor" stroke="none"/><circle cx="17.6" cy="13.4" r=".9" fill="currentColor" stroke="none"/>`,
+            // Вид недавних игр: дорожки с капсулами (шкала) и строки с плитками (список).
+            'game-scale': `<rect x="4.2" y="3.6" width="6" height="16.8" rx="3" ${t}/><rect x="13.8" y="3.6" width="6" height="16.8" rx="3" ${t}/><path d="M7.2 7.2v4.4M16.8 13.4v3.4" stroke-width="2.6"/>`,
+            'game-list': `<rect x="3.8" y="4.4" width="5.8" height="5.8" rx="1.7" ${t}/><rect x="3.8" y="13.8" width="5.8" height="5.8" rx="1.7" ${t}/><path d="M13.2 7.3h7M13.2 16.7h7" stroke-width="1.7"/>`,
+            scissors: `<circle cx="6.9" cy="17.3" r="2.7" ${t}/><circle cx="17.1" cy="17.3" r="2.7" ${t}/><path d="M8.5 15.1L16.2 4M15.5 15.1L7.8 4" stroke-width="1.7"/>`,
+            plus: '<path d="M12 5.6v12.8M5.6 12h12.8" stroke-width="1.9"/>',
+            minus: '<path d="M5.6 12h12.8" stroke-width="1.9"/>',
             tag: `<path d="M3.9 12.4V5.6a1.7 1.7 0 0 1 1.7-1.7h6.8l8.1 8.1a1.7 1.7 0 0 1 0 2.4l-6.4 6.4a1.7 1.7 0 0 1-2.4 0z" ${t}/><circle cx="8.4" cy="8.4" r="1.25" fill="currentColor" stroke="none"/><path d="M12.6 11.6l3.6 3.6" ${d}/>`,
             chat: `<path d="M4.4 6.6a2.2 2.2 0 0 1 2.2-2.2h10.8a2.2 2.2 0 0 1 2.2 2.2v7.2a2.2 2.2 0 0 1-2.2 2.2H11l-4.2 3.6V16h-.2a2.2 2.2 0 0 1-2.2-2.2z" ${t}/><path d="M8.4 9.4h7.2M8.4 12.4h4.4" ${d}/>`,
             pen: `<path d="M5 19l.9-3.9L16.3 4.7a1.9 1.9 0 0 1 2.7 0l.3.3a1.9 1.9 0 0 1 0 2.7L8.9 18.1z" ${t}/><path d="M14.6 6.4l3 3"/>`,

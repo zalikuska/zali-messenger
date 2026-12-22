@@ -38,12 +38,13 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
@@ -52,6 +53,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import androidx.compose.ui.viewinterop.AndroidView
@@ -157,6 +159,10 @@ class MainActivity : ComponentActivity() {
     // starts with no inline style on <html>.
     private var safeTopDp = 0f
     private var safeBottomDp = 0f
+    /** Высота клавиатуры для веба (`window.__zaliKeyboard`); -1 — вебвью сжимается сам (планшет). */
+    private var keyboardDp = -1f
+    /** Полоса навигации без вычета клавиатуры — для спрятанных экранов (`--m-safe-nav`). */
+    private var safeNavDp = 0f
 
     /**
      * Запрос камеры/микрофона из вебвью, ожидающий ответа ОС.
@@ -529,19 +535,33 @@ class MainActivity : ComponentActivity() {
             val insetTop = safeInsets.calculateTopPadding()
             // Клавиатура. Приложение edge-to-edge (targetSdk 35), и `adjustResize` окно
             // больше не ресайзит: поле ввода уходило ПОД клавиатуру, а `visualViewport`
-            // не менялся (`--kbd-inset` оставался 0). Поэтому вебвью сжимается по IME
-            // сам (`imePadding()` ниже), и `.input-area { bottom: 0 }` садится над ней.
+            // не менялся (`--kbd-inset` оставался 0). На телефоне вебвью НЕ сжимается: высота
+            // клавиатуры уходит в веб (`window.__zaliKeyboard`, mobile.js), и он сам поднимает
+            // содержимое — как на iOS. Сжатый вебвью обрезал старый кадр сразу, а новый был готов
+            // через ~0,2 с: всё это время вместо низа экрана стояла пустая полоса. На широком
+            // экране (раскладка «настольная», веб клавиатуру не разбирает) — сжатие по IME.
             //
             // IME-инсет считается от нижнего края экрана и включает полосу навигации, а
             // нижний отступ веба (`--m-safe-bottom`) резервирует именно её. Над клавиатурой
             // он был бы пустым зазором под полем ввода — вычитаем: остаётся только то, что
-            // клавиатура ещё не закрыла (непрерывно по ходу анимации).
-            val imeBottom = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
+            // клавиатура не закроет.
+            //
+            // `imeAnimationTarget`, а не `ime`: высота сообщается один раз, сразу конечная. С `ime` вебвью менял размер на
+            // каждом шаге анимации, а `--m-safe-bottom` на <html> на каждом же шаге пересчитывал
+            // стили всего документа — 60–140 мс до семи раз подряд (V2036, 2026-12-22).
+            @OptIn(ExperimentalLayoutApi::class)
+            val imeInsets = WindowInsets.imeAnimationTarget
+            val imeBottom = imeInsets.asPaddingValues().calculateBottomPadding()
             val insetBottom = (safeInsets.calculateBottomPadding().value - imeBottom.value)
                 .coerceAtLeast(0f).dp
-            LaunchedEffect(insetTop, insetBottom, webView) {
+            // Тот же порог, что `isMobileLayout()` в вебе.
+            val webHandlesKeyboard = LocalConfiguration.current.screenWidthDp <= 760
+            val keyboard = if (webHandlesKeyboard) imeBottom.value else -1f
+            LaunchedEffect(insetTop, insetBottom, keyboard, webView) {
+                keyboardDp = keyboard
                 safeTopDp = insetTop.value
                 safeBottomDp = insetBottom.value
+                safeNavDp = safeInsets.calculateBottomPadding().value
                 webView?.let { applySafeAreaInsets(it) }
             }
 
@@ -570,7 +590,8 @@ class MainActivity : ComponentActivity() {
 
             Box(Modifier.fillMaxSize().background(Color(uiBackground))) {
                 AndroidView(
-                    modifier = Modifier.fillMaxSize().imePadding(),
+                    modifier = if (webHandlesKeyboard) Modifier.fillMaxSize()
+                    else Modifier.fillMaxSize().windowInsetsPadding(imeInsets),
                     factory = { ctx ->
                         val wv = WebView(ctx)
                         // MUST be set explicitly, and MUST be MATCH_PARENT.
@@ -860,8 +881,13 @@ class MainActivity : ComponentActivity() {
             (function () {
               var r = document.documentElement;
               if (!r) return;
+              // Клавиатура первой: она читает размеры, а чтение после записи отступов считало бы
+              // стили всего документа дважды (2 × 30–60 мс на V2036).
+              window.__zaliKeyboardInset = ${if (keyboardDp >= 0f) keyboardDp.toString() else "null"};
+              if (window.__zaliKeyboard) window.__zaliKeyboard(window.__zaliKeyboardInset);
               r.style.setProperty('--m-safe-top', '${top}px');
               r.style.setProperty('--m-safe-bottom', '${bottom}px');
+              r.style.setProperty('--m-safe-nav', '${safeNavDp.coerceAtLeast(0f)}px');
             })();
             """.trimIndent(),
             null,

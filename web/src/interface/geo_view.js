@@ -52,7 +52,7 @@ ZaliMixin(ZaliInterface, class {
         // потока. В обработчике касания это съедало весь въезд экрана.
         const start = () => {
             if (!this.geoViewActive()) return;
-            this.geoEnsureMap();
+            this.geoEnsureMap()?.schedule();
             this.renderGeoView();
             void this.geoRefresh();
             this.geoSyncWatch();
@@ -118,6 +118,12 @@ ZaliMixin(ZaliInterface, class {
             onBasemap: (kind) => this.geoOnBasemap(kind),
             center: saved ? { lat: saved.lat, lon: saved.lon } : undefined,
             zoom: saved?.zoom,
+            // Телефон: с карты ушли или экраны едут — её кадр (первый — больше 100 мс) отнял бы такты у движения.
+            paused: () => {
+                if (!this.isMobileLayout?.()) return '';
+                if (!this.geoViewActive()) return 'hidden';
+                return this.mobileInTransition?.() ? 'busy' : '';
+            },
             onViewChange: (view) => {
                 geo.userMoved = true;
                 try { localStorage.setItem(GEO_VIEW_KEY, JSON.stringify(view)); } catch (e) {}

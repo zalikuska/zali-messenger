@@ -310,13 +310,20 @@ def main():
     android_web_dir = os.path.join(project_root, "apps", "android", "app", "src", "main", "assets", "web")
     if os.path.isdir(android_web_dir):
         print(f"📂 Копирование файлов в ассеты Android: {android_web_dir}")
-        shutil.copy2(html_path, os.path.join(android_web_dir, "index.html"))
+        # Без <link rel="icon">: значка вкладки в оболочке нет, а вебвью на каждую смену своей высоты
+        # (клавиатура) заново загружал icon.svg и рисовал его в главном потоке — 290–330 мс зависания
+        # на каждое открытие и закрытие клавиатуры (V2036, 2026-12-22).
+        with open(html_path, "r", encoding="utf-8") as f:
+            android_html = f.read()
+        android_html, icon_links = re.subn(r'[ \t]*<link rel="icon"[^>]*>\n', "", android_html)
+        if icon_links != 1:
+            raise SystemExit('❌ Ошибка: в web/index.html не найден <link rel="icon"> — проверь шаг 6b')
+        with open(os.path.join(android_web_dir, "index.html"), "w", encoding="utf-8") as f:
+            f.write(android_html)
         shutil.copy2(css_path, os.path.join(android_web_dir, "style.css"))
-        # <link rel="icon" href="icon.svg"> в index.html: без файла вебвью на каждой загрузке
-        # страницы тянул его из ассетов и получал «Unable to open asset URL» (52 раза в logcat).
-        icon_path = os.path.join(web_dir, "icon.svg")
-        if os.path.isfile(icon_path):
-            shutil.copy2(icon_path, os.path.join(android_web_dir, "icon.svg"))
+        stale_icon = os.path.join(android_web_dir, "icon.svg")
+        if os.path.isfile(stale_icon):
+            os.remove(stale_icon)
         with open(os.path.join(android_web_dir, "app.js"), "w", encoding="utf-8") as f:
             f.write(bundled_js)
 

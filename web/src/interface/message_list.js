@@ -9,7 +9,11 @@ ZaliMixin(ZaliInterface, class {
             const key = this.currentServerChatKey();
             const thread = this.activeSpaceThread?.();
             // Ветка: пост и все комментарии под ним, включая ответы на комментарии (spaces.js).
-            return this.withoutBlockedMessages(thread ? this.spaceThreadMessages(thread) : (this.S.serverChats[key] || []));
+            // Обсуждение: посты и все сообщения канала комментариев в одной ленте.
+            const list = thread ? this.spaceThreadMessages(thread)
+                : this.activeSpaceDiscussion?.() ? this.spaceDiscussionMessages()
+                : (this.S.serverChats[key] || []);
+            return this.withoutBlockedMessages(list);
         }
         return this.withoutBlockedMessages(this.S.chats[this.S.current] || []);
     }
@@ -338,6 +342,15 @@ ZaliMixin(ZaliInterface, class {
     // потока на CPU ×6 (замер 2026-12-08). Здесь браузер раскладывает уже после последнего чтения.
     scheduleStreamSidebarRender() {
         if (this._streamSidebarRaf) return;
+        // Телефон: экран едет — список перерисуется, когда он встанет.
+        if (this.mobileInTransition?.()) {
+            this._streamSidebarRaf = -1;
+            this.whenMobileQuiet(() => {
+                this._streamSidebarRaf = 0;
+                this.scheduleStreamSidebarRender();
+            }, { quiet: 0, limit: 1500 });
+            return;
+        }
         const run = () => {
             if (!this._streamSidebarRaf) return;
             cancelAnimationFrame(this._streamSidebarRaf);
@@ -424,7 +437,7 @@ ZaliMixin(ZaliInterface, class {
 
         // В ветке комментариев пустой список — это «комментариев пока нет», а не непрогруженная история:
         // восстановление из кеша тут возвращало «восстановлено» вечно, и лента не перерисовывалась вовсе.
-        if (isServers && (!Array.isArray(msgs) || msgs.length === 0) && !this.S.loading && !this.activeSpaceThread?.()) {
+        if (isServers && (!Array.isArray(msgs) || msgs.length === 0) && !this.S.loading && !this.activeSpaceThread?.() && !this.activeSpaceDiscussion?.()) {
             const restored = this.ensureServerConversationLoaded(this.S.activeServer, this.S.activeChannel);
             if (restored) {
                 this.trace(`renderMessages rerender restored server key=${this.currentServerChatKey()}`);
@@ -585,10 +598,11 @@ ZaliMixin(ZaliInterface, class {
         // как только окно доедет до предыдущего сообщения.
         let lastDate = winStart > 0 && renderedMsgs.length ? this.fmtDate(renderedMsgs[0].timestamp) : null;
         const threadPostId = this.activeSpaceThread?.()?.postId || '';
-        const threadSeparator = () => rows.push(this.spaceThreadSeparatorHTML(msgs.length - 1));
-        items.forEach((item, itemIndex) => {
+                items.forEach((item, itemIndex) => {
             const msg = item.msg;
-            if (threadPostId && itemIndex > 0 && String(items[itemIndex - 1].msg.id || '') === threadPostId) threadSeparator();
+            if (threadPostId && itemIndex > 0 && String(items[itemIndex - 1].msg.id || '') === threadPostId) {
+                lastDate = null; // пост отделяет от комментариев своя дата, даже в тот же день
+            }
             const isOut = this.isOutgoingMessage(msg);
             const isCall = msg.kind === 'call';
             const coinCard = !isCall ? this.parseCoinCard(msg.text) : null;
@@ -698,7 +712,7 @@ ZaliMixin(ZaliInterface, class {
                 html += `<div class="bwrap image-caption-wrap">
                     ${senderLabelHtml}
                     <div class="image-caption-media">${mediaHtml}</div>
-                    <div class="bubble image-caption-text msg-time-anchor"${hoverTimeLabel ? ` title="${this.esc(hoverTimeLabel)}"` : ''}>${this.renderReplyQuote(msg) || ''}${this.renderMessageText(msg.text, msg)}${this.spaceCommentsFooter?.(msg) || ''}${inlineTimeLabel ? `<span class="msg-time" aria-hidden="true">${this.esc(inlineTimeLabel)}</span>` : ''}</div>
+                    <div class="bubble image-caption-text msg-time-anchor"${hoverTimeLabel ? ` title="${this.esc(hoverTimeLabel)}"` : ''}>${this.renderReplyQuote(msg) || ''}${this.renderMessageText(msg.text, msg)}${inlineTimeLabel ? `<span class="msg-time" aria-hidden="true">${this.esc(inlineTimeLabel)}</span>` : ''}${this.spaceCommentsFooter?.(msg) || ''}</div>
                     ${this.renderMessageState(msg, isOut)}
                     ${this.renderMessageReactions(msg)}</div></div>`;
                 rows.push(html);
@@ -717,13 +731,13 @@ ZaliMixin(ZaliInterface, class {
             }
             html += `<div class="bwrap ${isCall ? 'call-wrap' : ''}">
                 ${senderLabelHtml}
-                ${`<div class="${bubbleClass}"${hoverTimeLabel ? ` title="${this.esc(hoverTimeLabel)}"` : ''}>${this.renderMessageBody(msg)}${this.spaceCommentsFooter?.(msg) || ''}${inlineTimeLabel ? `<span class="msg-time" aria-hidden="true">${this.esc(inlineTimeLabel)}</span>` : ''}</div>`}
+                ${`<div class="${bubbleClass}"${hoverTimeLabel ? ` title="${this.esc(hoverTimeLabel)}"` : ''}>${this.renderMessageBody(msg)}${inlineTimeLabel ? `<span class="msg-time" aria-hidden="true">${this.esc(inlineTimeLabel)}</span>` : ''}${this.spaceCommentsFooter?.(msg) || ''}</div>`}
                 ${this.renderMessageState(msg, isOut)}
                 ${!isCall ? this.renderMessageReactions(msg) : ''}</div></div>`;
             rows.push(html);
         });
 
-        if (threadPostId && msgs.length === 1 && String(msgs[0].id || '') === threadPostId) threadSeparator();
+        if (threadPostId && msgs.length === 1 && String(msgs[0].id || '') === threadPostId) rows.push(this.spaceThreadEmptyHTML());
 
         // Скелетон — только для пустой ленты. Нативные шеллы держат S.loading всё
         // время стартовой загрузки истории (setLoading), и раньше четыре серых

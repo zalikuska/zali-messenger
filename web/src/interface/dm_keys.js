@@ -44,7 +44,7 @@ const DM_INCOMING_REFRESH_MS = 60 * 1000;
 // одному ключу их не отличить, а выводимым ключом им писать бесполезно.
 const DM_CAPABILITY = 'dm-derived-v1';
 // Блокировки, при которых и вычисленный раньше ключ отправки не годится.
-const DM_HARD_BLOCKS = new Set(['peer-legacy', 'peer-key-changed']);
+const DM_HARD_BLOCKS = new Set(['peer-legacy']);
 
 ZaliMixin(ZaliInterface, class {
 
@@ -168,8 +168,6 @@ ZaliMixin(ZaliInterface, class {
         switch (reason) {
             case 'peer-legacy':
                 return 'Собеседнику нужно обновить приложение — до этого сообщения не отправляются';
-            case 'peer-key-changed':
-                return 'Ключ собеседника сменился — подтвердите его в профиле, чтобы писать дальше';
             case 'own-key-missing':
                 return 'Ключи аккаунта не открыты на этом устройстве — откройте их в настройках';
             case 'network':
@@ -370,10 +368,6 @@ ZaliMixin(ZaliInterface, class {
         if (!info?.current || info.status === 'none') {
             this.setDmKeyBlock(other, 'peer-legacy');
             return { key: '', error: 'peer-legacy' };
-        }
-        if (info.status !== 'ok') {
-            this.setDmKeyBlock(other, 'peer-key-changed');
-            return { key: '', error: 'peer-key-changed' };
         }
         // Ключ аккаунта есть, а флага нет — клиент 0.2b100–0.2b106: сообщение,
         // зашифрованное выводимым ключом, он не откроет.

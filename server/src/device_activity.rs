@@ -164,6 +164,8 @@ pub(crate) fn note_device_activity(
     // своего опроса (presence.rs).
     let was_away = state.device_activity.contains_key(username)
         && user_idle_minutes(state, username) >= crate::presence::IDLE_NOTICE_MINUTES;
+    // Взял телефон или вернулся за компьютер — метка «с телефона» меняется сразу.
+    let was_phone = crate::presence::on_phone(state, username);
     let persist = {
         let mut devices = state.device_activity.entry(username.to_string()).or_default();
         let entry = devices.entry(device_id.to_string()).or_insert(DeviceActivity {
@@ -189,7 +191,8 @@ pub(crate) fn note_device_activity(
             None
         }
     };
-    if was_away && user_idle_minutes(state, username) == 0 {
+    let returned = was_away && user_idle_minutes(state, username) == 0;
+    if returned || crate::presence::on_phone(state, username) != was_phone {
         let state = Arc::clone(state);
         let username = username.to_string();
         tokio::spawn(async move { crate::presence::publish_presence(&state, &username).await });
@@ -237,6 +240,33 @@ pub(crate) fn user_idle_minutes(state: &AppState, username: &str) -> i64 {
     }
     let last = devices.values().map(|activity| activity.last_active).max().unwrap_or(now);
     (now - last).max(0) / 60
+}
+
+/// Для метки «с телефона» (presence.rs): ни один из `others` сейчас не активен, а
+/// последнее действие на одном из `phones` — позже, чем на любом из них. Телефон без
+/// единого отчёта (iOS-приложение их не шлёт, а его сокет жив лишь пока оно на
+/// экране) считается только что использованным.
+pub(crate) fn phone_used_last(
+    state: &AppState,
+    username: &str,
+    phones: &[Option<String>],
+    others: &[Option<String>],
+) -> bool {
+    let now = now_secs();
+    let devices = state.device_activity.get(username);
+    let find = |id: &Option<String>| {
+        id.as_deref()
+            .and_then(|id| devices.as_ref().and_then(|devices| devices.get(id)))
+    };
+    if others.iter().filter_map(find).any(|activity| activity.is_active(now)) {
+        return false;
+    }
+    let phone = phones
+        .iter()
+        .map(|id| find(id).map_or(now, |activity| activity.last_active))
+        .max();
+    let other = others.iter().filter_map(find).map(|activity| activity.last_active).max();
+    phone > other
 }
 
 fn active_devices(state: &AppState, username: &str) -> HashSet<String> {
