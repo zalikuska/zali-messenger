@@ -1497,6 +1497,9 @@ ZaliMixin(ZaliInterface, class {
         document.getElementById('inputSpatialVoices')?.addEventListener('change', (event) => {
             this.setSpatialVoicesEnabled(!!event.target.checked);
         });
+        document.getElementById('inputDuckScreen')?.addEventListener('change', (event) => {
+            this.setScreenDuckEnabled(!!event.target.checked);
+        });
         document.getElementById('inputSpatialSpread')?.addEventListener('input', (event) => {
             this.setSpatialSpreadPercent(event.target.value);
         });
@@ -1998,10 +2001,12 @@ ZaliMixin(ZaliInterface, class {
         }
         if (closeSettings) {
             closeSettings.addEventListener('click', () => {
-                // Телефон, настройки из Хаба: стрелка уводит их вправо — назад в Хаб.
+                // Телефон: стрелка уводит вправо верхний слой — раздел (к меню) или сами настройки (в Хаб).
                 const layer = this.mobileHubTopLayer?.();
-                if (layer?.kind === 'settings' && this.mobileHubClose(layer)) return;
-                showChatView();
+                if ((layer?.kind === 'section' || layer?.kind === 'settings') && this.mobileHubClose(layer)) return;
+                // Телефон, настройки открыты не из Хаба: путь в шапке ведёт в Хаб, и стрелка тоже.
+                if (this.isMobileLayout()) this.openHubView();
+                else showChatView();
             });
         }
         const mobileMenuBtn = document.getElementById('mobileMenuBtn');

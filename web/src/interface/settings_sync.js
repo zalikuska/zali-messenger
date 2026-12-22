@@ -114,6 +114,7 @@ ZaliMixin(ZaliInterface, class {
                             rt: typeof p.ringtone === 'string' ? p.ringtone : '',
                             vs: p.voiceSounds !== false,
                             sv: p.spatialVoices === true,
+                            ds: p.duckScreen !== false,
                             ss: Number.isFinite(p.spatialSpread) ? p.spatialSpread : 0,
                         });
                     } catch (e) { return null; }
@@ -130,6 +131,7 @@ ZaliMixin(ZaliInterface, class {
                     if (typeof v.rt === 'string') this.audioPrefs.ringtone = v.rt;
                     if (typeof v.vs === 'boolean') this.audioPrefs.voiceSounds = v.vs;
                     if (typeof v.sv === 'boolean') this.audioPrefs.spatialVoices = v.sv;
+                    if (typeof v.ds === 'boolean') this.audioPrefs.duckScreen = v.ds;
                     if (Number.isFinite(v.ss)) this.audioPrefs.spatialSpread = Math.max(0, Math.min(100, v.ss));
                     this.applyAllRemoteBoost?.();
                     this.saveAudioPrefs();

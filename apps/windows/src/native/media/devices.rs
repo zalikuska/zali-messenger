@@ -150,6 +150,33 @@ pub fn capture_device(id: &str, allow_bluetooth: bool) -> Result<CaptureChoice> 
     })
 }
 
+/// Динамики, выбранные на странице (подпись `enumerateDevices`); пусто — по умолчанию.
+static CALL_SPEAKER: Mutex<String> = Mutex::new(String::new());
+
+/// `options.speakerLabel` страницы (`start` и `set_processing`); нет ключа — без изменений.
+pub fn set_call_speaker(options: &Value) {
+    if let (Some(label), Ok(mut guard)) = (options.get("speakerLabel").and_then(Value::as_str), CALL_SPEAKER.lock()) {
+        *guard = label.to_string();
+    }
+}
+
+/// Устройство, в которое сейчас играет звонок: выбранное на странице, иначе — по умолчанию.
+pub fn call_output(enumerator: &IMMDeviceEnumerator) -> Result<IMMDevice> {
+    let chosen = CALL_SPEAKER.lock().map(|s| s.clone()).unwrap_or_default();
+    unsafe {
+        if !chosen.is_empty() {
+            let active = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+            for i in 0..active.GetCount().unwrap_or(0) {
+                let Ok(device) = active.Item(i) else { continue };
+                if super::speaker_choice::same_speaker(&chosen, &friendly_name(&device)) {
+                    return Ok(device);
+                }
+            }
+        }
+        enumerator.GetDefaultAudioEndpoint(eRender, eConsole)
+    }
+}
+
 /// Частота, в которой устройство работает в общем режиме (`GetMixFormat`): 8000/16000 у
 /// Bluetooth Hands-Free — узкая/широкая телефонная полоса, 44100/48000 — обычное устройство.
 /// 0 — не удалось прочитать. Идёт в отчёт: «Discord звучит нормально, мы нет» разбирается

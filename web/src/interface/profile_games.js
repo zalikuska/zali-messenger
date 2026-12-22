@@ -131,7 +131,7 @@ ZaliMixin(ZaliInterface, class {
         this.changeGameScale(`[data-ps-zoom="${step}"]`, () => {
             this._profileGamesZoom = next;
             try { localStorage.setItem(ZaliInterface.GAMES_ZOOM_KEY, String(next)); } catch (e) { /* без хранилища */ }
-        });
+        }, { animate: true });
     }
 
     /** Вырезано ли со шкалы время, когда человек ни во что не играл. */
@@ -153,18 +153,20 @@ ZaliMixin(ZaliInterface, class {
     }
 
     /** Меняет шкалу так, что момент под её шапкой остаётся на месте; `button` — нажатая кнопка. */
-    changeGameScale(button, change) {
+    changeGameScale(button, change, { animate = false } = {}) {
         const find = (selector) => document.querySelector(`#profileSide ${selector}`);
         const scrollTop = find('.ps-scroll')?.scrollTop || 0;
         // Сколько px дорожек уже ушло под шапку и какому моменту это соответствует.
         const past = Math.max(0, (find('.ps-gt-top')?.getBoundingClientRect().bottom || 0) - (find('.ps-gt-days')?.getBoundingClientRect().top || 0));
         const moment = past ? this._gameScaleAxis?.momentAt(past) : undefined;
         const keyboard = !!document.activeElement?.matches?.(`${button}:focus-visible`);
+        const before = animate ? this.gameScaleShot() : null;
         change();
         this.hideGameTip();
         this.renderProfileSide();
         const scroller = find('.ps-scroll');
         if (scroller && moment !== undefined) scroller.scrollTop = scrollTop + this._gameScaleAxis.offsetOf(moment) - past;
+        this.animateGameScale(before);
         if (keyboard) find(`${button}:not(:disabled)`)?.focus({ preventScroll: true });
     }
 
@@ -265,7 +267,7 @@ ZaliMixin(ZaliInterface, class {
     }
 
     /**
-     * Полосы одной игры сверху вниз: `{top, bottom, sessions}`, px. Короткий сеанс — кружок
+     * Полосы одной игры сверху вниз: `{top, bottom, sessions, spans}`, px; `spans` — место каждого сеанса. Короткий сеанс — кружок
      * на своей середине, не вылезающий за дорожку. Фигуры, которые коснулись бы друг друга,
      * сливаются в одну капсулу; на крупном масштабе те же сеансы снова расходятся.
      */
@@ -282,8 +284,9 @@ ZaliMixin(ZaliInterface, class {
                 last.top = Math.min(last.top, top);
                 last.bottom = Math.max(last.bottom, top + height);
                 last.sessions.push(session);
+                last.spans.push([top, top + height]);
             } else {
-                bars.push({ top, bottom: top + height, sessions: [session] });
+                bars.push({ top, bottom: top + height, sessions: [session], spans: [[top, top + height]] });
             }
         }
         return bars;
@@ -309,7 +312,7 @@ ZaliMixin(ZaliInterface, class {
         const step = [3, 6, 12].find(hours => hours * dayPx / 24 >= ZaliInterface.GAME_SCALE_HOUR_GAP_PX) || 24;
         const hours = [];
         for (let hour = 24 - step; hour > 0; hour -= step) {
-            hours.push({ y: (day + (24 - hour) / 24) * dayPx, text: `${String(hour).padStart(2, '0')}:00` });
+            hours.push({ key: `h${day}-${hour}`, y: (day + (24 - hour) / 24) * dayPx, text: `${String(hour).padStart(2, '0')}:00` });
         }
         return hours;
     }
@@ -360,15 +363,20 @@ ZaliMixin(ZaliInterface, class {
                 end = Math.max(end + push, oldest * dayPx + piece.shift + DATE);
             }
             for (let day = newest + 1; day <= oldest; day += 1) days.push({ day, top: day * dayPx + piece.shift });
-            times.push({ y: at + TIME / 2 + 1, text: piece.live ? 'идёт' : this.gameClock(piece.to), edge: true });
+            times.push({ key: `to${pieces.indexOf(piece)}`, y: at + TIME / 2 + 1, text: piece.live ? 'идёт' : this.gameClock(piece.to), edge: true });
             for (let day = newest; day <= oldest; day += 1) {
-                for (const { y, text } of this.gameScaleHours(day, dayPx)) {
+                for (const { key, y, text } of this.gameScaleHours(day, dayPx)) {
                     const top = y + piece.shift;
-                    if (top > at + TIME * 1.5 + 2 && top < end - TIME * 1.5 - 2) times.push({ y: top, text });
+                    if (top > at + TIME * 1.5 + 2 && top < end - TIME * 1.5 - 2) times.push({ key, y: top, text });
                 }
             }
-            times.push({ y: end - TIME / 2 - 1, text: this.gameClock(from), edge: true });
-            own.forEach((list, lane) => bars[lane].push(...list.map(bar => ({ ...bar, top: bar.top + piece.shift, bottom: bar.bottom + piece.shift }))));
+            times.push({ key: `from${pieces.indexOf(piece)}`, y: end - TIME / 2 - 1, text: this.gameClock(from), edge: true });
+            own.forEach((list, lane) => bars[lane].push(...list.map(bar => ({
+                ...bar,
+                top: bar.top + piece.shift,
+                bottom: bar.bottom + piece.shift,
+                spans: bar.spans.map(span => span.map(y => y + piece.shift)),
+            }))));
             piece.end = end;
             at = end;
         }
@@ -535,7 +543,7 @@ ZaliMixin(ZaliInterface, class {
             ? this.gameScaleCutAxis(sessionsOf, dayStarts, dayPx, dot)
             : this.gameScaleFullAxis(days, dayPx);
         const bars = axis.bars || sessionsOf.map(sessions => this.gameScaleBars(sessions, dayStarts, dayPx, dot));
-        this._gameScaleAxis = axis;
+        this._gameScaleAxis = { ...axis, bars };
         const px = (value) => value.toFixed(1);
         const lanes = rows.map(({ name }, index) => {
             const marks = bars[index].map(bar => {
@@ -547,11 +555,11 @@ ZaliMixin(ZaliInterface, class {
         }).join('');
         const labels = axis.days.map(({ day, top }, index) => {
             const end = axis.days[index + 1]?.top ?? axis.height;
-            return `<div class="ps-gt-day" style="height:${this.esc(px(end - top))}px"><span class="ps-gt-date">${this.esc(this.gameScaleDayLabel(day, dayStarts[day + 1]))}</span></div>`;
+            return `<div class="ps-gt-day" data-gt-key="${this.esc(`d${day}`)}" style="height:${this.esc(px(end - top))}px"><span class="ps-gt-date">${this.esc(this.gameScaleDayLabel(day, dayStarts[day + 1]))}</span></div>`;
         }).join('');
-        const times = axis.times.map(({ y, text, edge }) => `<i class="${edge ? 'is-edge' : ''}" style="top:${this.esc(px(y))}px">${this.esc(text)}</i>`).join('');
+        const times = axis.times.map(({ key, y, text, edge }) => `<i data-gt-key="${this.esc(key)}" class="${edge ? 'is-edge' : ''}" style="top:${this.esc(px(y))}px">${this.esc(text)}</i>`).join('');
         // Место, где время вырезано, — пунктиром.
-        const cuts = (axis.cuts || []).map(y => `<i class="ps-gt-cut" style="top:${this.esc(px(y))}px"></i>`).join('');
+        const cuts = (axis.cuts || []).map((y, index) => `<i class="ps-gt-cut" data-gt-key="${this.esc(`c${index}`)}" style="top:${this.esc(px(y))}px"></i>`).join('');
         const sizes = { dot, tile, axis: axisPx, lanes: rows.length * (dot + 2) };
         const style = Object.entries(sizes).map(([name, value]) => `--gt-${name}:${value}px`).join(';');
         return `<section class="ps-gt${staggered ? ' is-staggered' : ''}" style="${this.esc(style)}">
@@ -599,7 +607,7 @@ ZaliMixin(ZaliInterface, class {
         if (!lane) return event.target.closest?.('[data-gt-title]') || null;
         let best = null;
         let distance = ZaliInterface.GAME_SCALE_REACH_PX;
-        for (const bar of lane.children) {
+        for (const bar of lane.querySelectorAll('[data-gt-title]')) {
             const rect = bar.getBoundingClientRect();
             const gap = Math.max(rect.top - event.clientY, event.clientY - rect.bottom, 0);
             if (gap <= distance) { best = bar; distance = gap; }

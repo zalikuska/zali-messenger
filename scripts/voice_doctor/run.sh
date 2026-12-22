@@ -51,8 +51,18 @@ run "dead graph: WebAudio path silent while RTP speaks → peer falls back to <a
     node scripts/voice_doctor/check_dead_graph.mjs
 run "bluetooth headset: its mic is not opened unless picked, sounds stay at 48 kHz (real client code)" \
     node scripts/voice_doctor/check_bluetooth_mic.mjs
+run "echo reference: the shell taps the speaker the call plays into (real client code)" \
+    node scripts/voice_doctor/check_echo_speaker.mjs
+run "audio ring: page stalls lose no syllables, no clicks, latency recovers (real worklet code)" \
+    node scripts/voice_doctor/check_audio_ring.mjs
+run "voice mix: packet duplicates in SDP, tone, screen ducking, one output bus (real client code)" \
+    node scripts/voice_doctor/check_voice_mix.mjs
 run "mic fade: mute fades out then disables, unmute ramps up from zero (real client code)" \
     node scripts/voice_doctor/check_mic_fade.mjs
+run "call state: video keeps the proximity sensor off, phone browser holds a wake lock (real client code)" \
+    node scripts/voice_doctor/check_call_state.mjs
+run "voice waves: height follows loudness, speed follows changing sound, idle in silence (real client code)" \
+    node scripts/voice_doctor/check_voice_waves.mjs
 
 if [ "$WITH_TURN" = "1" ]; then
   run "live TURN relay path" python3 scripts/voice_doctor/check_turn.py

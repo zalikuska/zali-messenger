@@ -11,6 +11,8 @@
 //  • Настройки — отдельный экран: пока он поверх, #viewHub не `.active`, а `.is-under`
 //    (виден, но это не раздел), чтобы все проверки «какой экран активен» остались
 //    прежними (activeMobileNavSection, handleMobileBack…).
+//  • Раздел настроек (#settingsBody) — такой же слой поверх меню разделов (#settingsMenu),
+//    kind 'section': шапка с путём стоит, едет только тело.
 //  • Панели хаба — слой: `hidden` снят не только у открытой панели, но и у всей цепочки
 //    под ней (hubPaneChain), открытая лежит над ними `position: absolute`.
 //
@@ -63,13 +65,24 @@ ZaliMixin(ZaliInterface, class {
             sv.style.transform = '';
             sv.style.transition = '';
         }
+        const body = document.getElementById('settingsBody');
+        if (body) {
+            body.classList.remove('hub-push-enter');
+            body.style.transform = '';
+            body.style.transition = '';
+        }
         document.getElementById('viewHub')?.classList.remove('is-under', 'view-noenter');
     }
 
-    /** Верхний слой, который закрывает «назад»: { el, kind: 'settings' | 'pane', tab } или null. */
+    /** Верхний слой, который закрывает «назад»: { el, kind: 'section' | 'settings' | 'pane', tab } или null. */
     mobileHubTopLayer() {
         if (!this.isMobileLayout?.()) return null;
         const sv = document.getElementById('viewSettings');
+        // Раздел настроек лежит поверх их меню (sidebar_settings.js) — уходит первым.
+        if (sv?.classList.contains('active') && this.settingsPage?.() === 'section') {
+            const body = document.getElementById('settingsBody');
+            if (body) return { el: body, kind: 'section' };
+        }
         if (sv?.classList.contains('active') && sv.classList.contains('is-push')) {
             return { el: sv, kind: 'settings' };
         }
@@ -94,13 +107,16 @@ ZaliMixin(ZaliInterface, class {
         el.__hubClosing = true;
         el.classList.remove('hub-push-enter');
         clearTimeout(el.__hubEnterTimer);
+        // Шапка настроек стоит на месте: путь укорачивается сразу, а не когда раздел уехал.
+        if (layer.kind === 'section') this.renderSettingsPath('menu');
         let timer = 0;
         const finish = () => {
             if (!el.__hubClosing) return;
             el.__hubClosing = false;
             clearTimeout(timer);
             el.removeEventListener('transitionend', onEnd);
-            if (layer.kind === 'settings') this.openHubView();
+            if (layer.kind === 'section') this.setSettingsPage('menu');
+            else if (layer.kind === 'settings') this.openHubView();
             else this.setHubTab(this.hubPaneParent(layer.tab));
             el.style.transition = '';
             el.style.transform = '';
@@ -144,7 +160,7 @@ ZaliMixin(ZaliInterface, class {
         let lastT = 0;
         let lastDx = 0;
 
-        // Полоса категорий настроек, фильтры магазина и т.п. листаются вбок сами.
+        // Фильтры магазина и т.п. листаются вбок сами.
         const scrollsSideways = (node, boundary) => {
             for (let el = node; el && el !== boundary && el.nodeType === 1; el = el.parentElement) {
                 if (el.scrollWidth > el.clientWidth + 1) {
@@ -168,7 +184,9 @@ ZaliMixin(ZaliInterface, class {
             reset();
             if (!this.isMobileLayout?.() || e.touches.length !== 1) return;
             const top = this.mobileHubTopLayer();
-            if (!top || top.el.__hubClosing || !top.el.contains(e.target)) return;
+            // Раздел настроек ведут и за шапку: она часть того же экрана, хоть и не едет.
+            const host = top?.kind === 'section' ? document.getElementById('viewSettings') : top?.el;
+            if (!top || top.el.__hubClosing || !host?.contains(e.target)) return;
             if (e.target.closest?.(OWN_GESTURE) || scrollsSideways(e.target, top.el)) return;
             const touch = e.touches[0];
             layer = top;

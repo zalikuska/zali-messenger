@@ -132,6 +132,7 @@ ZaliMixin(ZaliInterface, class {
     async tryNativeMicStream(deviceId = this.audioPrefs?.micDeviceId || '') {
         if (!this.nativeCaptureAvailable?.('mic')) return null;
         try {
+            const speakerLabel = await this.echoSpeakerLabel();
             const stream = await this.openNativeMediaStream({
                 kind: 'mic',
                 deviceId,
@@ -139,7 +140,8 @@ ZaliMixin(ZaliInterface, class {
                 options: {
                     processing: this.voiceFlags(),
                     tuning: this.voiceTuning(),
-                    // Только Windows (devices.rs: capture_device), остальные ключ не читают.
+                    // Только Windows (devices.rs: call_output, capture_device), остальные ключи не читают.
+                    speakerLabel,
                     ...(this.audioPrefs?.bluetoothMic ? { allowBluetoothMic: true } : {}),
                 },
             });
@@ -148,6 +150,22 @@ ZaliMixin(ZaliInterface, class {
         } catch (error) {
             this.voiceDiag('native-mic-fallback', { error: error?.message || String(error), code: error?.code || '' }, 'WARN');
             return null;
+        }
+    }
+
+    // Подпись выбранных динамиков: на Windows оболочка снимает опорный звук эхоподавления с
+    // того устройства, в которое играет звонок, а deviceId страницы ей ничего не говорит.
+    // '' — динамики по умолчанию (или выбранных сейчас нет, тогда звонок играет в них же).
+    async echoSpeakerLabel() {
+        const id = this.audioPrefs?.speakerDeviceId || '';
+        if (!id) return '';
+        try {
+            const devices = await navigator.mediaDevices.enumerateDevices();
+            const speaker = devices.find(d => d.kind === 'audiooutput' && d.deviceId === id);
+            if (speaker && !speaker.label) this.voiceDiag('echo-speaker-unnamed', {}, 'WARN');
+            return String(speaker?.label || '');
+        } catch (_) {
+            return '';
         }
     }
 
@@ -544,8 +562,13 @@ ZaliMixin(ZaliInterface, class {
             if (opus) opusPts.add(opus[1]);
         }
         if (!videoPts.size && !opusPts.size) return text;
+        const redPt = this.voiceRedPayload(lines, opusPts);
         const out = [];
         for (const line of lines) {
+            if (redPt && line.startsWith('m=audio ')) {
+                out.push(this.voiceAudioRedFirst(line, redPt));
+                continue;
+            }
             const fmtp = /^a=fmtp:(\d+) /.exec(line);
             if (fmtp && opusPts.has(fmtp[1])) {
                 out.push(this.voiceOpusFmtp(line));
@@ -571,6 +594,35 @@ ZaliMixin(ZaliInterface, class {
             })
             .filter(line => line !== null)
             .join(eol);
+    }
+
+    // Голос — с дублем (RED, RFC 2198): в каждом пакете едет и предыдущие 20 мс, поэтому
+    // одиночная потеря восстанавливается целиком и без ожидания. До 2026-12-22 каждый потерянный
+    // пакет был дырой в 20 мс: у Opus есть своё восстановление (useinbandfec), но оно работает лишь
+    // после того, как кодировщик УЖЕ увидел потери, а переотправки у звука нет. Замер через
+    // ретранслятор с потерями, замаскировано звука: 0,5 % — 0,54 → 0 (Chromium), 0,49 → 0
+    // (WebKit); 2 % — 0,34 → 0 и 0,49 → 0,05; пачки по 3 при 4 % — 1,9 → 0,81. NACK проверен и
+    // не помог (0,34 → 0,44): переотправка приходит позже, чем буфер приёма отдал звук.
+    // Порядок в m=audio НАШЕГО описания говорит собеседнику, чем слать нам. Цена — +64 кбит/с на
+    // человека, поэтому в больших комнатах (полносвязная сетка) остаётся обычный Opus.
+    static get VOICE_RED_MAX_PEERS() { return 5; }
+
+    // Номер формата RED, если движок его предложил (fmtp «111/111» — дубль именно Opus).
+    voiceRedPayload(lines, opusPts) {
+        if ((this.voice?.peerConnections?.size || 0) > ZaliInterface.VOICE_RED_MAX_PEERS) return '';
+        for (const line of lines) {
+            const red = /^a=rtpmap:(\d+) red\/48000/i.exec(line);
+            if (!red) continue;
+            const of = lines.map(l => new RegExp(`^a=fmtp:${red[1]} (\\d+)/`).exec(l)).find(Boolean);
+            if (of && opusPts.has(of[1])) return red[1];
+        }
+        return '';
+    }
+
+    voiceAudioRedFirst(line, redPt) {
+        const [media, port, proto, ...pts] = line.split(' ');
+        if (!pts.includes(redPt)) return line;
+        return [media, port, proto, redPt, ...pts.filter(pt => pt !== redPt)].join(' ');
     }
 
     // Голос — Opus 64 кбит/с, как в Discord (2026-12-14: «неотчётливо на фоне другого
@@ -1794,6 +1846,7 @@ ZaliMixin(ZaliInterface, class {
                 return;
             }
             if (document.hidden) {
+                this.resetScreenDuck();
                 this.voice.meterRaf = setTimeout(tick, 1000);
                 return;
             }
@@ -1809,6 +1862,7 @@ ZaliMixin(ZaliInterface, class {
     }
 
     stopVoiceMeterLoop() {
+        this.resetScreenDuck();
         if (this.voice.meterRaf) {
             clearTimeout(this.voice.meterRaf);
             this.voice.meterRaf = 0;
@@ -1847,7 +1901,9 @@ ZaliMixin(ZaliInterface, class {
         const st = meter.autoLevel || (meter.autoLevel = { floorDb: -70, levelPow: 0, speech: 0, gainDb: 0, appliedDb: 0 });
         // Шум собеседника — медленный минимум: вниз сразу, вверх 1 дБ/с (тик 80 мс).
         st.floorDb = db < st.floorDb ? db : st.floorDb + 0.08;
-        if (db > -75 && db > st.floorDb + 9) {
+        const voiced = db > -75 && db > st.floorDb + 9;
+        this.updateVoiceTone(peer, meter, voiced);
+        if (voiced) {
             st.speech += 1;
             const alpha = st.speech < 25 ? 0.15 : 0.03;
             st.levelPow += alpha * (10 ** (db / 10) - st.levelPow);
@@ -1883,21 +1939,32 @@ ZaliMixin(ZaliInterface, class {
     // голос — от VOICE_LEVEL_OVER_FLOOR_DB над шумом. Шкала 0…1 та же, что у прежнего.
     static get VOICE_LEVEL_OVER_FLOOR_DB() { return 8; }
 
-    computeVoiceLevel(meter) {
+    // Уровень звука сейчас, дБFS (окно анализатора, ~10 мс); null — float-замера нет.
+    measureVoiceDb(meter) {
         const analyser = meter?.analyser;
-        if (!analyser) return 0;
-        if (typeof analyser.getFloatTimeDomainData !== 'function') return this.computeAnalyserLevel(analyser, meter.data);
+        if (typeof analyser?.getFloatTimeDomainData !== 'function') return null;
         if (!meter.floatData || meter.floatData.length !== analyser.fftSize) meter.floatData = new Float32Array(analyser.fftSize);
         analyser.getFloatTimeDomainData(meter.floatData);
         let sum = 0;
         for (let i = 0; i < meter.floatData.length; i++) sum += meter.floatData[i] * meter.floatData[i];
-        const db = 10 * Math.log10(Math.max(sum / meter.floatData.length, 1e-12));
+        return 10 * Math.log10(Math.max(sum / meter.floatData.length, 1e-12));
+    }
+
+    // Порог, выше которого звук — голос, а не шум этого источника. Нужен и волнам
+    // (voice_waves.js): минимум шума ведёт только computeVoiceLevel, раз в тик.
+    voiceGateDb(meter) {
+        return Math.max((meter.voiceFloorDb ?? -100) + ZaliInterface.VOICE_LEVEL_OVER_FLOOR_DB, -60);
+    }
+
+    computeVoiceLevel(meter) {
+        if (!meter?.analyser) return 0;
+        const db = this.measureVoiceDb(meter);
+        if (db === null) return this.computeAnalyserLevel(meter.analyser, meter.data);
         // Минимум шума: вниз сразу, вверх 1 дБ/с (тик ~125 мс) — фразы его не поднимают.
         const floor = Number.isFinite(meter.voiceFloorDb) ? meter.voiceFloorDb : db;
         meter.voiceFloorDb = db < floor ? db : floor + 0.125;
-        const gate = Math.max(meter.voiceFloorDb + ZaliInterface.VOICE_LEVEL_OVER_FLOOR_DB, -60);
         // Над порогом — 0…1 на 36 дБ: тихая речь ~0,2, обычная ~0,5, громкая — к 1.
-        return Math.max(0, Math.min(1, (db - gate) / 36));
+        return Math.max(0, Math.min(1, (db - this.voiceGateDb(meter)) / 36));
     }
 
     computeAnalyserLevel(analyser, buffer = null) {
@@ -2005,18 +2072,29 @@ ZaliMixin(ZaliInterface, class {
         // Per-peer levels feed the tiles' speaking ring; the aggregate max still
         // feeds the single "с сервера" meter below them.
         const tileLevels = {};
+        const waveMeters = new Map();
+        let heardLevel = 0;
         for (const item of remoteMeters) {
             this.updateRemoteAutoLevel(item.peer, item.meter);
             const level = this.computeVoiceLevel(item.meter);
             remoteLevel = Math.max(remoteLevel, level);
-            tileLevels[String(item.peer || '').trim().toLowerCase()] = Math.round(level * 100);
+            // Заглушённый или сидящий в неслышной зоне человек чужой экран не приглушает.
+            if (this.remoteVolumeFactor(item.peer) > 0.05) heardLevel = Math.max(heardLevel, level);
+            const key = String(item.peer || '').trim().toLowerCase();
+            tileLevels[key] = Math.round(level * 100);
+            waveMeters.set(key, item.meter);
         }
+
+        this.updateScreenDuck(heardLevel);
 
         const nextLocal = Math.round(localLevel * 100);
         const nextRemote = Math.round(remoteLevel * 100);
         // A muted mic still produces analyser output on some platforms (the track
         // is disabled downstream), so never light our own ring while muted.
-        tileLevels[String(this.myName() || '').trim().toLowerCase()] = this.voice.muted ? 0 : nextLocal;
+        const me = String(this.myName() || '').trim().toLowerCase();
+        tileLevels[me] = this.voice.muted ? 0 : nextLocal;
+        if (localMeter && !this.voice.muted) waveMeters.set(me, localMeter);
+        this._voiceWaveMeters = waveMeters;
         this.applyVoiceSpeakingState(tileLevels);
         const changed = nextLocal !== this.voice.meterLevels.local || nextRemote !== this.voice.meterLevels.remote;
         this.voice.meterLevels = { local: nextLocal, remote: nextRemote };

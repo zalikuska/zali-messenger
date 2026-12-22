@@ -275,7 +275,7 @@ ZaliMixin(ZaliInterface, class {
     }
 
     loadAudioPrefs() {
-        const fallback = { micDeviceId: '', bluetoothMic: false, speakerDeviceId: '', masterVolumePercent: 100, notificationVolumePercent: 100, peerVolumePercents: {}, screenVolumePercents: {}, voiceProcessing: null, voiceFx: this.sanitizeVoiceFx(null), messageSound: '', ringtone: '', voiceSounds: true, spatialVoices: false, spatialSpread: 0, subVolumes: { outside: 0, inside: 30 }, zoneVolumes: {} };
+        const fallback = { micDeviceId: '', bluetoothMic: false, speakerDeviceId: '', masterVolumePercent: 100, notificationVolumePercent: 100, peerVolumePercents: {}, screenVolumePercents: {}, voiceProcessing: null, voiceFx: this.sanitizeVoiceFx(null), messageSound: '', ringtone: '', voiceSounds: true, spatialVoices: false, spatialSpread: 0, duckScreen: true, subVolumes: { outside: 0, inside: 30 }, zoneVolumes: {} };
         try {
             const raw = localStorage.getItem(this.audioPrefsStorageKey());
             if (!raw) return fallback;
@@ -307,6 +307,8 @@ ZaliMixin(ZaliInterface, class {
                 spatialVoices: parsed?.spatialVoices === true,
                 // Как далеко голоса разнесены, % шкалы ползунка (0 — все по центру).
                 spatialSpread: Number.isFinite(parsed?.spatialSpread) ? Math.max(0, Math.min(100, parsed.spatialSpread)) : 0,
+                // Звук чужой демонстрации тише, пока говорят (voice_mix.js); по умолчанию включено.
+                duckScreen: parsed?.duckScreen !== false,
                 // Подканалы: громкость «чужой» зоны, % (outside — подканалы, пока я в основном
                 // канале; inside — основной канал, пока я в подканале). Только локально.
                 subVolumes: {
@@ -605,6 +607,8 @@ ZaliMixin(ZaliInterface, class {
                 gain.channelCount = 1;
                 gain.channelCountMode = 'explicit';
                 gain.channelInterpretation = 'speakers';
+                // Тембр: гул и «бубнение» долой, глухому микрофону — согласные (voice_mix.js).
+                const tone = this.createVoiceTone(ctx);
                 const panner = typeof ctx.createStereoPanner === 'function' ? ctx.createStereoPanner() : null;
                 // Компрессор выравнивает людей между собой: крик и громкий микрофон прижимаются,
                 // обычная речь почти не затрагивается. До уровня собеседника (`level`), поэтому
@@ -629,10 +633,11 @@ ZaliMixin(ZaliInterface, class {
                 limiter.release.value = 0.12;
                 meter.source.connect(gain);
                 let tail = gain;
+                if (tone) { tail.connect(tone.input); tail = tone.output; }
                 if (panner) { tail.connect(panner); tail = panner; }
                 tail.connect(comp); comp.connect(level); level.connect(limiter);
-                limiter.connect(ctx.destination);
-                node = { ctx, source: meter.source, gain, panner, comp, level, limiter, makeup: makeup };
+                limiter.connect(this.voiceMixBus(ctx));
+                node = { ctx, source: meter.source, gain, tone, clarityDb: 0, panner, comp, level, limiter, makeup: makeup };
                 boosts.set(name, node);
                 this.voiceTrace?.('remote-boost-on', { peer: name, factor: Math.round(factor * 100) / 100 }, 'INFO');
             } catch (error) {
@@ -651,7 +656,12 @@ ZaliMixin(ZaliInterface, class {
             if (node.pan === undefined) node.panner.pan.value = placed;
             else if (node.pan !== placed) node.panner.pan.setTargetAtTime(placed, ctx.currentTime, 0.1);
         }
-        node.level.gain.value = this.voice.deafened ? 0 : factor / node.makeup / ZaliInterface.VOICE_COMP_MAKEUP / near;
+        const level = this.voice.deafened ? 0 : factor / node.makeup / ZaliInterface.VOICE_COMP_MAKEUP / near;
+        // Автовыравнивание двигает уровень посреди слова: ступенькой это треск, поэтому ~40 мс.
+        if (node.levelTo === undefined) node.level.gain.value = level;
+        else if (node.levelTo !== level) node.level.gain.setTargetAtTime(level, ctx.currentTime, 0.015);
+        node.levelTo = level;
+        this.applyVoiceTone(name);
         if (node.pan !== placed) {
             node.pan = placed;
             this.voiceTrace?.('remote-pan', { peer: name, pan: placed }, 'INFO');
@@ -676,6 +686,9 @@ ZaliMixin(ZaliInterface, class {
         if (!node) return;
         try { node.source.disconnect(node.gain); } catch (e) {}
         try { node.gain.disconnect(); } catch (e) {}
+        for (const part of [node.tone?.low, node.tone?.mud, node.tone?.clarity]) {
+            try { part?.disconnect(); } catch (e) {}
+        }
         try { node.panner?.disconnect(); } catch (e) {}
         try { node.comp?.disconnect(); } catch (e) {}
         try { node.level?.disconnect(); } catch (e) {}
@@ -725,7 +738,7 @@ ZaliMixin(ZaliInterface, class {
         if (!video) return;
         const percent = this.getScreenVolumePercent(name);
         const master = (this.audioPrefs.masterVolumePercent || 100) / 100;
-        video.volume = Math.max(0, Math.min(1, (percent / 100) * master));
+        video.volume = Math.max(0, Math.min(1, (percent / 100) * master * this.screenDuckFactor()));
         const userMuted = !!this.voice.screenMuted?.has(name);
         video.muted = !this.remoteScreenHasAudio(name) || !video.dataset.watching || !!this.voice.deafened || userMuted || percent === 0;
     }
@@ -786,6 +799,8 @@ ZaliMixin(ZaliInterface, class {
         const spatial = document.getElementById('inputSpatialVoices');
         if (spatial) spatial.checked = this.spatialVoicesEnabled();
         this.renderSpatialSpread();
+        const duck = document.getElementById('inputDuckScreen');
+        if (duck) duck.checked = this.screenDuckEnabled();
         const processing = document.getElementById('inputVoiceProcessing');
         if (processing) {
             const flags = this.voiceFlags();
@@ -1191,9 +1206,7 @@ ZaliMixin(ZaliInterface, class {
             // Ушли из раздела — выключаем: иначе микрофон звонка остался бы заглушённым
             // и свой голос шёл бы в динамики незаметно.
             state.timer = setInterval(() => {
-                const view = document.getElementById('viewSettings');
-                const visible = !!view && view.offsetParent !== null && this.settingsActiveCategory() === 'sound';
-                if (!visible) this.stopSelfListen();
+                if (!this.isSettingsSectionShown('sound')) this.stopSelfListen();
             }, 500);
             this._selfListen = state;
             return true;
@@ -1298,6 +1311,9 @@ ZaliMixin(ZaliInterface, class {
         this.audioPrefs.speakerDeviceId = String(deviceId || '');
         this.saveAudioPrefs();
         await this.applyAudioOutputDevice();
+        if (this.isNativeMediaStream?.(this.voice?.localStream)) {
+            this.setNativeVoiceProcessing(this.voiceFlags(), this.voiceTuning(), await this.echoSpeakerLabel());
+        }
     }
 
     async applyAudioOutputDevice() {

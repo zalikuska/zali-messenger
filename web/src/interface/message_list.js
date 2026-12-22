@@ -409,7 +409,8 @@ ZaliMixin(ZaliInterface, class {
         // Намерение «держаться низа» переживает пересчёт высот: первая отрисовка внизу строит заглушки
         // по средней высоте, замер настоящих делает ленту длиннее, и прежний `gap <= 56` принимал это
         // за чтение истории — снимал намерение, и закрепление в следующем кадре молча выходило.
-        const stickToBottom = this.isMessagesNearBottom(box) || (!conversationChanged && !!this._bottomIntent);
+        // Прыжок к сообщению за окном (mountMessageForJump) важнее: лента ещё стоит у низа, но уходит от него.
+        const stickToBottom = !this._restoreHold?.jump && (this.isMessagesNearBottom(box) || (!conversationChanged && !!this._bottomIntent));
         // Capturing the anchor walks message nodes reading getBoundingClientRect() —
         // a forced layout per node. It is only ever consumed by the `preserveScroll`
         // branch below, so skip the work outright in the cases that branch can't run
@@ -601,7 +602,8 @@ ZaliMixin(ZaliInterface, class {
                 items.forEach((item, itemIndex) => {
             const msg = item.msg;
             if (threadPostId && itemIndex > 0 && String(items[itemIndex - 1].msg.id || '') === threadPostId) {
-                lastDate = null; // пост отделяет от комментариев своя дата, даже в тот же день
+                // Пост от комментариев отделяет плашка; дата под ней — только если день другой.
+                rows.push(this.spaceThreadSepHTML('Комментарии'));
             }
             const isOut = this.isOutgoingMessage(msg);
             const isCall = msg.kind === 'call';

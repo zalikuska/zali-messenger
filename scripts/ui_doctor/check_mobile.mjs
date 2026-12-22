@@ -107,6 +107,12 @@ console.log('\n──────── нижняя панель и перек�
 for (const view of ['openHubView', 'openZaliCoinView', 'openSettingsView']) {
     check(`${view}: список убирается сразу, а не уезжает вниз`, /closeMobileSidebar\(\{\s*parkNow:\s*true\s*\}\)/.test(method(mobile, view)));
 }
+// Настройки на телефоне: меню разделов → раздел слоем поверх него (2026-12-22).
+{
+    const push = read('web/src/interface/mobile_push.js');
+    check('настройки открываются с меню разделов', /resetSettingsPage\?\.\(\)/.test(method(mobile, 'openSettingsView')));
+    check('«назад» снимает раздел настроек раньше самих настроек', /kind: 'section'[\s\S]*kind: 'settings'/.test(method(push, 'mobileHubTopLayer')));
+}
 // Капсула ехала transition'ом transform, тёмная копия подписей — прыжком по --tx:
 // подписи двоились. Теперь анимируются сами зарегистрированные переменные.
 check('--tx/--tw/--tg зарегистрированы (@property)',

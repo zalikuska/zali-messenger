@@ -1331,7 +1331,7 @@ ZaliMixin(ZaliInterface, class {
         const release = () => { held?.classList.remove('is-pressed'); held = null; };
         document.addEventListener('pointerdown', (e) => {
             release();
-            held = e.target?.closest?.('.mobile-dock-btn, .chat-back-btn') || null;
+            held = e.target?.closest?.('.mobile-dock-btn, .chat-back-btn, .settings-menu-item') || null;
             held?.classList.add('is-pressed');
         }, { capture: true, passive: true });
         document.addEventListener('pointerup', release, { capture: true, passive: true });
@@ -1687,6 +1687,8 @@ ZaliMixin(ZaliInterface, class {
         // как чат поверх списка; из других мест открываются как раньше.
         const mobile = !!this.isMobileLayout?.();
         const alreadyPushed = !!sv?.classList.contains('active') && !!sv.classList.contains('is-push');
+        // Открыли заново — с меню разделов (телефон); повторный вызов на открытом экране раздел не сбрасывает.
+        if (!sv?.classList.contains('active')) this.resetSettingsPage?.();
         const fromHub = mobile && !!hv?.classList.contains('active');
         const push = mobile && (fromHub || alreadyPushed);
         if (!push) this.mobileHubPushReset?.();
@@ -1721,8 +1723,6 @@ ZaliMixin(ZaliInterface, class {
         this.refreshOAuthSettings?.();
         this.renderAccountKeySettings?.();
         void this.refreshAccountKeySettings?.();
-        // Полоса категорий построена, пока экран был скрыт, — подводим к выбранной.
-        this.revealActiveSettingsCategory?.();
         // Индекс сводок кеша поднимается лениво, первым обращением. Открытие
         // настроек — как раз такое обращение: без него карточка на свежем
         // запуске показала бы пустой кеш при полном диске. Рисуем сразу (чтобы

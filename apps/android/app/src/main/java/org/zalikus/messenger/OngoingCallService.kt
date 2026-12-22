@@ -37,7 +37,8 @@ import androidx.core.content.ContextCompat
  * - на голосовом звонке (без камеры) — `PROXIMITY_SCREEN_OFF_WAKE_LOCK`: экран гаснет,
  *   когда телефон у уха, и включается, когда его убрали. Системный механизм, как у
  *   звонилки; устройство без датчика приближения (`isWakeLockLevelSupported`) — экран
- *   просто не гаснет. С камерой не гасим: собеседник на экране.
+ *   просто не гаснет. Пока на экране видео (своя камера, камера или показ собеседника) — не
+ *   гасим. Тот же датчик переводит звук в разговорный динамик у уха ([CallEarRouter]).
  *
  * Сервисы этих типов разрешено запускать только из видимого приложения: веб шлёт
  * CALL_STATE при начале звонка, когда пользователь в приложении. Отказ ОС — запись в
@@ -48,11 +49,13 @@ class OngoingCallService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var proximityLock: PowerManager.WakeLock? = null
+    private var earRouter: CallEarRouter? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val camera = intent?.getBooleanExtra(EXTRA_CAMERA, false) ?: false
+        val video = intent?.getBooleanExtra(EXTRA_VIDEO, false) ?: false
         val types = serviceTypes(this, camera)
         try {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), types)
@@ -75,7 +78,7 @@ class OngoingCallService : Service() {
         }
         acquireLocks()
         // Каждый CALL_STATE приходит сюда же: камеру могли включить или выключить на ходу.
-        syncProximityLock(wanted = !camera)
+        syncProximityLock(wanted = !camera && !video)
         return START_NOT_STICKY
     }
 
@@ -127,7 +130,7 @@ class OngoingCallService : Service() {
         wakeLock = null
     }
 
-    /** Гашение экрана у уха: лок берём на голосовой звонок, на звонок с камерой — отпускаем. */
+    /** Гашение экрана у уха: лок берём на голосовой звонок, на звонок с видео — отпускаем. */
     private fun syncProximityLock(wanted: Boolean) {
         if (!wanted) {
             releaseProximityLock()
@@ -143,12 +146,15 @@ class OngoingCallService : Service() {
             // Тот же срок, что у частичного лока: страховка, если CALL_STATE active=false потерян.
             power.newWakeLock(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK, "zali:call-proximity")
                 .apply { setReferenceCounted(false); acquire(4 * 60 * 60 * 1000L) }
+                .also { earRouter = CallEarRouter(this).also(CallEarRouter::start) }
         } catch (e: Exception) {
             Log.w(TAG, "proximity lock failed: ${e.message}"); null
         }
     }
 
     private fun releaseProximityLock() {
+        earRouter?.stop()
+        earRouter = null
         try { proximityLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) {}
         proximityLock = null
     }
@@ -185,6 +191,21 @@ class OngoingCallService : Service() {
         private const val CHANNEL_ID = "zali-ongoing-call-v1"
         private const val NOTIFICATION_ID = 0x5A1D
         private const val EXTRA_CAMERA = "camera"
+        private const val EXTRA_VIDEO = "video"
+
+        /** Последнее состояние из веба: (камера, видео на экране), `null` — звонка нет. */
+        @Volatile
+        private var lastCall: Pair<Boolean, Boolean>? = null
+
+        /**
+         * Ответили на запрос микрофона/камеры. На первом звонке CALL_STATE приходит, пока
+         * диалог ещё открыт: типов без разрешения нет, сервис не стартует, а веб то же
+         * состояние второй раз не шлёт — весь звонок шёл без сервиса.
+         */
+        fun onPermissionsChanged(context: Context) {
+            val (camera, video) = lastCall ?: return
+            sync(context, active = true, camera = camera, video = video)
+        }
 
         private fun granted(context: Context, permission: String) =
             ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
@@ -199,7 +220,8 @@ class OngoingCallService : Service() {
         }
 
         /** CALL_STATE из веба. Повторный вызов с тем же состоянием — дешёвое обновление типов. */
-        fun sync(context: Context, active: Boolean, camera: Boolean) {
+        fun sync(context: Context, active: Boolean, camera: Boolean, video: Boolean) {
+            lastCall = if (active) camera to video else null
             val intent = Intent(context, OngoingCallService::class.java)
             if (!active) {
                 context.stopService(intent)
@@ -210,6 +232,7 @@ class OngoingCallService : Service() {
                 return
             }
             intent.putExtra(EXTRA_CAMERA, camera)
+            intent.putExtra(EXTRA_VIDEO, video)
             try {
                 ContextCompat.startForegroundService(context, intent)
             } catch (e: Exception) {

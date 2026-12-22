@@ -6,6 +6,9 @@
 // «куда я попал» и «куда ещё можно» всегда на виду, а длинная простыня карточек
 // не прокручивается целиком.
 //
+// На телефоне левой панели нет: там настройки — меню разделов (#settingsMenu), раздел
+// въезжает поверх него, а в шапке — путь (#settingsPath).
+//
 // Панель — один общий механизм: syncSidebarPanel() решает по состоянию, что
 // показывать (настройки сервера важнее настроек приложения), и перерисовывает
 // только при изменении. Вызывается из open*View(), открытия/закрытия окна
@@ -23,21 +26,21 @@ ZaliMixin(ZaliInterface, class {
         const streamCat = this.nativeSupports?.('nativeScreenPrivacy') || this.nativeSupports?.('nativeHotkeys')
             || window.__ZALI_NATIVE_PLATFORM === 'android';
         return [
-            { id: 'profile', label: 'Профиль', sections: ['profile', 'game-activity', 'game-focus'],
+            { id: 'profile', label: 'Профиль', hint: 'Аватар, игровой статус', sections: ['profile', 'game-activity', 'game-focus'],
               icon: ico('<circle cx="12" cy="8" r="3.6"/><path d="M4.5 20c.6-3.8 3.6-6 7.5-6s6.9 2.2 7.5 6"/>') },
-            { id: 'appearance', label: 'Оформление', sections: ['theme', 'design', 'navigation'],
+            { id: 'appearance', label: 'Оформление', hint: 'Тема, стиль, навигация и Хаб', sections: ['theme', 'design', 'navigation'],
               icon: ico('<path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.8-.9 1.5-1.9-.3-1 .4-2.1 1.5-2.1H17a4 4 0 0 0 4-4c0-5-4-10-9-10z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="15" cy="7.5" r="1"/>') },
-            { id: 'sound', label: 'Звук и звонки', sections: ['audio', 'voice-fx', 'notify-sound'],
+            { id: 'sound', label: 'Звук и звонки', hint: 'Микрофон, обработка голоса, рингтон', sections: ['audio', 'voice-fx', 'notify-sound'],
               icon: ico('<path d="M4 10v4h4l5 4V6l-5 4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/>') },
-            { id: 'stream', label: 'Трансляция', sections: ['screen-privacy', 'hotkeys'],
+            { id: 'stream', label: 'Трансляция', hint: 'Скрытые приложения, горячие клавиши', sections: ['screen-privacy', 'hotkeys'],
               icon: ico('<rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M8.5 20h7M12 16.5V20"/><path d="M9 10.5h6"/>') },
-            { id: 'account', label: 'Аккаунт', sections: ['email', 'oauth', 'account-keys', 'session', 'settings-sync', 'crypto'],
+            { id: 'account', label: 'Аккаунт', hint: 'Почта, ключи, синхронизация, сеанс', sections: ['email', 'oauth', 'account-keys', 'session', 'settings-sync', 'crypto'],
               icon: ico('<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>') },
-            { id: 'app', label: 'Приложение', sections: ['updates', 'autostart', 'downloads', 'cache'],
+            { id: 'app', label: 'Приложение', hint: 'Обновления, загрузки, кеш', sections: ['updates', 'autostart', 'downloads', 'cache'],
               icon: ico('<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 12h6M12 9v6"/>') },
-            { id: 'components', label: 'Компоненты', sections: ['remote-control'],
+            { id: 'components', label: 'Компоненты', hint: 'Удалённое управление', sections: ['remote-control'],
               icon: ico('<path d="M9 4h4v2.5a1.5 1.5 0 0 0 3 0V4h4v6h-2.5a1.5 1.5 0 0 0 0 3H20v7h-6v-2.5a1.5 1.5 0 0 0-3 0V20H4v-7h2.5a1.5 1.5 0 0 0 0-3H4V4z"/>') },
-            { id: 'dev', label: 'Для разработчиков', sections: ['oauth-apps', 'perf', 'voice-trace', 'control', 'logs'],
+            { id: 'dev', label: 'Для разработчиков', hint: 'Свои приложения, журнал', sections: ['oauth-apps', 'perf', 'voice-trace', 'control', 'logs'],
               icon: ico('<path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 5l-4 14"/>') },
         ].filter(cat => cat.id !== 'stream' || streamCat);
     }
@@ -53,8 +56,65 @@ ZaliMixin(ZaliInterface, class {
         const cats = this.settingsCategories();
         const next = cats.some(c => c.id === id) ? id : cats[0].id;
         try { localStorage.setItem(ZALI_SETTINGS_CAT_KEY, next); } catch (e) { /* не критично */ }
+        // Телефон: раздел въезжает поверх меню — тем же слоем, что экраны из Хаба (mobile_push.js).
+        const enter = this.isMobileLayout() && this.settingsPage() === 'menu';
+        this.setSettingsPage('section');
         this.applySettingsCategory();
+        if (enter) this.mobileHubMarkEnter?.(document.getElementById('settingsBody'));
         this.syncSidebarPanel({ force: true });
+    }
+
+    // ── Телефон: меню разделов → раздел ─────────────────────────────────
+    // Левой панели там нет, поэтому настройки открываются списком разделов, а раздел —
+    // экраном поверх него. Что показано — атрибут data-settings-page ('menu' | 'section')
+    // на #viewSettings; на компьютере CSS его не читает: там меню — левая панель.
+
+    settingsPage() {
+        return document.getElementById('viewSettings')?.getAttribute('data-settings-page') === 'section' ? 'section' : 'menu';
+    }
+
+    setSettingsPage(page) {
+        const view = document.getElementById('viewSettings');
+        if (!view) return;
+        view.setAttribute('data-settings-page', page === 'section' ? 'section' : 'menu');
+        // Меню остаётся под разделом (его видно при свайпе «назад»), но фокус и чтение
+        // с экрана в него не попадают.
+        const menu = document.getElementById('settingsMenu');
+        if (menu) menu.inert = page === 'section';
+        this.renderSettingsPath();
+    }
+
+    /** Раздел сейчас на экране (на телефоне меню — ещё не раздел). */
+    isSettingsSectionShown(id) {
+        const view = document.getElementById('viewSettings');
+        return !!view && view.offsetParent !== null && this.settingsActiveCategory() === id
+            && (!this.isMobileLayout() || this.settingsPage() === 'section');
+    }
+
+    /** Путь в шапке: «Хаб › Настройки › Раздел»; всё, кроме последнего, нажимается. */
+    renderSettingsPath(page = this.settingsPage()) {
+        const box = document.getElementById('settingsPath');
+        if (!box) return;
+        const crumbs = [{ to: 'hub', label: 'Хаб' }, { to: 'menu', label: 'Настройки' }];
+        if (page === 'section') {
+            const active = this.settingsActiveCategory();
+            crumbs.push({ to: '', label: this.settingsCategories().find(c => c.id === active)?.label || '' });
+        }
+        this.setHTMLIfChanged(box, crumbs.map((crumb, i) => (i === crumbs.length - 1
+            ? `<span class="settings-crumb is-current" aria-current="page">${this.esc(crumb.label)}</span>`
+            : `<button type="button" class="settings-crumb" data-settings-crumb="${this.esc(crumb.to)}">${this.esc(crumb.label)}</button>`)).join(''));
+    }
+
+    /** Шаг назад по пути (телефон): 'menu' — к списку разделов, 'hub' — из настроек. */
+    settingsGoTo(to) {
+        const layer = this.mobileHubTopLayer?.();
+        if (to === 'menu') {
+            if (layer?.kind !== 'section' || !this.mobileHubClose(layer)) this.setSettingsPage('menu');
+            return;
+        }
+        const view = document.getElementById('viewSettings');
+        if (view?.classList.contains('is-push') && this.mobileHubClose({ el: view, kind: 'settings' })) return;
+        this.openHubView();
     }
 
     /** Показывает карточки выбранной категории; остальные скрыты. */
@@ -76,36 +136,27 @@ ZaliMixin(ZaliInterface, class {
         view.querySelector('.settings-shell')?.classList.toggle('dev-open', active === 'dev');
         const scroller = view.querySelector('.settings-scroll');
         if (scroller) scroller.scrollTop = 0;
-        this.renderSettingsCategoryBar();
+        this.renderSettingsMenu();
+        this.renderSettingsPath();
     }
 
-    /** Полоса категорий в самом экране настроек — для телефона, где нет левой панели. */
-    renderSettingsCategoryBar() {
-        const bar = document.getElementById('settingsCats');
-        if (!bar) return;
-        const active = this.settingsActiveCategory();
-        bar.innerHTML = this.settingsCategories().map(cat => `<button type="button" class="settings-cat${cat.id === active ? ' is-active' : ''}" data-settings-cat-btn="${this.esc(cat.id)}">${this.esc(cat.label)}</button>`).join('');
-        this.revealActiveSettingsCategory();
+    /** Меню разделов в самом экране настроек — для телефона, где нет левой панели. */
+    renderSettingsMenu() {
+        const menu = document.getElementById('settingsMenu');
+        if (!menu) return;
+        this.setHTMLIfChanged(menu, this.settingsCategories().map(cat => `<button type="button" class="settings-menu-item" data-settings-cat-btn="${this.esc(cat.id)}">
+            <span class="settings-menu-ico">${cat.icon}</span>
+            <span class="settings-menu-text"><strong>${this.esc(cat.label)}</strong><span>${this.esc(cat.hint)}</span></span>
+            <svg class="settings-menu-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9 6 6 6-6 6"/></svg>
+        </button>`).join(''));
     }
 
-    /**
-     * Выбранная категория — в видимой части полосы. Полоса перестраивается строкой
-     * HTML (scrollLeft обнуляется), а при открытии экрана настроек она скрыта и
-     * считать нечего: поэтому вызывается и из рендера, и из openSettingsView.
-     * Двигаем сам scrollLeft, а не scrollIntoView — тот потянул бы и вертикальные
-     * предки.
-     */
-    revealActiveSettingsCategory() {
-        // Полоса есть только на телефоне; на компьютере она скрыта, а чтение clientWidth
-        // у скрытого элемента — всё равно принудительная раскладка при каждом открытии
-        // настроек (Chromium ×6: ~6 мс).
-        if (!this.isMobileLayout()) return;
-        const bar = document.getElementById('settingsCats');
-        const btn = bar?.querySelector('.settings-cat.is-active');
-        if (!bar || !btn || !bar.clientWidth) return;
-        const max = Math.max(0, bar.scrollWidth - bar.clientWidth);
-        const target = btn.offsetLeft - (bar.clientWidth - btn.offsetWidth) / 2;
-        bar.scrollLeft = Math.max(0, Math.min(max, target));
+    /** Экран настроек открывают заново: на телефоне — с меню, прокрученного к началу. */
+    resetSettingsPage() {
+        this.renderSettingsMenu();
+        this.setSettingsPage('menu');
+        const menu = document.getElementById('settingsMenu');
+        if (menu && this.isMobileLayout()) menu.scrollTop = 0;
     }
 
     /** Что должна показывать левая панель сейчас: { kind, title, items, active, footer } | null. */
@@ -193,14 +244,23 @@ ZaliMixin(ZaliInterface, class {
                 if (e.target.closest('[data-sidebar-footer="close-server"]')) this.closeServerOverlay();
             });
         }
-        const bar = document.getElementById('settingsCats');
-        if (bar && !bar.__bound) {
-            bar.__bound = true;
-            bar.addEventListener('click', (e) => {
+        const menu = document.getElementById('settingsMenu');
+        if (menu && !menu.__bound) {
+            menu.__bound = true;
+            menu.addEventListener('click', (e) => {
                 const btn = e.target.closest('[data-settings-cat-btn]');
                 if (btn) this.setSettingsCategory(btn.getAttribute('data-settings-cat-btn'));
             });
         }
+        const path = document.getElementById('settingsPath');
+        if (path && !path.__bound) {
+            path.__bound = true;
+            path.addEventListener('click', (e) => {
+                const crumb = e.target.closest('[data-settings-crumb]');
+                if (crumb) this.settingsGoTo(crumb.getAttribute('data-settings-crumb'));
+            });
+        }
+        this.setSettingsPage('menu');
         this.applySettingsCategory();
     }
 });

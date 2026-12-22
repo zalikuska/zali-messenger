@@ -97,40 +97,6 @@ function zaliEncodeMediaFrame({ kind, codec, stream, timestamp = 0, width = 0, h
     return out;
 }
 
-// Кольцевой буфер в AudioWorklet: кадры приходят пачками по 10 мс из сети/IPC, а
-// рендер тянет по 128 отсчётов. Держим 20–80 мс: меньше — щелчки на недоборе, больше —
-// лишняя задержка в звонке. При переполнении выкидываем старое, при недоборе — тишина.
-const ZALI_AUDIO_RING_WORKLET = `
-class ZaliNativeAudioRing extends AudioWorkletProcessor {
-  constructor() {
-    super();
-    this.buf = new Float32Array(48000);
-    this.read = 0; this.write = 0; this.size = 0; this.primed = false;
-    this.port.onmessage = (e) => {
-      const d = e.data;
-      if (!(d instanceof Float32Array)) return;
-      const cap = this.buf.length;
-      if (this.size + d.length > 3840) { const drop = this.size + d.length - 1920; this.read = (this.read + drop) % cap; this.size -= drop; }
-      for (let i = 0; i < d.length; i++) { this.buf[this.write] = d[i]; this.write = (this.write + 1) % cap; }
-      this.size += d.length;
-      if (this.size >= 960) this.primed = true;
-    };
-  }
-  process(inputs, outputs) {
-    const out = outputs[0][0];
-    if (!out) return true;
-    if (!this.primed) { out.fill(0); return true; }
-    const n = Math.min(out.length, this.size);
-    for (let i = 0; i < n; i++) { out[i] = this.buf[this.read]; this.read = (this.read + 1) % this.buf.length; }
-    for (let i = n; i < out.length; i++) out[i] = 0;
-    this.size -= n;
-    if (this.size === 0) this.primed = false;
-    return true;
-  }
-}
-registerProcessor('zali-native-audio-ring', ZaliNativeAudioRing);
-`;
-
 // Воркер с VideoTrackGenerator (WebKit: генератор живёт только в воркере, его дорожка
 // передаётся в основной поток). Кадры приходят сюда уже декодированными.
 const ZALI_VIDEO_GENERATOR_WORKER = `
@@ -165,6 +131,8 @@ class ZaliNativeAudioSink {
         this.ready = null;
         this.frames = 0;
         this.closed = false;
+        // Счётчики эластичного буфера (native_audio_ring.js), раз в 5 с из AudioWorklet.
+        this.ringStats = null;
         // Плавный мьют/размут (2026-12-14, «сделай размуты более плавными»): усиление кадров
         // идёт к цели линейно по отсчётам, а не прыгает — без щелчка на обрыве и без рывка
         // на полную громкость посреди слова. Рампа — по кадрам, которые реально приходят от
@@ -219,7 +187,7 @@ class ZaliNativeAudioSink {
             }
             const Ctx = window.AudioContext || window.webkitAudioContext;
             this.ctx = new Ctx({ sampleRate: 48000, latencyHint: 'interactive' });
-            const url = URL.createObjectURL(new Blob([ZALI_AUDIO_RING_WORKLET], { type: 'text/javascript' }));
+            const url = URL.createObjectURL(new Blob([zaliAudioRingWorkletSource()], { type: 'text/javascript' }));
             try {
                 await Promise.race([
                     this.ctx.audioWorklet.addModule(url),
@@ -229,6 +197,7 @@ class ZaliNativeAudioSink {
                 URL.revokeObjectURL(url);
             }
             this.node = new AudioWorkletNode(this.ctx, 'zali-native-audio-ring', { numberOfInputs: 0, outputChannelCount: [1] });
+            this.node.port.onmessage = (event) => { if (event.data?.stats) this.ringStats = event.data.stats; };
             const dest = this.ctx.createMediaStreamDestination();
             this.node.connect(dest);
             this.track = dest.stream.getAudioTracks()[0] || null;
@@ -695,10 +664,19 @@ ZaliMixin(ZaliInterface, class {
             }, 'INFO', { everyMs: 60000 });
             this.voiceDiag?.('mic-processing-native-2', {
                 stream,
-                ...pick(['noise_in_dbfs', 'noise_out_dbfs', 'noise_final_dbfs', 'echo_return_loss_db', 'ref_lag_ms', 'hold_ms',
-                    'ref_zero_frames', 'ref_forced_frames', 'ref_late_dropped', 'echo_lag_ms', 'echo_corr', 'ref_bias_ms', 'clipped_frames', 'capture', 'device_rate', 'source']),
+                ...pick(['noise_in_dbfs', 'noise_out_dbfs', 'noise_final_dbfs', 'rescued_frames', 'clipped_frames', 'capture', 'device_rate', 'source']),
                 ...this.nativeMediaPageCounters(entry),
             }, 'INFO', { everyMs: 60000 });
+            // Эхо — своей строкой: вместе с остальным не влезало в 400 символов.
+            if (p.aec !== false) {
+                this.voiceDiag?.('mic-echo-native', {
+                    stream,
+                    ...pick(['echo_free', 'echo_lag_ms', 'echo_corr', 'echo_z', 'echo_residual_frames', 'echo_return_loss_db', 'ref_lag_ms', 'hold_ms', 'ref_bias_ms',
+                        'ref_drift_ppm', 'ref_jitter_ms', 'ref_zero_frames', 'ref_forced_frames', 'ref_late_dropped']),
+                }, 'INFO', { everyMs: 60000 });
+            }
+            const ring = this.nativeMediaRingCounters(entry);
+            if (ring) this.voiceDiag?.('mic-page-buffer', { stream, ...ring }, ring.lost_ms > 0 || ring.holes > 5 ? 'WARN' : 'INFO');
         } else if (event === 'stats' && payload.video) {
             // Оболочка: кадры, кбит/с, пропуски (затор), повторы неподвижного экрана;
             // страница: сколько кадров дошло и сколько раз пересобирался декодер.
@@ -718,6 +696,26 @@ ZaliMixin(ZaliInterface, class {
         };
         entry.pageFramesWindow = 0;
         return out;
+    }
+
+    /** Эластичный буфер звука (native_audio_ring.js) за минуту: заминки страницы и чем они кончились. */
+    nativeMediaRingCounters(entry) {
+        const ring = entry?.audio?.ringStats;
+        const now = Date.now();
+        if (!ring || now - (entry.ringSeenAt || 0) < 60000) return null;
+        entry.ringSeenAt = now;
+        const last = entry.ringSeen || {};
+        const ms = key => Math.round(((ring[key] || 0) - (last[key] || 0)) / 48);
+        entry.ringSeen = { ...ring };
+        return {
+            holes: (ring.underruns || 0) - (last.underruns || 0),
+            hole_ms: ms('concealed'),
+            cut_ms: ms('skipped'),
+            added_ms: ms('stretched'),
+            lost_ms: ms('dropped'),
+            stall_max_ms: Math.round((ring.stallMax || 0) / 48),
+            reserve_ms: Math.round((ring.reserve || 0) / 48),
+        };
     }
 
     handleNativeMediaFrame(bytes) {
@@ -927,14 +925,15 @@ ZaliMixin(ZaliInterface, class {
     /**
      * Эхо/шум/громкость нашей обработки микрофона (core APM) — на лету.
      * flags — `{aec, ns, agc}` (или один boolean на все три), tuning — тонкая настройка
-     * (`voiceTuning()` в prefs.js: сила шумодава, затвор, уровень голоса).
+     * (`voiceTuning()` в prefs.js: сила шумодава, затвор, уровень голоса), speakerLabel —
+     * выбранные динамики (`echoSpeakerLabel()`; null — не менялись).
      */
-    setNativeVoiceProcessing(flags, tuning = null) {
+    setNativeVoiceProcessing(flags, tuning = null, speakerLabel = null) {
         const f = typeof flags === 'boolean' ? { aec: flags, ns: flags, agc: flags } : { aec: !!flags?.aec, ns: !!flags?.ns, agc: !!flags?.agc };
         return this.postNativeMessage({
             type: NativeMessageTypes.MEDIA_REQUEST,
             op: 'set_processing',
-            options: tuning ? { ...f, tuning } : f,
+            options: { ...f, ...(tuning ? { tuning } : {}), ...(speakerLabel === null ? {} : { speakerLabel }) },
         });
     }
 

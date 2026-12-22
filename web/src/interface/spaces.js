@@ -450,7 +450,12 @@ ZaliMixin(ZaliInterface, class {
 
     /** Подпись под постом, пока комментариев нет. */
     spaceThreadEmptyHTML() {
-        return '<div class="date-sep space-thread-sep"><span>Комментариев пока нет</span></div>';
+        return this.spaceThreadSepHTML('Комментариев пока нет');
+    }
+
+    /** Плашка между постом и комментариями. */
+    spaceThreadSepHTML(label) {
+        return `<div class="date-sep space-thread-sep"><span>${this.esc(label)}</span></div>`;
     }
 
     /** Заголовок ветки — число комментариев, как в Telegram. */
@@ -896,14 +901,13 @@ ZaliMixin(ZaliInterface, class {
      * Строки групп и каналов для списка чатов; `query` — тот же поиск, что у диалогов. Порядок у них
      * с диалогами общий (renderContacts): закреплённые, затем по последнему сообщению.
      */
-    spaceRowItems(query = '', onlyUnread = false) {
+    spaceRowItems(query = '') {
         const activeId = this.inSpaceView() ? this.S.activeServer : '';
         const q = String(query || '').trim().toLowerCase();
         const pins = this.pinnedChats();
         return this.spaceServers()
             .filter(server => !q || String(server.name || '').toLowerCase().includes(q)
                 || String(server.space.handle || '').includes(q.replace(/^@/, '')))
-            .filter(server => !onlyUnread || this.spaceUnread(server) > 0)
             .map(server => {
                 const unread = this.spaceUnread(server);
                 const last = this.spaceLastMessage(server);

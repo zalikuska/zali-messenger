@@ -267,8 +267,10 @@ fn echo_is_cancelled_when_only_the_far_side_talks() {
         let mic: Vec<f32> = echo.iter().zip(&fx.floor).map(|(a, b)| a + b).collect();
         let (med, min) = erle(&mic, &run(AEC, &fx.far, &mic), &echo, 2.0);
         assert!(med >= 40.0 && min >= 25.0, "AEC, задержка {delay} мс: ERLE медиана {med:.1}, минимум {min:.1} дБ");
-        let (med2, _) = erle(&mic, &run(VoiceProcessingConfig::ALL, &fx.far, &mic), &echo, 2.0);
-        assert!(med2 >= 40.0, "весь конвейер, задержка {delay} мс: ERLE медиана {med2:.1} дБ");
+        // Худшие полсекунды всего тракта: после AEC3 стоят шумодав и нормализация, и тихий
+        // обрывок эха они поднимали почти до полной громкости (`EchoGuard`; без него 5…−1 дБ).
+        let (med2, min2) = erle(&mic, &run(VoiceProcessingConfig::ALL, &fx.far, &mic), &echo, 2.0);
+        assert!(med2 >= 40.0 && min2 >= 25.0, "весь конвейер, задержка {delay} мс: ERLE медиана {med2:.1}, минимум {min2:.1} дБ");
     }
 }
 
@@ -668,6 +670,7 @@ fn realistic_clicks_are_removed_in_pauses_and_over_speech() {
         }
         let over = db(a_in - b_in, (a_out - b_out).max(1e-12));
         let (sim2, _) = similarity(&o2, &fx.near, 1.0, &|_| true);
+        println!("{name}: в паузах {atten:.1} дБ, поверх речи {over:.1} дБ, речь {sim:.3} ({level:+.1} дБ) / {sim2:.3}");
         assert!(atten >= min_pause, "{name}: в паузах ослаблены всего на {atten:.1} дБ");
         assert!(over >= min_over, "{name}: поверх речи ослаблены всего на {over:.1} дБ");
         assert!(sim >= 0.92 && level >= -1.5, "{name}: речь между ударами {sim:.3} ({level:+.1} дБ)");
@@ -1099,7 +1102,7 @@ fn run_skewed(config: VoiceProcessingConfig, far: &[f32], mic: &[f32], skew_ms: 
 }
 
 /// Метки микрофона и опорного расходятся (драйвер ставит их не там): эхо оказывается
-/// раньше опорного по меткам, и AEC3 его не находит. Замер сдвига (`LagProbe`) должен это
+/// раньше опорного по меткам, и AEC3 его не находит. Замер сдвига (`EchoProbe`) должен это
 /// увидеть и подать опорный раньше — ERLE возвращается, а голос задерживается не дольше
 /// самой поправки. Живой Windows 2026-11-28: ERLE ≈ 4 дБ, `delay_ms=0`, `hold_ms=0`.
 #[test]
@@ -1179,4 +1182,257 @@ fn spread(base: &[f32], mic: &[f32], out: &[f32]) -> (f64, f64, f32) {
     let spread_out = level(out, true, d) - level(out, false, d);
     let peak = out.iter().fold(0f32, |m, v| m.max(v.abs()));
     (spread_in, spread_out, peak)
+}
+
+/// Доля слышных кадров речи (`clean`), которые на выходе провалились больше чем на 12 дБ
+/// против соседних, — «проглоченные» куски по 20 мс и длиннее, %.
+fn swallowed(clean: &[f32], out: &[f32], from_s: f32) -> f64 {
+    let c = frame_db(&bandpass(clean, 1500.0, 0.4));
+    let o = frame_db(&bandpass(out, 1500.0, 0.4));
+    let n = c.len().min(o.len());
+    let mut sorted = c.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let loud = sorted[sorted.len() * 95 / 100];
+    // Сдвиг выхода: шумодав + AEC (0…9 кадров).
+    let lag = (0..10usize)
+        .map(|l| {
+            let idx: Vec<usize> = (100..n - 10).filter(|&f| c[f] > loud - 30.0).collect();
+            let a: Vec<f64> = idx.iter().map(|&f| c[f]).collect();
+            let b: Vec<f64> = idx.iter().map(|&f| o[f + l].max(-70.0)).collect();
+            (l, pearson(&a, &b))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap()
+        .0;
+    let (mut active, mut lost, mut run) = (0usize, 0usize, 0usize);
+    for f in (from_s * 100.0) as usize..n - 10 {
+        let speech = c[f] > loud - 25.0;
+        active += speech as usize;
+        let mut near: Vec<f64> = (f.saturating_sub(150)..(f + 150).min(n - 10)).filter(|&k| c[k] > loud - 15.0).map(|k| o[k + lag] - c[k]).collect();
+        let dropped = speech && near.len() > 10 && {
+            near.sort_by(|a, b| a.total_cmp(b));
+            o[f + lag] - c[f] < near[near.len() / 2] - 12.0
+        };
+        if dropped {
+            run += 1;
+        } else {
+            if run >= 2 {
+                lost += run;
+            }
+            run = 0;
+        }
+    }
+    100.0 * lost as f64 / active.max(1) as f64
+}
+
+fn run_stats(far: &[f32], mic: &[f32], mut each: impl FnMut(f32, &VoiceProcessingStats)) -> Vec<f32> {
+    let mut p = VoiceProcessor::new(VoiceProcessingConfig::ALL);
+    let mut out = Vec::new();
+    for (k, (f, m)) in far.chunks_exact(FRAME).zip(mic.chunks_exact(FRAME)).enumerate() {
+        let ts = 1_000_000_000 + k as i64 * 10_000_000;
+        p.push_render_at(f, 1, ts);
+        p.process_capture_at(m, ts, &mut out);
+        if k % 50 == 49 {
+            each((k + 1) as f32 / 100.0, &p.stats());
+        }
+    }
+    out.resize(mic.len(), 0.0);
+    out
+}
+
+fn room_noise(len: usize, level: f32) -> Vec<f32> {
+    let mut r = Rng(21);
+    let mut lp = 0.0f32;
+    (0..len).map(|_| { lp += 0.25 * (r.next() - lp); lp * level }).collect()
+}
+
+#[test]
+fn headphones_do_not_thin_out_near_speech() {
+    // Наушники: собеседник говорит, но в микрофон не попадает. Подавитель AEC3 всё равно
+    // резал ближнюю речь первые секунды, а затвор и шумодав сидели в режиме «под эхом» —
+    // «проглатывания» (стенд 2026-12-22, до `EchoProbe`: 5.4 и 4.5 % кадров речи).
+    let fx = fixtures();
+    let floor = room_noise(fx.len, 0.004);
+    let zeros = vec![0.0f32; fx.len];
+    for gain in [0.3f32, 0.08] {
+        let near: Vec<f32> = fx.near.iter().map(|v| v * gain).collect();
+        let mic: Vec<f32> = near.iter().zip(&floor).map(|(a, b)| a + b).collect();
+        let mut free_at = None;
+        let out = run_stats(&fx.far, &mic, |t, s| if s.echo_free { free_at.get_or_insert(t); });
+        let alone = swallowed(&near, &run_stats(&zeros, &mic, |_, _| {}), 4.0);
+        let lost = swallowed(&near, &out, 4.0);
+        println!("наушники, речь ×{gain}: эха нет с {free_at:?} с, проглочено {lost:.2} % (без собеседника {alone:.2} %)");
+        assert!(free_at.is_some_and(|t| t <= 4.0), "наушники распознаны только к {free_at:?} с");
+        assert!(lost <= 1.2, "речь ×{gain}: проглочено {lost:.2} % (без собеседника {alone:.2} %)");
+    }
+}
+
+#[test]
+fn speakers_are_never_taken_for_headphones() {
+    // Обратная сторона: пока в микрофоне слышно эхо, мимо AEC3 звук идти не должен — даже
+    // если человек говорит поверх собеседника с первой секунды и фильтр AEC3 не сошёлся.
+    let fx = fixtures();
+    let floor = room_noise(fx.len, 0.004);
+    for gain in [0.3f32, 0.1] {
+        let echo = convolve(&fx.far, &room_ir(25.0, gain, 0.3, 5));
+        let mic: Vec<f32> = (0..fx.len).map(|i| fx.near[i] + echo[i] + floor[i]).collect();
+        let (mut free, mut z) = (0u32, f64::MAX);
+        run_stats(&fx.far, &mic, |t, s| {
+            free += (t > 3.0 && s.echo_free) as u32;
+            if s.echo_z > 0.0 { z = z.min(s.echo_z); }
+        });
+        println!("колонки, эхо ×{gain}: принято за наушники {free} замеров, минимум z {z:.1}");
+        assert_eq!(free, 0, "эхо ×{gain}: AEC отпущен при слышном эхе");
+    }
+}
+
+#[test]
+fn switching_from_headphones_to_speakers_brings_the_canceller_back() {
+    let fx = fixtures();
+    let floor = room_noise(fx.len, 0.004);
+    let echo = convolve(&fx.far, &room_ir(25.0, 0.2, 0.3, 5));
+    let switch = fx.len / 2;
+    let mic: Vec<f32> = (0..fx.len).map(|i| fx.near[i] + floor[i] + if i >= switch { echo[i] } else { 0.0 }).collect();
+    let t0 = switch as f32 / SR as f32;
+    let (mut before, mut last_free) = (false, 0.0f32);
+    run_stats(&fx.far, &mic, |t, s| {
+        if t <= t0 { before |= s.echo_free; }
+        if t > t0 && s.echo_free { last_free = t - t0; }
+    });
+    println!("колонки включились на {t0:.0} с: AEC вернулся через {last_free:.1} с");
+    assert!(before, "до смены наушники не распознаны");
+    assert!(last_free <= 3.0, "AEC вернулся только через {last_free:.1} с");
+}
+
+#[test]
+fn quiet_consonants_before_a_word_are_not_gated() {
+    // Слово после паузы, которое начинается с глухого согласного («с», «ш»): DFN3 оставляет
+    // его, но оценка SNR молчит, и затвор был закрыт до первого гласного (−44 дБФС вместо −35).
+    // Удары и клавиатуру в паузах это не возвращает — `realistic_clicks_…`, `keyboard_…`.
+    let fx = fixtures();
+    let floor = room_noise(fx.len, 0.002);
+    let all = frame_db(&fx.near);
+    let starts: Vec<usize> = (1..)
+        .map(|k| k * 330)
+        .take_while(|&f| f + 220 < all.len())
+        .map(|f| (f..f + 60).find(|&g| all[g] > -28.0 && all[g + 1] > -28.0).unwrap_or(f))
+        .collect();
+    let segs: Vec<(f32, f32)> = starts.iter().map(|&s| (s as f32 / 100.0, (s as f32 + 180.0) / 100.0)).collect();
+    let phrases = gate(&fx.near, &segs);
+    let base: Vec<f32> = phrases.iter().zip(&floor).map(|(a, b)| a + b).collect();
+    let with_hiss = |offset: i64| {
+        let mut r = Rng(5);
+        let mut mic = base.clone();
+        for &at in &starts {
+            let raw: Vec<f32> = (0..FRAME * 9).map(|_| r.next()).collect();
+            let s = bandpass(&raw, 5500.0, 0.5);
+            let g = 0.008 / (energy(&s) / s.len() as f64).sqrt() as f32;
+            let at = (at as i64 + offset) as usize * FRAME;
+            for (i, v) in s.iter().enumerate() {
+                mic[at + i] += v * g * (i.min(s.len() - 1 - i) as f32 / 240.0).min(1.0);
+            }
+        }
+        let out = run_stats(&vec![0.0; fx.len], &mic, |_, _| {});
+        // Уровень последних 50 мс согласного, медиана по фразам.
+        let mut v: Vec<f64> = starts
+            .iter()
+            .map(|&s| {
+                let a = ((s as i64 + offset) as usize + 4 + NS_DELAY_FRAMES + 1) * FRAME;
+                10.0 * (energy(&out[a..a + FRAME * 4]) / (FRAME * 4) as f64).max(1e-12).log10()
+            })
+            .collect();
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    };
+    let level = with_hiss(-9);
+    println!("{} фраз: согласный перед словом {level:.1} дБФС", starts.len());
+    assert!(starts.len() >= 3 && level >= -39.0, "согласный перед словом приглушён: {level:.1} дБФС");
+}
+
+/// Дробный сдвиг: `x` в момент `i * ratio` (окно sinc на 32 отсчёта).
+fn resampled(x: &[f32], ratio: f64, len: usize) -> Vec<f32> {
+    use std::f64::consts::PI;
+    (0..len)
+        .map(|i| {
+            let p = i as f64 * ratio;
+            let base = p.floor() as i64;
+            (-15..=16i64)
+                .filter_map(|j| x.get(usize::try_from(base + j).ok()?).map(|&v| (j, v)))
+                .map(|(j, v)| {
+                    let z = PI * (j as f64 - (p - base as f64));
+                    let sinc = if z.abs() < 1e-9 { 1.0 } else { z.sin() / z };
+                    v as f64 * sinc * (0.5 + 0.5 * (z / 16.5).cos())
+                })
+                .sum::<f64>() as f32
+        })
+        .collect()
+}
+
+#[test]
+fn clock_drift_and_jittery_stamps_do_not_bring_the_echo_back() {
+    // Колонки и микрофон — разные устройства: их кварцы расходятся, а метки времени драйверы
+    // ставят с дрожанием. До `Reference` это превращалось в скачки опорного по 10 мс, а
+    // детектор наушников терял пик и пускал эхо мимо AEC3 (−15…−40 дБFS в звонке).
+    let fx = fixtures();
+    let floor = room_noise(fx.len, 0.001);
+    let ns = |samples: f64| (samples * 1e9 / SR as f64) as i64;
+    let base = 1_000_000_000i64;
+    for (ppm, jitter_ms) in [(0.0f64, 1.5f64), (100.0, 0.5), (-300.0, 0.0)] {
+        let ratio = 1.0 + ppm * 1e-6;
+        let echo = convolve(&resampled(&fx.far, ratio, fx.len), &room_ir(20.3, 0.3, 0.3, 11));
+        let mic: Vec<f32> = echo.iter().zip(&floor).map(|(a, b)| a + b).collect();
+        let mut p = VoiceProcessor::new(VoiceProcessingConfig::ALL);
+        let mut rng = Rng(5);
+        let (mut out, mut r, mut free) = (Vec::with_capacity(mic.len()), 0usize, 0u32);
+        for i in (0..fx.len / FRAME * FRAME).step_by(FRAME) {
+            while r + FRAME <= fx.len && (r + FRAME) as f64 / ratio <= (i + FRAME) as f64 {
+                let ts = base + ns(r as f64 / ratio) + (rng.next() as f64 * jitter_ms * 1e6) as i64;
+                p.push_render_at(&fx.far[r..r + FRAME], 1, ts);
+                r += FRAME;
+            }
+            p.process_capture_at(&mic[i..i + FRAME], base + ns(i as f64), &mut out);
+            free += (i > 3 * SR && p.stats().echo_free) as u32;
+        }
+        out.resize(mic.len(), 0.0);
+        let (med, min) = erle(&mic, &out, &echo, 3.0);
+        let st = p.stats();
+        println!("часы {ppm:+} ppm, дрожание {jitter_ms} мс: ERLE {med:.1}/{min:.1} дБ, замер {:.0} ppm, мимо AEC {free}", st.ref_drift_ppm);
+        assert!(med >= 40.0 && min >= 25.0, "часы {ppm:+} ppm, дрожание {jitter_ms} мс: ERLE медиана {med:.1}, минимум {min:.1} дБ");
+        assert_eq!(free, 0, "часы {ppm:+} ppm, дрожание {jitter_ms} мс: эхо принято за наушники");
+        assert!((st.ref_drift_ppm - ppm).abs() < 40.0, "расхождение часов {ppm:+} ppm, замер {:.0}", st.ref_drift_ppm);
+    }
+}
+
+#[test]
+fn stereo_echo_is_cancelled_channel_by_channel() {
+    // Левый и правый динамики доходят до микрофона разными путями: пока опорный сводился в
+    // моно, различия каналов (музыка, игра) из микрофона не вычитались вовсе.
+    let fx = fixtures();
+    let left: Vec<f32> = fx.far.clone();
+    let right: Vec<f32> = (0..fx.len).map(|i| fx.near[(i + 2 * SR) % fx.len] * 0.8).collect();
+    let mut echo = convolve(&left, &room_ir(20.0, 0.3, 0.2, 7));
+    for (e, r) in echo.iter_mut().zip(convolve(&right, &room_ir(21.0, 0.3, 0.2, 13))) {
+        *e += r;
+    }
+    let mic: Vec<f32> = echo.iter().zip(&fx.floor).map(|(a, b)| a + b).collect();
+    let linear = |downmix: bool| {
+        let mut p = VoiceProcessor::new(AEC);
+        let (mut out, mut sum, mut n) = (Vec::new(), 0.0, 0u32);
+        for i in (0..fx.len / FRAME * FRAME).step_by(FRAME) {
+            let ts = i as i64 * 1_000_000_000 / SR as i64;
+            let st: Vec<f32> = (i..i + FRAME)
+                .flat_map(|k| if downmix { [(left[k] + right[k]) / 2.0; 2] } else { [left[k], right[k]] })
+                .collect();
+            p.push_render_at(&st, 2, ts);
+            p.process_capture_at(&mic[i..i + FRAME], ts, &mut out);
+            if i > 4 * SR {
+                sum += p.stats().erle_db.unwrap_or(0.0);
+                n += 1;
+            }
+        }
+        sum / n as f64
+    };
+    let (mono, stereo) = (linear(true), linear(false));
+    println!("разные каналы: фильтр вычитает {stereo:.1} дБ, по смеси в моно — {mono:.1} дБ");
+    assert!(stereo >= mono + 4.0, "стерео {stereo:.1} дБ, моно {mono:.1} дБ");
 }

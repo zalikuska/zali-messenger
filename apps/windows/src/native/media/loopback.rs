@@ -13,7 +13,7 @@ use std::time::Duration;
 use windows::core::{implement, Interface, Ref, Result, HRESULT};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
+    ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
     IAudioCaptureClient, IAudioClient, IAudioClient2, IMMDevice, AudioCategory_Other, AudioClientProperties,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMOPTIONS_RAW,
@@ -319,8 +319,6 @@ fn activate_process_loopback(pid: u32, include: bool) -> Result<IAudioClient> {
 
 // --- опорный сигнал эхоподавления ---------------------------------------------------
 
-/// Поток: loopback устройства вывода по умолчанию → `on_render(samples, channels)`.
-/// Устройство вывода сменилось (наушники) или пропало — переоткрываем по умолчанию.
 /// Сейчас по QPC, нс — те же часы, что метки `GetBuffer`.
 pub fn qpc_now_ns() -> i64 {
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -335,18 +333,26 @@ pub fn qpc_now_ns() -> i64 {
     ((now as i128) * 1_000_000_000 / freq as i128) as i64
 }
 
+/// Как часто проверять, туда ли ещё играет звонок.
+const OUTPUT_CHECK: Duration = Duration::from_secs(1);
+
 /// Поток опорного сигнала: `on_render(samples, channels, ts_ns)` — `ts_ns` метка первого
-/// отсчёта (QPC, нс).
+/// отсчёта (QPC, нс). Снимаем с устройства, в которое играет звонок (`devices::call_output`).
+/// Вывод сменили (наушники, другой монитор, выбор в настройках) — старое устройство живо,
+/// ошибки чтения не будет, а опорный стал бы пустым: поэтому раз в секунду сверяем id.
 pub fn run_render_reference(stop: Arc<AtomicBool>, mut on_render: impl FnMut(&[f32], usize, i64), on_state: impl Fn(bool)) {
+    use super::devices::{call_output, device_id, enumerator, friendly_name};
     let _com = super::com::ComGuard::new();
     let mut buf = Vec::with_capacity(4800);
     while !stop.load(Ordering::Acquire) {
-        let opened = super::devices::enumerator()
-            .and_then(|e| unsafe { e.GetDefaultAudioEndpoint(eRender, eConsole) })
-            .and_then(|device| WasapiCapture::open_endpoint(&device, 2, true))
-            .and_then(|cap| cap.start().map(|_| cap));
-        let capture = match opened {
-            Ok(capture) => capture,
+        let opened = enumerator().and_then(|devices| {
+            let device = call_output(&devices)?;
+            let capture = WasapiCapture::open_endpoint(&device, 2, true)?;
+            capture.start()?;
+            Ok((devices, device, capture))
+        });
+        let (devices, device, capture) = match opened {
+            Ok(opened) => opened,
             Err(error) => {
                 tracing::warn!("[ZALI][WIN] media render reference unavailable: {error}");
                 on_state(false);
@@ -354,20 +360,32 @@ pub fn run_render_reference(stop: Arc<AtomicBool>, mut on_render: impl FnMut(&[f
                 continue;
             }
         };
+        let id = device_id(&device);
+        tracing::info!("[ZALI][WIN] media render reference from «{}»", friendly_name(&device));
         on_state(true);
+        let mut checked = std::time::Instant::now();
         while !stop.load(Ordering::Acquire) {
             buf.clear();
             let ts = match capture.read(10, &mut buf) {
                 Ok(ts) => ts,
-                Err(_) => break,
+                Err(_) => {
+                    on_state(false);
+                    sleep_unless_stopped(&stop, 300);
+                    break;
+                }
             };
             if let (false, Some(ts)) = (buf.is_empty(), ts) {
                 on_render(&buf, capture.channels, ts);
             }
+            if checked.elapsed() >= OUTPUT_CHECK {
+                checked = std::time::Instant::now();
+                if call_output(&devices).is_ok_and(|now| device_id(&now) != id) {
+                    break;
+                }
+            }
         }
-        on_state(false);
-        sleep_unless_stopped(&stop, 300);
     }
+    on_state(false);
 }
 
 pub fn sleep_unless_stopped(stop: &AtomicBool, ms: u64) {

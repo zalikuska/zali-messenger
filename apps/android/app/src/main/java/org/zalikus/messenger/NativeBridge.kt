@@ -660,6 +660,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
                 context,
                 active = dict.optBoolean("active", false),
                 camera = dict.optBoolean("camera", false),
+                video = dict.optBoolean("video", false),
             )
             "CLEAR_NOTIFICATIONS" -> MessageNotifier.clearConversation(
                 context,

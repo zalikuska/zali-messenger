@@ -857,6 +857,29 @@ fn call_tag(room_id: &str) -> String {
     format!("zali:call:{}", room_id)
 }
 
+/// Данные пуша FCM «входящий звонок». Имя звонящего — `caller`, а не `from`: `from`
+/// зарезервировано FCM, и сообщение с таким ключом отклоняется целиком (400, «Invalid data
+/// payload key: from») — с 0.2b62 до 2026-12-22 из-за этого Android о звонках не узнавал вовсе.
+fn incoming_call_fcm_data(target: &str, room_id: &str, from: &str, decline_token: &str) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "call",
+        "recipient": target,
+        "roomId": room_id,
+        "caller": from,
+        "declineToken": decline_token,
+    })
+}
+
+fn call_end_fcm_data(target: &str, room_id: &str, from: &str, end: CallPushEnd) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "call_end",
+        "recipient": target,
+        "roomId": room_id,
+        "caller": from,
+        "outcome": end.as_str(),
+    })
+}
+
 /// Входящий звонок пушем. `decline_token` позволяет отклонить звонок прямо из
 /// уведомления, без сессии (`POST /api/voice/call/decline`): у service worker токена
 /// входа нет, а Android-приёмнику кнопки незачем поднимать вебвью.
@@ -913,13 +936,7 @@ pub(crate) async fn send_incoming_call_push(
                 return;
             }
         };
-        let data = serde_json::json!({
-            "kind": "call",
-            "recipient": target,
-            "roomId": room_id,
-            "from": from,
-            "declineToken": decline_token,
-        });
+        let data = incoming_call_fcm_data(target, room_id, from, decline_token);
         crate::send_fcm_data(state, account, target, targets, data, CALL_PUSH_TTL_SECS as u64).await;
     };
     tokio::join!(web, fcm);
@@ -985,13 +1002,7 @@ pub(crate) async fn send_call_end_push(
                 return;
             }
         };
-        let data = serde_json::json!({
-            "kind": "call_end",
-            "recipient": target,
-            "roomId": room_id,
-            "from": from,
-            "outcome": end.as_str(),
-        });
+        let data = call_end_fcm_data(target, room_id, from, end);
         crate::send_fcm_data(state, account, target, targets, data, ttl as u64).await;
     };
     tokio::join!(web, fcm);
@@ -1094,6 +1105,27 @@ mod tests {
     use crate::{build_app_state, Config};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// FCM отклоняет сообщение целиком, если в `data` есть зарезервированный ключ.
+    #[test]
+    fn fcm_data_never_uses_reserved_keys() {
+        let payloads = [
+            incoming_call_fcm_data("bob", "voice:dm:alice:bob:1", "alice", "secret"),
+            call_end_fcm_data("bob", "voice:dm:alice:bob:1", "alice", CallPushEnd::Missed),
+            serde_json::Value::Object(PushNotification::direct_message("alice", "m1").native_data("bob")),
+            serde_json::Value::Object(PushNotification::channel_message("alice", "s1", "c1", "m2").native_data("bob")),
+        ];
+        for payload in payloads {
+            for (key, value) in payload.as_object().expect("object") {
+                let reserved = matches!(key.as_str(), "from" | "message_type" | "collapse_key" | "notification")
+                    || key.starts_with("google")
+                    || key.starts_with("gcm");
+                assert!(!reserved, "зарезервированный ключ FCM: {key}");
+                assert!(value.is_string(), "FCM принимает только строки: {key}");
+            }
+        }
+        assert_eq!(incoming_call_fcm_data("bob", "r", "alice", "s")["caller"], "alice");
+    }
 
     #[test]
     fn internal_addresses_are_not_public() {

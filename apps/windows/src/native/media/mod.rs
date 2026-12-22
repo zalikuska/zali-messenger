@@ -57,6 +57,7 @@ pub(crate) mod privacy_win;
 pub(crate) mod hotkey_codes;
 // Замена микрофона Bluetooth-гарнитуры: правила — везде (тесты), сами устройства — devices.rs.
 pub(crate) mod mic_choice;
+pub(crate) mod speaker_choice;
 #[cfg(target_os = "windows")]
 mod desktop_ui;
 pub(crate) mod remote_control;

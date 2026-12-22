@@ -156,7 +156,13 @@ object CallNotifier {
         if (roomId != null && active != null && roomId != active) return
         activeRoomId = null
         val appContext = context.applicationContext
-        appContext.stopService(Intent(appContext, IncomingCallService::class.java))
+        // Сервис, который ещё не дошёл до startForeground, останавливать нельзя: система роняет
+        // приложение (ForegroundServiceDidNotStartInTime). «Звонок» и «отбой» приходят пачкой,
+        // когда телефон вернулся в сеть. Такой сервис остановит себя сам — onStartCommand
+        // после startForeground сверяет activeRoomId.
+        if (IncomingCallService.inForeground) {
+            appContext.stopService(Intent(appContext, IncomingCallService::class.java))
+        }
         try {
             NotificationManagerCompat.from(appContext).cancel(NOTIFICATION_ID)
         } catch (e: SecurityException) {
@@ -298,12 +304,16 @@ class IncomingCallService : Service() {
                 },
             )
         } catch (e: Exception) {
-            CallNotifier.postPlain(this, roomId, from, token)
+            if (CallNotifier.activeRoomId == roomId) CallNotifier.postPlain(this, roomId, from, token)
             stopSelf()
             return START_NOT_STICKY
         }
-        if (roomId.isEmpty()) {
-            CallNotifier.dismiss(this, null)
+        // Порядок важен: сначала флаг, потом сверка — dismiss() делает наоборот, и хотя бы
+        // одна сторона увидит другую.
+        inForeground = true
+        if (roomId.isEmpty() || CallNotifier.activeRoomId != roomId) {
+            // Звонок сняли, пока сервис запускался. Другой звонок уже шлёт сюда свой запуск.
+            if (CallNotifier.activeRoomId == null) stopSelf()
             return START_NOT_STICKY
         }
         handler.removeCallbacks(timeout)
@@ -317,9 +327,17 @@ class IncomingCallService : Service() {
     }
 
     override fun onDestroy() {
+        inForeground = false
         handler.removeCallbacks(timeout)
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         super.onDestroy()
+    }
+
+    companion object {
+        /** startForeground уже вызван — сервис можно останавливать снаружи. */
+        @Volatile
+        var inForeground = false
+            private set
     }
 }
 

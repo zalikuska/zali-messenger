@@ -180,6 +180,8 @@ class MainActivity : ComponentActivity() {
     private val mediaPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
+        // Звонок начался раньше, чем разрешили микрофон: сервис звонка тогда не запустился.
+        OngoingCallService.onPermissionsChanged(this)
         val request = pendingMediaRequest
         pendingMediaRequest = null
         if (request == null) return@registerForActivityResult

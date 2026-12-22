@@ -183,6 +183,9 @@ ZaliMixin(ZaliInterface, class {
             let inJitter = null;
             let level = null;
             let concealed = null;
+            // Чем кончились потери: дыры, восстановлено из дубля (RED/FEC), растянуто и сжато
+            // буфером приёма. По ним видно, проглочен звук в сети или ещё до неё.
+            const repair = {};
             // Cumulative seconds the jitter buffer held samples, and how many samples
             // it let out. Their per-interval ratio is how long received voice waits
             // before it is played — the receive half of call delay, and the half the
@@ -210,6 +213,9 @@ ZaliMixin(ZaliInterface, class {
                     if (typeof report.jitter === 'number') inJitter = report.jitter;
                     if (typeof report.audioLevel === 'number') level = report.audioLevel;
                     if (typeof report.concealedSamples === 'number') concealed = report.concealedSamples;
+                    for (const [name, key] of [['holes', 'concealmentEvents'], ['repaired', 'fecPacketsReceived'], ['stretched', 'insertedSamplesForDeceleration'], ['squeezed', 'removedSamplesForAcceleration']]) {
+                        if (typeof report[key] === 'number') repair[name] = (repair[name] || 0) + report[key];
+                    }
                     if (typeof report.jitterBufferDelay === 'number') jbDelay = report.jitterBufferDelay;
                     if (typeof report.jitterBufferEmittedCount === 'number') jbEmitted = report.jitterBufferEmittedCount;
                 }
@@ -307,6 +313,7 @@ ZaliMixin(ZaliInterface, class {
                 inJitter: inJitter === null ? '' : inJitter.toFixed(4),
                 jbMs: jbMs === null ? '' : Math.round(jbMs),
                 concealed: concealed === null ? '' : concealed,
+                ...repair,
                 outPackets,
                 outBytes,
                 peerLost: remoteLost === null ? '' : remoteLost,

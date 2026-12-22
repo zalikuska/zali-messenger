@@ -179,7 +179,9 @@ final class AudioTapIO {
     }
 }
 
-/// Опорный сигнал для эхоподавителя: всё, что сейчас играет в системе, моно 48 кГц.
+/// Опорный сигнал для эхоподавителя: всё, что сейчас играет в системе, стерео 48 кГц.
+/// Именно стерео: левый и правый динамики доходят до микрофона разными путями, и из смеси
+/// в моно различия каналов (музыка, игра) не вычитались.
 ///
 /// Именно глобальный тап, а не тап своего процесса: голос собеседников играет процесс
 /// WebKit GPU. На macOS 13 и при отказе в доступе тапа нет — AEC без опорного сигнала
@@ -192,7 +194,7 @@ final class RenderTap {
     private var running = false
     private var status = "off"
     private var impl: AnyObject?
-    private var mono = [Float](repeating: 0, count: 16_384)
+    private var stereo = [Float](repeating: 0, count: 16_384)
     private var resampler: PCMResampler?
 
     /// Подключить обработчик к опорному сигналу (тап поднимается при первом).
@@ -215,23 +217,23 @@ final class RenderTap {
     }
 
     private func deliver(_ samples: UnsafePointer<Float>, frames: Int, channels: Int, rate: Double, hostTime: UInt64) {
-        if mono.count < frames { mono = [Float](repeating: 0, count: frames) }
+        if stereo.count < frames * 2 { stereo = [Float](repeating: 0, count: frames * 2) }
         // Метка первого отсчёта: по ней обработчик склеивает опорный сигнал с микрофоном
         // (тап приходит из своего потока и опаздывает — без меток AEC эхо не находит).
         let tsNs = MediaClock.nanos(hostTime: hostTime)
-        let scale = 1 / Float(channels)
+        // Моно — дублируем, больше двух каналов — берём первые два (как `ScreenAudioTap`).
         for i in 0..<frames {
-            var s: Float = 0
-            for c in 0..<channels { s += samples[i * channels + c] }
-            mono[i] = s * scale
+            let l = samples[i * channels]
+            stereo[2 * i] = l
+            stereo[2 * i + 1] = channels > 1 ? samples[i * channels + 1] : l
         }
-        if resampler == nil || resampler!.inputRate != rate { resampler = PCMResampler(channels: 1, inputRate: rate) }
-        mono.withUnsafeBufferPointer { all in
-            resampler!.process(UnsafeBufferPointer(rebasing: all[0..<frames])) { out in
+        if resampler == nil || resampler!.inputRate != rate { resampler = PCMResampler(channels: 2, inputRate: rate) }
+        stereo.withUnsafeBufferPointer { all in
+            resampler!.process(UnsafeBufferPointer(rebasing: all[0..<(frames * 2)])) { out in
                 guard let base = out.baseAddress else { return }
                 lock.lock()
                 for apm in sinks.values where apm.aec {
-                    apm.pushRender(base, frames: out.count, channels: 1, tsNs: tsNs)
+                    apm.pushRender(base, frames: out.count / 2, channels: 2, tsNs: tsNs)
                 }
                 lock.unlock()
             }

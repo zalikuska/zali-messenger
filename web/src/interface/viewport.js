@@ -961,6 +961,36 @@ ZaliMixin(ZaliInterface, class {
                 });
             }
         }).observe(box);
+        const composer = box.parentElement?.querySelector(':scope > .input-area');
+        if (composer) {
+            new ResizeObserver(() => this.syncComposerOverlap(box, composer)).observe(composer, { box: 'border-box' });
+        }
+    }
+
+    // Телефон: поле ввода лежит поверх ленты (style.css), и последнее сообщение держит над ним нижний
+    // отступ. Свойством на самой ленте, а не переменной: та наследуется и пересчитала бы все строки.
+    syncComposerOverlap(box, composer) {
+        // На компьютере отступ под поле задан в style.css.
+        const overlaps = !!this.isMobileLayout?.();
+        const height = composer.offsetHeight;
+        // Скрытый экран отдаёт 0 — прежний отступ остаётся.
+        if (overlaps && !height) return;
+        const next = overlaps ? height + 6 : 0;
+        const previous = box._composerPad || 0;
+        if (next === previous) return;
+        const state = this._msgFollowState;
+        const atBottom = this._bottomIntent || !state || state.gap <= 2;
+        const top = box.scrollTop;
+        box._composerPad = next;
+        for (const prop of ['padding-bottom', 'scroll-padding-bottom']) {
+            if (next) box.style.setProperty(prop, `${next}px`, 'important');
+            else box.style.removeProperty(prop);
+        }
+        if (this.pendingMessagesScroll) return;
+        this.markProgrammaticScroll();
+        // У низа — остаться внизу; в середине истории — сдвинуться вместе с краем поля.
+        box.scrollTop = atBottom ? box.scrollHeight : top + (next - (previous || next));
+        if (state) state.gap = Math.max(0, box.scrollHeight - box.scrollTop - box.clientHeight);
     }
 
     // Строки, растущие уже после отрисовки (анимированный стикер, превью ссылки, видео без

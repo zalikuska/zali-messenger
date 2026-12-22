@@ -40,6 +40,11 @@
 //!   (громкие слоги не выпрыгивают, тихие концы слов не тонут) и ограничитель пиков на
 //!   −1 дБFS вместо жёсткого среза. Цель уровня по умолчанию — −18 дБFS (было −24: на столько
 //!   же тише звука игр и Discord, жалоба 2026-12-14).
+//! * Эха нет (наушники, `EchoProbe`) — микрофон идёт мимо подавителя AEC3, а шумодав и затвор
+//!   выходят из осторожного режима «собеседник говорит»: иначе всё, что играет в наушниках,
+//!   прореживало бы ближнюю речь.
+//! * Тихие глухие согласные рядом с голосом, вырезанные DFN3 как шум, возвращаются из входа
+//!   (`Consonants`).
 //! * Предел ослабления шумодава — по тому, насколько речь громче ровного шума: в тихой
 //!   комнате без предела (щелчки снимаются целиком), под сильным шумом 30 дБ — без
 //!   предела DFN3 вместе с шумом съедает тихие куски речи (сходство на белом шуме при
@@ -50,8 +55,15 @@
 //! Опорный сигнал и микрофон приходят из разных потоков — снаружи нужен мьютекс
 //! (его держит FFI-обёртка `ZaliApm`).
 
-use sonora::config::{AdaptiveDigital, EchoCanceller, GainController2, HighPassFilter};
+use sonora::config::{AdaptiveDigital, EchoCanceller, EchoCanceller3Config, GainController2, HighPassFilter};
 use sonora::{AudioProcessing, Config, StreamConfig};
+
+mod echo_guard;
+mod echo_probe;
+mod reference;
+use echo_guard::EchoGuard;
+use echo_probe::EchoProbe;
+use reference::{Ready, Reference};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const FRAME: usize = 480;
@@ -178,17 +190,29 @@ pub struct VoiceProcessingStats {
     /// метки не подаются или AEC выключен.
     pub ref_lag_ms: Option<f64>,
     pub hold_ms: Option<f64>,
-    /// С начала потока: кадров тишины вместо опорного сигнала (вывод молчал или дыра в
-    /// метках), кадров микрофона, обработанных без дождавшегося опорного (он опоздал
-    /// больше `MAX_HOLD`), выброшенных опоздавших кадров опорного.
+    /// С начала потока: кадров тишины вместо опорного сигнала (вывод молчал), кадров
+    /// микрофона, обработанных без дождавшегося опорного (он опоздал больше `MAX_HOLD`),
+    /// кадров опорного, пропущенных или повторённых при разрывах потока.
     pub ref_zero_frames: u64,
     pub ref_forced_frames: u64,
     pub ref_late_dropped: u64,
-    /// Замер `LagProbe`: на сколько мс эхо в микрофоне позже опорного сигнала по меткам
+    /// Насколько часы вывода быстрее часов микрофона (миллионных) и как дрожат метки
+    /// драйверов (мс) — всё это выравнивает `Reference`.
+    pub ref_drift_ppm: f64,
+    pub ref_jitter_ms: f64,
+    /// Замер `EchoProbe`: на сколько мс эхо в микрофоне позже опорного сигнала по меткам
     /// времени (минус — раньше: метки врут, AEC3 такого эха не находит), и насколько оно
     /// похоже на опорный (0…1). None — опорный молчит или эха не слышно.
     pub echo_lag_ms: Option<f64>,
     pub echo_corr: Option<f64>,
+    /// Эха нет (наушники): микрофон идёт мимо подавителя AEC3 (`EchoProbe`), и острота
+    /// последнего пика корреляции — с эхом от ~7, без него 3…5; 0 — замеров ещё не было.
+    pub echo_free: bool,
+    pub echo_z: f64,
+    /// Кадров с начала потока, где тихий согласный вернули из входа (`Consonants`).
+    pub rescued_frames: u64,
+    /// Кадров с начала потока, где после AEC3 остался только обрывок эха (`EchoGuard`).
+    pub echo_residual_frames: u64,
     /// Поправка, на которую микрофон отстаёт от меток (мс): опорный подаётся в AEC раньше.
     pub ref_bias_ms: f64,
 }
@@ -243,26 +267,6 @@ const STALL_NS: i64 = 120_000_000;
 /// Опорный сигнал старше этого относительно микрофона — устарел, догонять не нужно.
 const MAX_LEAD_NS: i64 = 400_000_000;
 
-/// Грубый замер, насколько эхо в микрофоне запаздывает относительно опорного сигнала
-/// по их меткам времени. Метки у драйверов Windows/CoreAudio значат не то, на что мы
-/// рассчитываем (метка loopback — «отдан на вывод», микрофона — «записан», а между ними
-/// буфера десятков мс), и тогда эхо оказывается РАНЬШЕ опорного: AEC3 ищет эхо только
-/// позже опорного и не находит (стенд: метки микрофона на 40 мс раньше — ERLE 6 дБ,
-/// `delay_ms=0`; живой Windows 2026-11-28: ERLE ≈ 4 дБ, `delay_ms=0`, `hold_ms=0`).
-///
-/// Оба сигнала сводятся до 4 кГц (среднее по 12 отсчётам) и пишутся в кольца по метке
-/// времени. Раз в 2 с по последним 1,5 с считается нормированная взаимная корреляция
-/// на сдвигах ±200 мс. Достоверным считается заметный и острый пик.
-const PROBE_DIV: usize = 12;
-const PROBE_FRAME: usize = FRAME / PROBE_DIV;
-const PROBE_RING: usize = 16384;
-const PROBE_NS: f64 = 1e9 * PROBE_DIV as f64 / SAMPLE_RATE as f64;
-const PROBE_WINDOW: usize = 6000;
-const PROBE_SPAN: usize = 800;
-const PROBE_STEP: usize = 2;
-const PROBE_EVERY_FRAMES: u32 = 200;
-/// Пик корреляции ниже этого — эха не слышно (или опорный не тот).
-const PROBE_MIN_CORR: f32 = 0.10;
 /// Эхо раньше опорного или впритык (меньше, мс) — AEC3 его не находит (честный путь
 /// динамик → микрофон даёт 3–10 мс и работает), тогда опорный подаётся раньше.
 const ACT_BELOW_ECHO_LAG_MS: f64 = 2.0;
@@ -271,224 +275,23 @@ const TARGET_ECHO_LAG_MS: f64 = 12.0;
 /// Потолок поправки, мс: дальше голос в звонке запаздывал бы заметно.
 const MAX_BIAS_NS: i64 = 150_000_000;
 
-struct LagProbe {
-    render: Vec<f32>,
-    mic: Vec<f32>,
-    /// Абсолютный индекс (метка / `PROBE_NS`) последнего записанного отсчёта.
-    render_end: i64,
-    mic_end: i64,
-    frames: u32,
-    /// Последний достоверный замер, мс и корреляция.
-    lag_ms: Option<f64>,
-    corr: Option<f64>,
-    /// Подряд согласных замеров (в пределах 6 мс).
-    agree: u32,
-}
-
-impl LagProbe {
-    fn new() -> Self {
-        Self {
-            render: vec![0.0; PROBE_RING],
-            mic: vec![0.0; PROBE_RING],
-            render_end: i64::MIN,
-            mic_end: i64::MIN,
-            frames: 0,
-            lag_ms: None,
-            corr: None,
-            agree: 0,
-        }
-    }
-
-    fn write(ring: &mut [f32], end: &mut i64, ts_ns: i64, frame: &[f32]) {
-        let start = (ts_ns as f64 / PROBE_NS).round() as i64;
-        for (k, chunk) in frame.chunks_exact(PROBE_DIV).enumerate().take(PROBE_FRAME) {
-            let idx = start + k as i64;
-            ring[idx.rem_euclid(PROBE_RING as i64) as usize] = chunk.iter().sum::<f32>() / PROBE_DIV as f32;
-        }
-        *end = (*end).max(start + PROBE_FRAME as i64);
-    }
-
-    fn push_render(&mut self, ts_ns: i64, frame: &[f32]) {
-        Self::write(&mut self.render, &mut self.render_end, ts_ns, frame);
-    }
-
-    fn push_mic(&mut self, ts_ns: i64, frame: &[f32]) {
-        Self::write(&mut self.mic, &mut self.mic_end, ts_ns, frame);
-    }
-
-    fn at(ring: &[f32], i: i64) -> f32 {
-        ring[i.rem_euclid(PROBE_RING as i64) as usize]
-    }
-
-    /// Раз в `PROBE_EVERY_FRAMES` кадров микрофона. Возвращает достоверный замер (мс), если
-    /// два подряд сошлись.
-    fn tick(&mut self) -> Option<f64> {
-        self.frames += 1;
-        if self.frames < PROBE_EVERY_FRAMES {
-            return None;
-        }
-        self.frames = 0;
-        // Конец окна: чтобы для сдвига −200 мс опорный уже был записан, и микрофон тоже.
-        let end = self.mic_end.min(self.render_end - PROBE_SPAN as i64);
-        let begin = end - PROBE_WINDOW as i64;
-        if self.render_end == i64::MIN || self.mic_end == i64::MIN || end - begin < PROBE_WINDOW as i64 {
-            return None;
-        }
-        // Слишком давнее (кольцо перезаписано) — не меряем.
-        if self.mic_end - begin >= PROBE_RING as i64 - 8 || self.render_end - (begin - PROBE_SPAN as i64) >= PROBE_RING as i64 - 8 {
-            return None;
-        }
-        let w = PROBE_WINDOW;
-        let span = PROBE_SPAN as i64;
-        let mut m: Vec<f32> = (0..w as i64).map(|i| Self::at(&self.mic, begin + i)).collect();
-        let m_mean = m.iter().sum::<f32>() / w as f32;
-        m.iter_mut().for_each(|v| *v -= m_mean);
-        let r_len = w + 2 * PROBE_SPAN;
-        let mut r: Vec<f32> = (0..r_len as i64).map(|i| Self::at(&self.render, begin - span + i)).collect();
-        let r_mean = r.iter().sum::<f32>() / r_len as f32;
-        r.iter_mut().for_each(|v| *v -= r_mean);
-        let m_energy: f32 = m.iter().map(|v| v * v).sum();
-        // Скользящая энергия опорного: префиксные суммы квадратов.
-        let mut prefix = vec![0.0f64; r_len + 1];
-        for (i, v) in r.iter().enumerate() {
-            prefix[i + 1] = prefix[i] + (*v as f64) * (*v as f64);
-        }
-        let r_total = prefix[r_len] / r_len as f64;
-        // Опорный молчит или это шум: эхо в нём искать нечего. Мощность — как в `FAR_ACTIVE_POWER`.
-        if r_total < FAR_ACTIVE_POWER / 4.0 || m_energy < 1e-6 {
-            self.agree = 0;
-            self.lag_ms = None;
-            self.corr = None;
-            return None;
-        }
-        // Корреляция: mic[t] ≈ render[t − lag], lag в индексах 4 кГц, от −span до +span.
-        let mut best = (0i64, 0.0f32);
-        let mut sum_abs = 0.0f64;
-        let mut count = 0u32;
-        let mut curve: Vec<(i64, f32)> = Vec::with_capacity(2 * PROBE_SPAN / PROBE_STEP + 1);
-        let mut lag = -span;
-        while lag <= span {
-            // r индекс для t=0: span − lag.
-            let off = (span - lag) as usize;
-            let seg = &r[off..off + w];
-            let dot: f32 = m.iter().zip(seg).map(|(a, b)| a * b).sum();
-            let e_r = (prefix[off + w] - prefix[off]) as f32;
-            let ncc = dot / (m_energy * e_r).max(1e-12).sqrt();
-            sum_abs += ncc.abs() as f64;
-            count += 1;
-            curve.push((lag, ncc));
-            if ncc > best.1 {
-                best = (lag, ncc);
-            }
-            lag += PROBE_STEP as i64;
-        }
-        // Острота пика: он должен заметно выше средней «подложки» вдали от него.
-        let (mut floor_sum, mut floor_n) = (0.0f64, 0u32);
-        for &(l, c) in &curve {
-            if (l - best.0).abs() > 40 {
-                floor_sum += c.abs() as f64;
-                floor_n += 1;
-            }
-        }
-        let floor = if floor_n > 0 { floor_sum / floor_n as f64 } else { sum_abs / count.max(1) as f64 };
-        let sharp = best.1 as f64 >= 2.5 * floor.max(1e-4);
-        if best.1 < PROBE_MIN_CORR || !sharp {
-            self.agree = 0;
-            self.lag_ms = None;
-            self.corr = Some(best.1 as f64);
-            return None;
-        }
-        let ms = best.0 as f64 * PROBE_NS / 1e6;
-        self.corr = Some(best.1 as f64);
-        match self.lag_ms {
-            Some(prev) if (prev - ms).abs() <= 6.0 => self.agree += 1,
-            _ => self.agree = 1,
-        }
-        self.lag_ms = Some(ms);
-        (self.agree >= 2).then_some(ms)
-    }
-}
-
 /// Опорный сигнал и микрофон по меткам времени (`push_render_at` / `process_capture_at`).
 ///
 /// AEC3 ищет эхо только ПОЗЖЕ опорного сигнала. В приложении опорный сигнал приходит из
 /// другого потока (process tap на macOS, WASAPI loopback на Windows) и легко опаздывает
 /// к обработчику на 10–40 мс относительно микрофона — тогда эхоподавитель его не находит
 /// вовсе: на стенде опоздание 5 мс роняет ERLE с 52 до 25 дБ, 40 мс — до 6 дБ (так и было
-/// в живых звонках 2026-11: 4–9 дБ, `delay_ms=0` на Windows). Поэтому опорный сигнал
-/// копится с метками, а кадр микрофона уходит в AEC3 только когда опорный за то же
-/// время уже здесь: сначала кадры опорного по его меткам до конца кадра микрофона, потом
-/// сам кадр. Метки — время устройства одних часов (host time / QPC) в нс.
+/// в живых звонках 2026-11: 4–9 дБ, `delay_ms=0` на Windows). Поэтому кадр микрофона
+/// уходит в AEC3 только когда опорный за то же время уже здесь (`Reference`).
 #[derive(Default)]
 struct Aligner {
-    render: std::collections::VecDeque<(i64, Vec<f32>)>,
-    render_partial: Vec<f32>,
-    render_partial_ts: i64,
-    /// Метка следующего кадра опорного, который ждёт AEC (непрерывная шкала).
-    render_next: Option<i64>,
-    /// Конец последнего пришедшего опорного сигнала (по его меткам).
-    render_last_end: Option<i64>,
-    /// Метка первого отсчёта в `capture_fifo`.
-    capture_ts: i64,
-    timed: bool,
-    zero_frames: u64,
+    /// None — опорного с метками ещё не было.
+    reference: Option<Reference>,
+    /// Номер первого отсчёта в `capture_fifo`.
+    capture_index: i64,
     forced_frames: u64,
-    late_dropped: u64,
     lag: (Option<f64>, u32),
     hold: (Option<f64>, u32),
-    /// На сколько опорный подаётся в AEC раньше по меткам (микрофон ждёт столько же).
-    bias_ns: i64,
-    probe: Option<LagProbe>,
-}
-
-impl Aligner {
-    /// Сколько ещё кадров опорного сигнала положить в AEC перед кадром микрофона,
-    /// начинающимся в `tc`. Ok(кадры) — можно обрабатывать, Err(()) — ждать опорный.
-    fn take_render(&mut self, tc: i64, out: &mut Vec<Option<Vec<f32>>>) -> Result<(), ()> {
-        let need = tc + FRAME_NS + self.bias_ns;
-        let mut next = match self.render_next {
-            Some(n) => n,
-            None => match self.render.front() {
-                Some(&(ts, _)) => ts,
-                None => {
-                    // Опорного ещё не было: если поток молчит давно — работаем без него.
-                    return if self.render_last_end.map_or(true, |e| tc - e > STALL_NS) { Ok(()) } else { Err(()) };
-                }
-            },
-        };
-        // Сильно отстали (после паузы) — перескок, чтобы не лить в AEC сотни кадров разом.
-        if next < tc - MAX_LEAD_NS {
-            next = tc - FRAME_NS * 4;
-        }
-        while next + FRAME_NS <= need {
-            while matches!(self.render.front(), Some(&(ts, _)) if ts < next - FRAME_NS / 2) {
-                self.render.pop_front();
-                self.late_dropped += 1;
-            }
-            match self.render.front() {
-                Some(&(ts, _)) if ts <= next + FRAME_NS / 2 => {
-                    out.push(self.render.pop_front().map(|(_, f)| f));
-                }
-                Some(_) => {
-                    // Дыра в метках опорного: тишина.
-                    out.push(None);
-                    self.zero_frames += 1;
-                }
-                None => {
-                    let stalled = self.render_last_end.map_or(true, |e| tc - e > STALL_NS);
-                    if !stalled {
-                        self.render_next = Some(next);
-                        return Err(());
-                    }
-                    out.push(None);
-                    self.zero_frames += 1;
-                }
-            }
-            next += FRAME_NS;
-        }
-        self.render_next = Some(next);
-        Ok(())
-    }
 }
 
 pub struct VoiceProcessor {
@@ -508,7 +311,7 @@ pub struct VoiceProcessor {
     dynamics: VoiceDynamics,
     render_fifo: Vec<f32>,
     capture_fifo: Vec<f32>,
-    scratch_render: Vec<f32>,
+    scratch_render: [Vec<f32>; 2],
     scratch_a: Vec<f32>,
     scratch_b: Vec<f32>,
     render_frames: u64,
@@ -518,20 +321,149 @@ pub struct VoiceProcessor {
     atten_lim_db: f32,
     /// Сколько ещё кадров микрофона считать, что собеседник говорит (см. `note_render`).
     far_hold: u32,
+    /// Есть ли эхо вообще; пока нет — звук идёт мимо подавителя AEC3 (`EchoBypass`).
+    echo: EchoProbe,
+    direct: EchoBypass,
+    guard: EchoGuard,
+    consonants: Consonants,
+    /// Буфер кадра, вышедшего из `inflight`, — под следующий, без выделения памяти.
+    dry_pool: Vec<f32>,
+}
+
+/// Микрофон мимо AEC3, когда эха нет (`EchoProbe::clear`). Сам AEC3 при этом продолжает
+/// работать: включились колонки — его фильтр уже подстраивается.
+struct EchoBypass {
+    highpass: Highpass,
+    /// Прямой сигнал задержан на столько же, сколько AEC3 (банк полос): переход между ними
+    /// — плавная смена за кадр, без повтора и без дыры.
+    delay: Vec<f32>,
+    /// Доля прямого сигнала в прошлом кадре.
+    mix: f32,
+}
+
+impl EchoBypass {
+    /// Задержка `sonora` с AEC3 на 48 кГц, отсчётов (измерено корреляцией на белом шуме).
+    const AEC_DELAY: usize = 430;
+
+    fn new() -> Self {
+        Self { highpass: Highpass::new(100.0), delay: vec![0.0; Self::AEC_DELAY + FRAME], mix: 0.0 }
+    }
+
+    /// До AEC3: запоминает кадр микрофона.
+    fn push(&mut self, frame: &[f32]) {
+        self.delay.copy_within(FRAME.., 0);
+        let tail = &mut self.delay[Self::AEC_DELAY..];
+        tail.copy_from_slice(frame);
+        self.highpass.process(tail);
+    }
+
+    /// После AEC3: заменяет его выход прямым сигналом, если эха нет.
+    fn apply(&mut self, clear: bool, frame: &mut [f32]) {
+        let (from, to) = (self.mix, if clear { 1.0 } else { 0.0 });
+        self.mix = to;
+        if from == 0.0 && to == 0.0 {
+            return;
+        }
+        for (i, v) in frame.iter_mut().enumerate() {
+            let k = from + (to - from) * (i as f32 + 1.0) / FRAME as f32;
+            *v += (self.delay[i] - *v) * k;
+        }
+    }
+}
+
+/// Тихие глухие согласные («с», «ш», «ф», «х»), которые DFN3 принимает за шум: он вырезает их
+/// целиком, и слова звучат проглоченными. Если кадр заметно громче ровного шума, это тянется
+/// не меньше 40 мс, не щелчок, а рядом голос — вместо пустоты возвращается сам вход.
+///
+/// Рядом — `NEAR_AFTER` кадров после речи или до неё, насколько видит заглядывание шумодава
+/// (30 мс). Без этого условия вернулись бы шорох, дыхание и шелест в паузах; без «не щелчок
+/// и тянется» — клавиатура поверх речи.
+struct Consonants {
+    /// Подряд кадров громче шума и без щелчков.
+    sustained: u32,
+    since_speech: u32,
+    prev_lsnr: f32,
+    mix: f32,
+    rescued: u64,
+}
+
+impl Consonants {
+    const OVER_FLOOR_DB: f32 = 6.0;
+    const SUSTAINED: u32 = 4;
+    const NEAR_AFTER: u32 = 12;
+    /// Шумодав вырезал кадр: на выходе тише входа хотя бы на столько.
+    const REMOVED_DB: f32 = 8.0;
+    /// Глухие согласные живут выше 2 кГц, стук по столу и шаги — ниже (`FrameStat::bright`).
+    const BRIGHT: f32 = 0.1;
+    /// Шумодав кадр оставил (тише входа не больше чем на столько) — значит, это голос, и
+    /// затвору глушить его незачем. Щелчки DFN3 давит на 20 дБ и больше.
+    const KEPT_DB: f32 = 12.0;
+    /// Доля входа в возвращённом кадре: вместе с согласным возвращается и шум комнаты.
+    const MIX: f32 = 0.7;
+
+    fn new() -> Self {
+        Self { sustained: 0, since_speech: u32::MAX, prev_lsnr: -15.0, mix: 0.0, rescued: 0 }
+    }
+
+    fn loud(stat: &FrameStat, floor_db: f32, over_db: f32) -> bool {
+        !stat.impulsive && stat.db > floor_db + over_db
+    }
+
+    /// `out` — вход кадра, который сейчас на выходе шумодава (`frame`), `ahead` — кадры за ним.
+    /// Возвращает, держать ли затвор открытым.
+    fn process(&mut self, out: &InFlight, ahead: &std::collections::VecDeque<InFlight>, gate: &SpeechGate, denoised_db: f32, frame: &mut [f32]) -> bool {
+        let floor = gate.in_floor_db;
+        let loose = Self::OVER_FLOOR_DB - 1.0;
+        let here = Self::loud(&out.stat, floor, Self::OVER_FLOOR_DB);
+        let following = ahead.iter().take_while(|f| Self::loud(&f.stat, floor, loose)).count() as u32;
+        if out.dry.is_empty() {
+            // Шумодав ещё не выдал ни одного настоящего кадра.
+            return false;
+        }
+        // Голос — два кадра подряд: одиночный всплеск оценки даёт и щелчок (как в затворе).
+        let pair = |a: f32, b: f32| a.min(b) >= gate.open_lsnr;
+        let mut prev = out.lsnr;
+        let coming = ahead.iter().any(|f| pair(std::mem::replace(&mut prev, f.lsnr), f.lsnr));
+        let near = self.since_speech <= Self::NEAR_AFTER || coming;
+        // Под сильным шумом «на 6 дБ громче» бывает и у самого шума.
+        let quiet_room = gate.depth >= 0.5;
+        let rescue = here
+            && quiet_room
+            && out.stat.bright >= Self::BRIGHT
+            && near
+            && self.sustained + 1 + following >= Self::SUSTAINED
+            && denoised_db < out.stat.db - Self::REMOVED_DB;
+        self.sustained = if Self::loud(&out.stat, floor, loose) { self.sustained + 1 } else { 0 };
+        self.since_speech = if pair(self.prev_lsnr, out.lsnr) { 0 } else { self.since_speech.saturating_add(1) };
+        self.prev_lsnr = out.lsnr;
+        let (from, to) = (self.mix, if rescue { Self::MIX } else { 0.0 });
+        self.mix = to;
+        if from > 0.0 || to > 0.0 {
+            let ramp = (FRAME / 2) as f32;
+            for (i, (v, dry)) in frame.iter_mut().zip(&out.dry).enumerate() {
+                let k = from + (to - from) * ((i as f32 + 1.0) / ramp).min(1.0);
+                *v += (dry - *v) * k;
+            }
+        }
+        self.rescued += rescue as u64;
+        let kept = here && ahead.front().is_some_and(|f| Self::loud(&f.stat, floor, loose)) && denoised_db > out.stat.db - Self::KEPT_DB;
+        rescue || kept
+    }
 }
 
 /// Кадр внутри шумодава: уровень входа (до нормализатора), усиление нормализатора на нём
 /// (от и до — линейно по кадру) и оценка SNR, которую шумодав дал на нём.
-#[derive(Clone, Copy)]
 struct InFlight {
     stat: FrameStat,
     power: f64,
     gain: (f32, f32),
     lsnr: f32,
+    /// Сам вход кадра (до нормализатора) — для `Consonants`.
+    dry: Vec<f32>,
 }
 
 impl InFlight {
-    const NONE: Self = Self { stat: FrameStat::SILENT, power: 0.0, gain: (1.0, 1.0), lsnr: SpeechGate::OPEN_LSNR };
+    const NONE: Self = Self { stat: FrameStat::SILENT, power: 0.0, gain: (1.0, 1.0), lsnr: SpeechGate::OPEN_LSNR, dry: Vec::new() };
 }
 
 /// Нормализатор уровня перед шумодавом: усиление, при котором громкие кадры входа
@@ -575,6 +507,12 @@ impl InputLevel {
 
     fn new() -> Self {
         Self { ring: std::collections::VecDeque::with_capacity(Self::WINDOW), counts: [0; Self::BINS], gain_db: 0.0 }
+    }
+
+    /// Кадр без ближнего звука (остаток эха): уровень микрофона по нему не учится.
+    fn hold(&self) -> (f32, f32) {
+        let gain = SpeechGate::db_to_lin(self.gain_db);
+        (gain, gain)
     }
 
     /// Уровень нового кадра → усиление (линейное) в начале и в конце этого кадра.
@@ -655,6 +593,50 @@ fn mono() -> StreamConfig {
     StreamConfig::new(SAMPLE_RATE, 1)
 }
 
+/// Длина основного фильтра AEC3, блоков по 4 мс (см. `aec3_config`).
+const AEC_FILTER_BLOCKS: usize = 30;
+
+/// Подавитель AEC3 — мягче к ближней речи, когда она явно громче остатка эха: раньше
+/// признаёт её (24 мс вместо 48, остаток до половины, а не до четверти), дольше держит
+/// (400 мс вместо 200 — паузы между слогами) и меньше режет верх. Без этого при разговоре
+/// через колонки пропадали тихие слоги (стенд 2026-12-22, эхо −20 дБ, вместе с `Consonants`:
+/// голос 7.5 → 6.8 % кадров речи, игра 8.7 → 7.7 %); эхо в паузах не изменилось —
+/// `normal_tuning` прежний.
+///
+/// Основной фильтр — 30 блоков (120 мс) вместо 13 (52 мс): эхо комнаты и стола длиннее, чем
+/// видел фильтр, и остаток глушился вместе с речью. Теневой (`coarse`) остаётся коротким:
+/// он нужен, чтобы быстро догнать смену громкости и места, длинный этого не успевает.
+/// `erle.max_*` — сколько подавитель верит замеренному выигрышу фильтра: с потолком 4/1.5
+/// (6 и 2 дБ) он считал остаток эха в разы громче настоящего (фильтр даёт 11–16 дБ). Выше
+/// 6/2 речи пропадает ещё на 1–2 % меньше, но после громких слов собеседника прорываются
+/// обрывки эха. Стенд 2026-12-22, пропавшая ближняя речь, эхо −10 дБ: голос 12.3 → 8.2 %,
+/// игра 17.1 → 10.3 %; эхо −5 дБ (динамики на полную) 31 → 19 %.
+fn aec3_config() -> EchoCanceller3Config {
+    let mut c = EchoCanceller3Config::default();
+    c.filter.refined.length_blocks = AEC_FILTER_BLOCKS;
+    c.erle.max_l = 6.0;
+    c.erle.max_h = 2.0;
+    let d = &mut c.suppressor.dominant_nearend_detection;
+    d.trigger_threshold = 6;
+    d.hold_duration = 100;
+    d.enr_threshold = 0.5;
+    let hf = &mut c.suppressor.nearend_tuning.mask_hf;
+    hf.enr_transparent = 0.3;
+    hf.enr_suppress = 0.6;
+    c
+}
+
+/// AEC3 с нашими настройками. Опорный — стерео: левый и правый динамики доходят до
+/// микрофона разными путями, из смеси «в моно» различия каналов не вычесть.
+fn new_front(config: VoiceProcessingConfig) -> AudioProcessing {
+    AudioProcessing::builder()
+        .config(front_config(config))
+        .echo_canceller3_config(aec3_config())
+        .capture_config(mono())
+        .render_config(StreamConfig::new(SAMPLE_RATE, 2))
+        .build()
+}
+
 fn front_config(c: VoiceProcessingConfig) -> Config {
     Config {
         // Только вместе с AEC3. Без него ФВЧ sonora гонит звук через банк полос и портит
@@ -679,11 +661,7 @@ fn agc_config(c: VoiceProcessingConfig) -> Config {
 
 impl VoiceProcessor {
     pub fn new(config: VoiceProcessingConfig) -> Self {
-        let front = AudioProcessing::builder()
-            .config(front_config(config))
-            .capture_config(mono())
-            .render_config(mono())
-            .build();
+        let front = new_front(config);
         let agc = AudioProcessing::builder().config(agc_config(config)).capture_config(mono()).render_config(mono()).build();
         Self {
             config,
@@ -700,7 +678,7 @@ impl VoiceProcessor {
             dynamics: VoiceDynamics::new(),
             render_fifo: Vec::with_capacity(FRAME * 4),
             capture_fifo: Vec::with_capacity(FRAME * 4),
-            scratch_render: vec![0.0; FRAME],
+            scratch_render: [vec![0.0; FRAME], vec![0.0; FRAME]],
             scratch_a: vec![0.0; FRAME],
             scratch_b: vec![0.0; FRAME],
             render_frames: 0,
@@ -708,6 +686,11 @@ impl VoiceProcessor {
             levels: Levels::default(),
             atten_lim_db: 100.0,
             far_hold: 0,
+            echo: EchoProbe::new(),
+            direct: EchoBypass::new(),
+            guard: EchoGuard::new(),
+            consonants: Consonants::new(),
+            dry_pool: Vec::new(),
         }
     }
 
@@ -741,6 +724,9 @@ impl VoiceProcessor {
         if !config.echo_cancellation {
             // Опорный копится только при AEC; при повторном включении — шкала заново.
             self.align = Aligner::default();
+            self.echo = EchoProbe::new();
+            self.direct = EchoBypass::new();
+            self.guard = EchoGuard::new();
         }
         self.agc.apply_config(agc_config(config));
         if Self::dynamics_on(config) && !Self::dynamics_on(self.config) {
@@ -753,6 +739,7 @@ impl VoiceProcessor {
             self.denoise.set_attenuation_limit(100.0);
             self.denoise.reset();
             self.inflight.clear();
+            self.consonants = Consonants { rescued: self.consonants.rescued, ..Consonants::new() };
             self.input_level = InputLevel::new();
             self.gate = SpeechGate::new();
             self.output_level = OutputLevel::new();
@@ -783,129 +770,88 @@ impl VoiceProcessor {
 
     /// Опорный сигнал с меткой времени первого отсчёта (нс, те же часы, что у
     /// `process_capture_at`). Только копится: в AEC он уходит вместе с кадрами микрофона,
-    /// по меткам (см. `Aligner`). Стерео сводится в моно.
+    /// по меткам (см. `Reference`). Стерео остаётся стерео.
     pub fn push_render_at(&mut self, samples: &[f32], channels: usize, ts_ns: i64) {
         if !self.config.echo_cancellation {
             return;
         }
-        let ch = channels.max(1);
-        let frames = samples.len() / ch;
-        let a = &mut self.align;
-        a.timed = true;
-        a.probe.get_or_insert_with(LagProbe::new);
-        let expected = a.render_partial_ts + (a.render_partial.len() as f64 * NS_PER_SAMPLE) as i64;
-        if a.render_partial.is_empty() {
-            a.render_partial_ts = ts_ns;
-        } else if (ts_ns - expected).abs() > FRAME_NS / 2 {
-            // Разрыв в потоке опорного (пересоздали тап, устройство сменилось).
-            a.render_partial.clear();
-            a.render_partial_ts = ts_ns;
-        }
-        if ch == 1 {
-            a.render_partial.extend_from_slice(samples);
-        } else {
-            a.render_partial.extend(samples.chunks_exact(ch).map(|f| f.iter().sum::<f32>() / ch as f32));
-        }
-        let mut offset = 0;
-        while a.render_partial.len() - offset >= FRAME {
-            if let Some(probe) = a.probe.as_mut() {
-                probe.push_render(a.render_partial_ts, &a.render_partial[offset..offset + FRAME]);
-            }
-            a.render.push_back((a.render_partial_ts, a.render_partial[offset..offset + FRAME].to_vec()));
-            a.render_partial_ts += FRAME_NS;
-            offset += FRAME;
-        }
-        a.render_partial.drain(..offset);
-        a.render_last_end = Some(ts_ns + (frames as f64 * NS_PER_SAMPLE) as i64);
-        // Микрофон не идёт (выключен) — не копить бесконечно.
-        while a.render.len() > (MAX_LEAD_NS / FRAME_NS) as usize {
-            a.render.pop_front();
-        }
+        self.align.reference.get_or_insert_with(Reference::new).push(samples, channels, ts_ns);
     }
 
     /// Микрофон с меткой времени первого отсчёта (нс). Как `process_capture`, но кадр
     /// уходит в обработку только когда опорный сигнал за то же время уже пришёл (не
     /// дольше `MAX_HOLD_NS`) — остальное ждёт следующего вызова.
     pub fn process_capture_at(&mut self, samples: &[f32], ts_ns: i64, out: &mut Vec<f32>) -> usize {
-        if self.bypass() || !self.config.echo_cancellation || !self.align.timed {
+        if self.bypass() || !self.config.echo_cancellation || self.align.reference.is_none() {
             return self.process_capture(samples, out);
         }
-        // Метка первого отсчёта очереди: по новой метке минус то, что уже лежит.
-        // Пересчёт на каждом вызове — так шкала микрофона не уплывает от часов.
-        self.align.capture_ts = ts_ns - (self.capture_fifo.len() as f64 * NS_PER_SAMPLE) as i64;
+        let newest = self.align.capture_index + (self.capture_fifo.len() + samples.len()) as i64;
+        if let (Some(r), false) = (self.align.reference.as_mut(), samples.is_empty()) {
+            r.mic_block(self.align.capture_index + self.capture_fifo.len() as i64, ts_ns);
+        }
         self.capture_fifo.extend_from_slice(samples);
         let before = out.len();
         let mut offset = 0;
-        let mut frames: Vec<Option<Vec<f32>>> = Vec::new();
         while self.capture_fifo.len() - offset >= FRAME {
-            let tc = self.align.capture_ts + (offset as f64 * NS_PER_SAMPLE) as i64;
-            frames.clear();
-            // Замер сдвига эха относительно опорного (см. `LagProbe`) — по сырому микрофону.
-            if let Some(probe) = self.align.probe.as_mut() {
-                probe.push_mic(tc, &self.capture_fifo[offset..offset + FRAME]);
-                if let Some(lag_ms) = probe.tick().filter(|&l| l < ACT_BELOW_ECHO_LAG_MS) {
-                    // Эхо не позже опорного — подаём опорный раньше. Только вверх: опорный
-                    // нельзя «отозвать» из AEC3 без разрыва.
-                    let want = (((TARGET_ECHO_LAG_MS - lag_ms) * 1e6) as i64).clamp(0, MAX_BIAS_NS);
-                    if want > self.align.bias_ns + 4_000_000 {
-                        self.align.bias_ns = want;
-                        // Фильтр AEC3 до сих пор учился на эхе, которого не видел (и его оценка
-                        // задержки застряла на нуле) — начинаем с чистого листа: на стенде
-                        // это 1–2 с вместо рывков ERLE десятками секунд.
-                        self.front = AudioProcessing::builder()
-                            .config(front_config(self.config))
-                            .capture_config(mono())
-                            .render_config(mono())
-                            .build();
-                    }
-                }
-            }
-            let ready = self.align.take_render(tc, &mut frames);
-            for f in frames.drain(..) {
-                match f {
-                    Some(frame) => self.feed_render_frame(&frame),
-                    None => {
-                        let zero = [0.0f32; FRAME];
-                        self.feed_render_frame(&zero);
-                    }
-                }
-            }
+            let index = self.align.capture_index + offset as i64;
+            let Some(r) = self.align.reference.as_mut() else { break };
             // Сколько уже ждёт самый старый кадр: от его конца до последней метки.
-            let newest_end = ts_ns + (samples.len() as f64 * NS_PER_SAMPLE) as i64;
-            let waited = newest_end - (tc + FRAME_NS);
-            if ready.is_err() {
-                if waited < MAX_HOLD_NS + self.align.bias_ns {
-                    break;
-                }
-                self.align.forced_frames += 1;
+            let waited = r.waited_ns(index, newest);
+            let force = waited >= MAX_HOLD_NS + r.bias_ns;
+            let ready = r.take(index, force);
+            if ready == Ready::Wait {
+                break;
             }
-            // Опоздание опорного: насколько его последний отсчёт старше последнего
-            // отсчёта микрофона (пока вывод не молчит).
-            if let (Ok(()), Some(end)) = (ready, self.align.render_last_end) {
-                if newest_end - end < STALL_NS {
-                    Levels::ema(&mut self.align.lag, ((newest_end - end) as f64 / 1e6).max(0.0));
+            if let Some(lag) = r.lag_ms(newest) {
+                if force {
+                    self.align.forced_frames += 1;
+                } else {
+                    Levels::ema(&mut self.align.lag, lag);
                 }
             }
-            Levels::ema(&mut self.align.hold, (waited.max(0) as f64) / 1e6);
+            Levels::ema(&mut self.align.hold, waited.max(0) as f64 / 1e6);
             self.scratch_a.copy_from_slice(&self.capture_fifo[offset..offset + FRAME]);
+            self.feed_reference(index);
             self.process_frame();
             out.extend_from_slice(&self.scratch_a);
             self.capture_frames += 1;
             offset += FRAME;
         }
         self.capture_fifo.drain(..offset);
+        self.align.capture_index += offset as i64;
         out.len() - before
     }
 
-    fn feed_render_frame(&mut self, frame: &[f32]) {
-        let _ = self.front.process_render_f32(&[frame], &mut [&mut self.scratch_render[..]]);
+    /// Опорный кадр из `Reference` — в AEC3 и в замер сдвига (по сырому микрофону в `scratch_a`).
+    fn feed_reference(&mut self, index: i64) {
+        let Some(r) = self.align.reference.as_mut() else { return };
+        for ((m, l), r) in self.scratch_b.iter_mut().zip(&r.frame[0]).zip(&r.frame[1]) {
+            *m = 0.5 * (l + r);
+        }
+        let erle = self.front.statistics().echo_return_loss_enhancement.unwrap_or(0.0);
+        self.echo.push(index, &self.scratch_a, &self.scratch_b, r.bias_ns, erle);
+        if let Some(lag_ms) = self.echo.steady_lag_ms().filter(|&l| l < ACT_BELOW_ECHO_LAG_MS) {
+            // Эхо не позже опорного — подаём опорный раньше. Только вверх: опорный нельзя
+            // «отозвать» из AEC3 без разрыва.
+            let want = (((TARGET_ECHO_LAG_MS - lag_ms) * 1e6) as i64).clamp(0, MAX_BIAS_NS);
+            if want > r.bias_ns + 4_000_000 {
+                r.bias_ns = want;
+                // Фильтр AEC3 до сих пор учился на эхе, которого не видел (и его оценка
+                // задержки застряла на нуле) — начинаем с чистого листа: на стенде это
+                // 1–2 с вместо рывков ERLE десятками секунд.
+                self.front = new_front(self.config);
+            }
+        }
+        let power = r.frame.iter().map(|f| Levels::power(f)).sum::<f64>() / 2.0;
+        let _ = self.front.process_render_f32(&[&r.frame[0], &r.frame[1]], &mut self.scratch_render.iter_mut().map(|v| &mut v[..]).collect::<Vec<_>>());
         self.render_frames += 1;
-        self.note_render(frame);
+        self.guard.render(power);
+        self.note_render(power);
     }
 
     /// Собеседник говорит (то, что играет, громче `FAR_ACTIVE_POWER`) — держать `far_hold`.
-    fn note_render(&mut self, frame: &[f32]) {
-        if Levels::power(frame) > FAR_ACTIVE_POWER {
+    fn note_render(&mut self, power: f64) {
+        if power > FAR_ACTIVE_POWER {
             self.far_hold = FAR_HOLD_FRAMES;
         }
     }
@@ -926,11 +872,10 @@ impl VoiceProcessor {
         let mut offset = 0;
         while self.render_fifo.len() - offset >= FRAME {
             let frame = &self.render_fifo[offset..offset + FRAME];
-            let _ = self.front.process_render_f32(&[frame], &mut [&mut self.scratch_render[..]]);
+            let power = Levels::power(frame);
+            let _ = self.front.process_render_f32(&[frame, frame], &mut self.scratch_render.iter_mut().map(|v| &mut v[..]).collect::<Vec<_>>());
             self.render_frames += 1;
-            if Levels::power(frame) > FAR_ACTIVE_POWER {
-                self.far_hold = FAR_HOLD_FRAMES;
-            }
+            self.note_render(power);
             offset += FRAME;
         }
         self.render_fifo.drain(..offset);
@@ -962,12 +907,27 @@ impl VoiceProcessor {
         out.len() - before
     }
 
+    fn dry_frame(&mut self) -> Vec<f32> {
+        let mut dry = std::mem::take(&mut self.dry_pool);
+        dry.clear();
+        dry.extend_from_slice(&self.scratch_a);
+        dry
+    }
+
     /// Один кадр в `scratch_a` → результат в `scratch_a`.
     fn process_frame(&mut self) {
         Levels::ema(&mut self.levels.input, Levels::power(&self.scratch_a));
+        let mut echo_only = false;
         if self.config.echo_cancellation {
+            self.direct.push(&self.scratch_a);
             let _ = self.front.process_capture_f32(&[&self.scratch_a[..]], &mut [&mut self.scratch_b[..]]);
             std::mem::swap(&mut self.scratch_a, &mut self.scratch_b);
+            self.direct.apply(self.echo.clear, &mut self.scratch_a);
+            if self.echo.clear {
+                // Эха нет — осторожный режим «собеседник говорит» не нужен.
+                self.far_hold = 0;
+            }
+            echo_only = self.guard.process(&self.direct.delay[..FRAME], &mut self.scratch_a, self.far_hold > 0, self.echo.lag_ms);
         }
         // Шумодав: вход кадра, который из него вышел (`NS_DELAY_FRAMES` кадров назад), и
         // кадра после него, оценка SNR новейшего кадра, уровень выхода до AGC, шум ли это.
@@ -979,8 +939,8 @@ impl VoiceProcessor {
                 self.highpass.process(&mut self.scratch_a);
             }
             let stat = FrameStat::of(&self.scratch_a);
-            let gain = self.input_level.next(stat.db, self.far_hold == 0);
-            let entry = InFlight { stat, power: Levels::power(&self.scratch_a), gain, lsnr: 0.0 };
+            let gain = if echo_only { self.input_level.hold() } else { self.input_level.next(stat.db, self.far_hold == 0) };
+            let entry = InFlight { stat, power: Levels::power(&self.scratch_a), gain, lsnr: 0.0, dry: self.dry_frame() };
             apply_ramp(&mut self.scratch_a, entry.gain, false);
             let input: &[f32; FRAME] = self.scratch_a[..].try_into().expect("кадр");
             let output: &mut [f32; FRAME] = (&mut self.scratch_b[..]).try_into().expect("кадр");
@@ -999,7 +959,10 @@ impl VoiceProcessor {
                 Levels::ema(&mut self.levels.noise_in, out.power);
                 Levels::ema(&mut self.levels.noise_out, Levels::power(&self.scratch_a));
             }
-            denoised = Some((out.stat, next, lsnr, FrameStat::of(&self.scratch_a).db, noise));
+            let denoised_db = FrameStat::of(&self.scratch_a).db;
+            self.gate.keep = self.consonants.process(&out, &self.inflight, &self.gate, denoised_db, &mut self.scratch_a);
+            self.dry_pool = out.dry;
+            denoised = Some((out.stat, next, lsnr, denoised_db, noise));
         }
         if self.config.auto_gain {
             let _ = self.agc.process_capture_f32(&[&self.scratch_a[..]], &mut [&mut self.scratch_b[..]]);
@@ -1069,12 +1032,18 @@ impl VoiceProcessor {
             clipped_frames: self.levels.clipped_frames,
             ref_lag_ms: self.align.lag.0,
             hold_ms: self.align.hold.0,
-            ref_zero_frames: self.align.zero_frames,
+            ref_zero_frames: self.align.reference.as_ref().map_or(0, |r| r.zero_frames),
             ref_forced_frames: self.align.forced_frames,
-            ref_late_dropped: self.align.late_dropped,
-            echo_lag_ms: self.align.probe.as_ref().and_then(|p| p.lag_ms),
-            echo_corr: self.align.probe.as_ref().and_then(|p| p.corr),
-            ref_bias_ms: self.align.bias_ns as f64 / 1e6,
+            ref_late_dropped: self.align.reference.as_ref().map_or(0, |r| r.jumped),
+            ref_drift_ppm: self.align.reference.as_ref().map_or(0.0, |r| r.drift_ppm()),
+            ref_jitter_ms: self.align.reference.as_ref().map_or(0.0, |r| r.jitter_ms()),
+            echo_lag_ms: self.echo.lag_ms,
+            echo_corr: self.echo.corr,
+            echo_free: self.echo.clear,
+            echo_z: self.echo.z as f64,
+            rescued_frames: self.consonants.rescued,
+            echo_residual_frames: self.guard.caught,
+            ref_bias_ms: self.align.reference.as_ref().map_or(0.0, |r| r.bias_ns as f64 / 1e6),
         }
     }
 }
@@ -1099,6 +1068,8 @@ impl VoiceProcessor {
 /// * Глубина — по тому, насколько речь громче ровного шума (`depth`); по ней же ставится
 ///   предел ослабления шумодава.
 struct SpeechGate {
+    /// Этот кадр — голос по другому признаку (`Consonants`): открыть, даже если оценка SNR молчит.
+    keep: bool,
     gain_db: f32,
     /// В последнем кадре была речь (по оценке SNR, без удержания).
     speech: bool,
@@ -1126,10 +1097,13 @@ struct SpeechGate {
 struct FrameStat {
     db: f32,
     impulsive: bool,
+    /// Энергия первой разности к энергии сигнала, 0…4: чем выше частоты, тем больше
+    /// (синус 1 кГц — 0.02, 2 кГц — 0.07, 5 кГц — 0.41).
+    bright: f32,
 }
 
 impl FrameStat {
-    const SILENT: Self = Self { db: -120.0, impulsive: false };
+    const SILENT: Self = Self { db: -120.0, impulsive: false, bright: 0.0 };
 
     fn of(frame: &[f32]) -> Self {
         // Четверти по 2.5 мс: у щелчка почти вся энергия в одной (стенд: медиана 0.83),
@@ -1143,7 +1117,9 @@ impl FrameStat {
             sum += e;
         }
         let db = (10.0 * (sum / frame.len().max(1) as f64).max(1e-12).log10()) as f32;
-        Self { db, impulsive: sum > 0.0 && max / sum > SpeechGate::IMPULSE_SHARE }
+        let diff: f64 = frame.windows(2).map(|w| (w[1] as f64 - w[0] as f64).powi(2)).sum();
+        let bright = if sum > 0.0 { (diff / sum) as f32 } else { 0.0 };
+        Self { db, bright, impulsive: sum > 0.0 && max / sum > SpeechGate::IMPULSE_SHARE }
     }
 }
 
@@ -1172,6 +1148,7 @@ impl SpeechGate {
 
     fn new() -> Self {
         Self {
+            keep: false,
             gain_db: 0.0,
             speech: false,
             hangover: Self::HANGOVER,
@@ -1247,7 +1224,7 @@ impl SpeechGate {
         // Без этого правила затвор съедал первые 10 мс каждой фразы после паузы — начальные
         // согласные (стенд 2026-11-26: первый кадр фразы −30 дБ). Щелчок за кадр затухает.
         let voice_onset = !speech && lsnr >= self.open_lsnr && next.db >= cur.db && over_input;
-        let onset = onset || voice_onset;
+        let onset = onset || voice_onset || self.keep;
         let open = if speech {
             self.hangover = self.hangover_frames;
             self.provisional = 0;

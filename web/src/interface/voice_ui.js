@@ -446,7 +446,7 @@ ZaliMixin(ZaliInterface, class {
                 <div class="voice-tile ${mine ? 'mine' : ''}${camHint ? ' cam-hint' : ''}${otherZone ? ' other-zone' : ''}" data-peer="${this.esc(key)}" data-name="${this.esc(name)}">
                     <div class="voice-tile-media"></div>
                     <div class="voice-tile-person">
-                        <span class="voice-level-ring" aria-hidden="true"></span>
+                        <canvas class="voice-wave" aria-hidden="true"></canvas>
                         <div class="voice-tile-avatar">${camHint ? this.voiceIcon('cam') : this.renderAvatarHTML(name, 'voice-tile-ava', name)}</div>
                     </div>
                     <div class="voice-tile-footer">
@@ -953,15 +953,58 @@ ZaliMixin(ZaliInterface, class {
     // lock (OngoingCallService.kt). Без этого погасший экран или уход в другое
     // приложение (в том числе ради демонстрации экрана) замораживал процесс: камера
     // отрезалась сразу, а через ~10 с вставал весь звонок. Шлётся только при изменении.
+    // `video` — на экране есть что смотреть (камера или показ, свой или чужой): тогда
+    // оболочка не гасит экран датчиком приближения. Раньше она знала только о своей камере,
+    // и рука у верхнего края гасила видео собеседника.
     syncNativeCallState() {
+        this.syncCallScreenWakeLock();
         if (!this.nativeSupports?.('callService')) return;
         const status = String(this.voice?.status || 'idle');
         const active = status === 'calling' || status === 'connecting' || status === 'connected';
         const camera = active && !!this.voice.cameraOn;
-        const key = `${active}:${camera}`;
+        const video = active && this.callHasVideo();
+        const key = `${active}:${camera}:${video}`;
         if (this._nativeCallStateKey === key) return;
         this._nativeCallStateKey = key;
-        this.postNativeMessage({ type: NativeMessageTypes.CALL_STATE, active, camera });
+        this.postNativeMessage({ type: NativeMessageTypes.CALL_STATE, active, camera, video });
+    }
+
+    // Идёт ли в звонке видео: дорожки уже здесь или участник сам о нём сообщил (voice_state).
+    callHasVideo() {
+        const v = this.voice || {};
+        if (v.cameraOn || v.screenSharing || v.remoteVideos?.size || v.remoteScreens?.size) return true;
+        const me = String(this.myName?.() || '').trim().toLowerCase();
+        return Object.entries(v.memberStates || {}).some(([name, st]) => name !== me && !!(st?.camera || st?.screen));
+    }
+
+    // Браузер и PWA на телефоне: автоблокировка усыпляет страницу, и звонок обрывается.
+    // Пока он идёт, экран держит Screen Wake Lock. Система снимает его, когда страницу
+    // прячут, — берём заново при возвращении. Оболочкам не нужно: там CALL_STATE.
+    syncCallScreenWakeLock() {
+        if (this.hasNativeBridge?.() || typeof navigator === 'undefined' || !navigator.wakeLock?.request) return;
+        if (!this.isHandheldDevice?.()) return;
+        if (!this._callWakeLockBound) {
+            this._callWakeLockBound = true;
+            document.addEventListener('visibilitychange', () => this.syncCallScreenWakeLock());
+        }
+        const wanted = () => ['calling', 'connecting', 'connected'].includes(String(this.voice?.status || ''));
+        if (!wanted()) {
+            const lock = this._callWakeLock;
+            this._callWakeLock = null;
+            lock?.release?.().catch(() => {});
+            return;
+        }
+        if (this._callWakeLockPending || (this._callWakeLock && !this._callWakeLock.released)) return;
+        if (document.visibilityState !== 'visible') return;
+        this._callWakeLockPending = true;
+        navigator.wakeLock.request('screen')
+            .then(lock => {
+                // Звонок мог закончиться, пока система отвечала.
+                if (wanted()) this._callWakeLock = lock;
+                else lock.release?.().catch(() => {});
+            })
+            .catch(error => this.voiceTrace?.('call-wake-lock-failed', { error: error?.message || String(error) }, 'WARN'))
+            .finally(() => { this._callWakeLockPending = false; });
     }
 
     renderVoicePanel() {
@@ -1715,25 +1758,24 @@ ZaliMixin(ZaliInterface, class {
         const byPeer = this._voiceTileNodes;
         if (!byPeer || !byPeer.size) return;
         const SPEAKING_THRESHOLD = 12; // percent, same scale as the meters
-        // Кольцо уровня вокруг аватара (или рамка видео-плитки) заполняется от
-        // нижней точки в обе стороны: --voice-level 0…1, полное кольцо — на
-        // ~60 % шкалы, где уже громкая речь. Пишется только при заметном
-        // изменении, чтобы 8 обновлений в секунду не трогали стиль впустую.
+        // Вокруг аватара громкость рисуют волны (voice_waves.js) — они читают звук сами,
+        // отсюда их только будят. Рамке видео-плитки уровень идёт через --voice-level
+        // 0…1 (полная яркость на ~60 % шкалы) и пишется только при заметном изменении.
         const LEVEL_FULL = 60;
         const SPEAKING_HOLD_MS = 350;
         const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
         for (const [peer, tile] of byPeer) {
             const percent = Number(this._voiceTileLevels[peer] || 0);
-            // Мгновенный уровень анализатора рваный (слоги, паузы, шум): кольцо
-            // прыгало на каждом замере. Сглаживаем: рост быстрый (чтобы начало речи
-            // не запаздывало), спад медленный (чтобы кольцо не дёргалось в паузах).
+            // Мгновенный уровень анализатора рваный (слоги, паузы, шум): рамка прыгала
+            // бы на каждом замере. Рост быстрый (чтобы начало речи не запаздывало),
+            // спад медленный (чтобы не дёргалась в паузах).
             const target = Math.min(1, percent / LEVEL_FULL);
             const prev = tile._voiceSmooth || 0;
             let smooth = prev + (target - prev) * (target > prev ? 0.5 : 0.16);
             if (smooth < 0.015) smooth = 0;
             tile._voiceSmooth = smooth;
             const level = Math.round(smooth * 50) / 50;
-            if (tile._voiceLevel !== level) {
+            if (tile._voiceLevel !== level && tile.classList.contains('has-video')) {
                 tile._voiceLevel = level;
                 tile.style.setProperty('--voice-level', String(level));
             }
@@ -1748,5 +1790,6 @@ ZaliMixin(ZaliInterface, class {
                 tile.classList.toggle('speaking', speaking);
             }
         }
+        this.wakeVoiceWaves?.(this._voiceTileLevels);
     }
 });

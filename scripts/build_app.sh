@@ -14,7 +14,7 @@ APP_BUNDLE="$PROJECT_ROOT/$APP_NAME.app"
 # MAJOR.MINOR{a|b|r}BUILD (r > b > a, see compareVersions in interface.js);
 # unlike apps/windows/Cargo.toml, CFBundleShortVersionString isn't SemVer-locked
 # so this can hold the display version directly.
-APP_VERSION="0.2b127"
+APP_VERSION="0.2b128"
 
 # CFBundleVersion — растущий номер сборки (формула versionCode Android: 0.2b126 → 2126).
 # Без него macOS считала все сборки одной версией «0.2» и держала в уведомлениях

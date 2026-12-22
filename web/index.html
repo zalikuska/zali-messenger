@@ -46,7 +46,7 @@
     <link rel="manifest" href="manifest.json">
     <link rel="icon" href="icon.svg" type="image/svg+xml">
     <link rel="apple-touch-icon" href="apple-touch-icon.png">
-    <link rel="stylesheet" href="style.css?v=20261222-iostint3">
+    <link rel="stylesheet" href="style.css?v=20261222-setmenu3">
     <title>ZaliMessenger</title>
 </head>
 <body data-design-mode="focus">
@@ -249,9 +249,6 @@
                     <button class="contact-add-btn" id="contactAddBtn" type="button" title="Добавить контакт">+</button>
                     <button class="contact-add-btn space-add-btn" id="spaceAddBtn" type="button" title="Новая группа или канал" aria-label="Новая группа или канал"></button>
                 </div>
-                <!-- Телефон: «Все / Непрочитанные» над списком диалогов (render_shell.js:
-                     renderChatFilter). На компьютере скрыт. -->
-                <div class="chat-filter" id="chatFilter" role="tablist" aria-label="Какие диалоги показать" hidden></div>
                 <!-- Телефон: один слот сверху экрана каналов — либо шапка выбранного
                      сервера (имя, участники, меню; кнопка «↶» открывает выбор), либо
                      лента серверов для выбора. Оба лежат в одной ячейке, переход между
@@ -629,10 +626,15 @@
                         <div class="settings-topcopy">
                             <span class="logs-title">Настройки</span>
                         </div>
-                        <button class="btn-flat" id="closeSettings">Назад</button>
+                        <!-- Телефон: вместо заголовка — путь «Хаб › Настройки › Раздел» (sidebar_settings.js). -->
+                        <nav class="settings-path" id="settingsPath" aria-label="Путь"></nav>
+                        <button class="btn-flat" id="closeSettings" type="button" aria-label="Назад" title="Назад">
+                            <svg class="settings-back-ico" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false"><path d="M15 5l-7 7 7 7" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                            <span class="settings-back-label">Назад</span>
+                        </button>
                     </div>
-                    <nav class="settings-cats" id="settingsCats" aria-label="Разделы настроек"></nav>
-                    <div class="settings-body settings-scroll">
+                    <nav class="settings-menu" id="settingsMenu" aria-label="Разделы настроек"></nav>
+                    <div class="settings-body settings-scroll" id="settingsBody">
                         <div class="settings-shell">
                             <section class="settings-card" data-settings-section="profile">
                                 <div class="settings-card-head">
@@ -812,6 +814,13 @@
                                             <text class="spatial-lr" x="216" y="126" text-anchor="middle">R</text>
                                         </svg>
                                     </div>
+                                    <label class="server-toggle settings-toggle">
+                                        <input id="inputDuckScreen" type="checkbox">
+                                        <span>
+                                            <strong>Приглушать демонстрацию, когда говорят</strong>
+                                            <small>Пока кто-то из собеседников говорит, звук чужого экрана становится тише и возвращается после паузы. Другие программы на устройстве не затрагиваются</small>
+                                        </span>
+                                    </label>
                                     <label class="server-toggle settings-toggle">
                                         <input id="inputVoiceProcessing" type="checkbox">
                                         <span>
@@ -2197,7 +2206,7 @@
         <button class="a2hs-banner-close" id="a2hsBannerClose" type="button" aria-label="Закрыть">&times;</button>
     </div>
 
-    <script src="app.js?v=20261222-tap1"></script>
+    <script src="app.js?v=20261222-setmenu3"></script>
 
 
 </body>

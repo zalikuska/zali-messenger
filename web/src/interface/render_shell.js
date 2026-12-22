@@ -12,42 +12,32 @@ ZaliMixin(ZaliInterface, class {
         this.updateSidebarModeLabel();
         this.bindMobileListChrome();
         if (this.uiNavMode() === 'servers') {
-            this.renderChatFilter(null);
             this.renderServers(el);
             return;
         }
         this.renderMobileServerCard(null);
         const q = this.S.searchQ.toLowerCase();
         const all = this.S.contacts.filter(contact => contact !== this.myName());
-        // «Непрочитанные» — фильтр экрана выбора на телефоне (renderChatFilter).
-        // Сбрасывается сам, когда непрочитанных не осталось: иначе список
-        // оставался бы пустым без видимой причины.
-        // Группы и каналы — такие же чаты: участвуют и в фильтре, и в общем порядке (spaces.js).
+        // Группы и каналы — такие же чаты: в общем порядке с диалогами (spaces.js).
         const spaces = this.spaceServers();
-        const unreadCount = all.filter(contact => (this.S.unread[contact] || 0) > 0).length
-            + spaces.filter(server => this.spaceUnread(server) > 0).length;
-        if (this.S.chatListFilter === 'unread' && unreadCount === 0) this.S.chatListFilter = 'all';
-        const onlyUnread = this.S.chatListFilter === 'unread';
-        this.renderChatFilter(all.length || spaces.length ? unreadCount : null);
         // Закреплённые — над всеми, между собой по времени закрепления
         // (свежезакреплённый выше); остальные — по последнему сообщению.
         const pinnedAt = this.pinnedChats();
         const contactRows = all
-            .filter(contact => (!q || contact.toLowerCase().includes(q)) && (!onlyUnread || (this.S.unread[contact] || 0) > 0))
+            .filter(contact => !q || contact.toLowerCase().includes(q))
             .map((contact, index) => ({
                 name: contact,
                 pinnedAt: pinnedAt[contact] || 0,
                 lastMessageAt: this.conversationLastMessageAt(contact),
                 index,
             }));
-        const list = [...this.spaceRowItems(q, onlyUnread).map((item, index) => ({ ...item, index: index - spaces.length })), ...contactRows]
+        const list = [...this.spaceRowItems(q).map((item, index) => ({ ...item, index: index - spaces.length })), ...contactRows]
             .sort((a, b) => b.pinnedAt - a.pinnedAt || b.lastMessageAt - a.lastMessageAt || this.compareContactNames(a.name, b.name) || a.index - b.index);
 
         if (list.length === 0) {
             // contacts-empty-art — иллюстрация «найти → добавить → написать»
             // (оформление «Фокус»); при пустом поиске она не к месту.
-            const filtered = q || onlyUnread;
-            this.commitListHTML(el, 'contacts', `<div class="contacts-empty">${filtered ? '' : '<div class="contacts-empty-art" aria-hidden="true"></div>'}<span>${q ? 'Ничего не найдено' : (onlyUnread ? 'Всё прочитано' : 'Добавьте первый контакт')}</span>${filtered ? '' : this.emptyActionsHTML('contacts')}</div>`);
+            this.commitListHTML(el, 'contacts', `<div class="contacts-empty">${q ? '' : '<div class="contacts-empty-art" aria-hidden="true"></div>'}<span>${q ? 'Ничего не найдено' : 'Добавьте первый контакт'}</span>${q ? '' : this.emptyActionsHTML('contacts')}</div>`);
             return;
         }
 
@@ -122,23 +112,6 @@ ZaliMixin(ZaliInterface, class {
     }
 
     /**
-     * «Все / Непрочитанные N» над списком диалогов. Виден только на телефоне
-     * (CSS), где список — отдельный экран выбора; null — спрятать (серверы,
-     * пустой список контактов).
-     */
-    renderChatFilter(unreadCount) {
-        const box = document.getElementById('chatFilter');
-        if (!box) return;
-        const show = unreadCount !== null && unreadCount !== undefined;
-        if (box.hidden === show) box.hidden = !show;
-        if (!show) return;
-        const active = this.S.chatListFilter === 'unread' ? 'unread' : 'all';
-        const chip = (id, label, extra = '') => `<button type="button" role="tab" class="chat-filter-chip${active === id ? ' is-active' : ''}" data-chat-filter="${this.esc(id)}" aria-selected="${this.esc(String(active === id))}"${extra}>${label}</button>`;
-        this.setHTMLIfChanged(box, chip('all', 'Все')
-            + chip('unread', `Непрочитанные${unreadCount ? ` <span class="chat-filter-count">${unreadCount > 99 ? '99+' : unreadCount}</span>` : ''}`, unreadCount ? '' : ' disabled'));
-    }
-
-    /**
      * Карточка выбранного сервера над его каналами — только телефон (CSS): там
      * у экрана-списка нет шапки чата, и без неё было не видно, чей это список,
      * а меню сервера (казна, приглашение, настройки) пряталось за долгим
@@ -171,18 +144,12 @@ ZaliMixin(ZaliInterface, class {
         this.syncMobileServerBar?.();
     }
 
-    /** Делегированные клики фильтра чатов и кнопки меню сервера — один раз. */
+    /** Делегированные клики по карточке сервера — один раз. */
     bindMobileListChrome() {
         const sidebar = document.querySelector('.sidebar');
         if (!sidebar || sidebar.__mobileListChromeBound) return;
         sidebar.__mobileListChromeBound = true;
         sidebar.addEventListener('click', (e) => {
-            const filter = e.target.closest('[data-chat-filter]');
-            if (filter && !filter.disabled) {
-                this.S.chatListFilter = filter.getAttribute('data-chat-filter') === 'unread' ? 'unread' : 'all';
-                this.renderContacts();
-                return;
-            }
             if (e.target.closest('[data-server-bar="picker"]')) {
                 e.stopPropagation();
                 this.outsideInteraction(() => this.openMobileServerPicker());

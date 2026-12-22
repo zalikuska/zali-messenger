@@ -84,13 +84,31 @@ console.log('\n──────── масштаб');
     const length = () => Number(html().match(/;height:([\d.]+)px/)[1]);
     const usual = length();
     client.zoomProfileGames(1);
-    check('плюс — вдвое крупнее', Math.abs(length() - usual * 2) < .2 && count(html(), '"ps-gt-day" style="height:320.0px"') === 3);
+    check('плюс — вдвое крупнее', Math.abs(length() - usual * 2) < .2 && count(html(), 'style="height:320.0px"><span class="ps-gt-date"') === 3);
     check('крупнее — чаще подписи часов', html().includes('>18:00<') && html().includes('>06:00<'));
     check('масштаб переживает перезапуск', make().profileGamesZoom() === 320);
     for (let i = 0; i < 9; i += 1) client.zoomProfileGames(1);
     check('на краю плюс выключен, минус работает', /data-ps-zoom="1" disabled/.test(html()) && !/data-ps-zoom="-1" disabled/.test(html()));
     for (let i = 0; i < 9; i += 1) client.zoomProfileGames(-1);
     check('на другом краю — наоборот', /data-ps-zoom="-1" disabled/.test(html()) && !/data-ps-zoom="1" disabled/.test(html()));
+}
+
+console.log('\n──────── движение масштаба');
+{
+    const starts = [-1, 0, 1, 2].map(back => api.gameScaleDayStart(back));
+    const sessions = [[8, 8.5], [10, 10.5], [20, 23]].map(([from, to]) => ({ from: at(1, from), to: at(1, to), live: false }));
+    const shot = (px, squeeze = 1) => api.gameLaneShot(api.gameScaleBars(sessions, starts, px, 25)
+        .map(bar => ({ ...bar, box: { top: bar.top * squeeze, height: (bar.bottom - bar.top) * squeeze } })));
+    const [small, big] = [shot(160), shot(640)];
+    check('сеансы слиты мельче и разделены крупнее', small.shapes.length === 2 && big.shapes.length === 3);
+    const apart = api.gameLanePieces(small, big, 25);
+    const { top, bottom } = small.shapes[1];
+    check('капсула делится на свои сеансы', apart.length === 3 && apart.every(({ to }, k) => Math.abs(to[0] - big.shapes[k].top) < .01 && Math.abs(to[1] - big.shapes[k].bottom) < .01));
+    check('в начале куски вместе — ровно прежняя капсула', Math.abs(apart[1].from[0] - top) < .01 && Math.abs(apart[2].from[1] - bottom) < .01 && Math.abs(apart[1].from[1] - apart[2].from[0] - 25) < .01, JSON.stringify(apart));
+    const back = api.gameLanePieces(big, small, 25);
+    check('обратно — тем же путём', back.every(({ from, to }, k) => JSON.stringify([to, from]) === JSON.stringify([apart[k].from, apart[k].to])));
+    check('нажатие посреди движения — от того, что на экране', Math.abs(api.gameLanePieces(shot(160, 1.5), big, 25)[2].from[1] - bottom * 1.5) < .01);
+    check('сеансов стало больше — без движения', api.gameLanePieces({ ...small, spans: small.spans.slice(1) }, big, 25).length === 0);
 }
 
 console.log('\n──────── вырезание времени без игр');

@@ -327,14 +327,16 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     // MARK: - Идущий звонок (CALL_STATE)
     //
     // Гашение экрана у уха: пока идёт голосовой звонок, датчик приближения гасит экран,
-    // когда телефон у лица, и включает, когда его убрали. С камерой не гасим — собеседник
-    // на экране. Флаг держится только на время звонка; смена состояния приходит из
+    // когда телефон у лица, и включает, когда его убрали. Пока на экране видео (своя камера,
+    // камера или показ собеседника) — не гасим. Автоблокировка на время звонка выключена. Флаг держится только на время звонка; смена состояния приходит из
     // `syncNativeCallState` (web/src/interface/voice_ui.js). Для iPad и устройств без датчика
     // монитор просто не даёт состояния — экран не гаснет.
     private func handleCallState(_ dict: [String: Any]) {
         let active = (dict["active"] as? NSNumber)?.boolValue ?? false
         let camera = (dict["camera"] as? NSNumber)?.boolValue ?? false
-        UIDevice.current.isProximityMonitoringEnabled = active && !camera
+        let video = (dict["video"] as? NSNumber)?.boolValue ?? false
+        UIDevice.current.isProximityMonitoringEnabled = active && !camera && !video
+        UIApplication.shared.isIdleTimerDisabled = active
     }
 
     // MARK: - Attachment download (DOWNLOAD_ATTACHMENT)

@@ -188,6 +188,10 @@ JS стоит) глушили пуш на всех устройствах. Те�
   приложения; фото отправителя там нет (macOS без entitlement коммуникационных
   уведомлений вкладывает картинку только справа; Windows-тост через `notify_rust` не
   получает картинку из веба).
+- **Ключи `data` в FCM: `from`, `message_type`, `collapse_key`, `notification`, `google*`, `gcm*`
+  запрещены** — сообщение отклоняется целиком (400 «Invalid data payload key»). Звонки несли `from`
+  с 0.2b62, и до 2026-12-22 ни один пуш о звонке до Android не дошёл; теперь поле — `caller`. Проверка —
+  `push.rs::fcm_data_never_uses_reserved_keys`; в журнале сервера — `FCM отправка неуспешна`.
 - **Звонки идут пушем** (2026-11-18, `send_incoming_call_push` / `send_call_end_push`
   в push.rs, хуки в voice.rs: invite, accept, reject, cancel, таймаут 60 с, уход
   звонящего во время звонка). Маршрут по активности не применяется (звонят все

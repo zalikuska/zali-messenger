@@ -109,28 +109,157 @@ ZaliMixin(ZaliInterface, class {
         if (input) input.focus();
     }
 
-    /** Scrolls to the quoted original and flashes it, when it is still loaded. */
+    /** Прокручивает к исходному сообщению цитаты и обводит его свечением. */
     scrollToMessage(messageId) {
         const id = String(messageId || '').trim();
         if (!id) return false;
         const box = document.getElementById('msgs');
-        const node = box?.querySelector(`.msg[data-message-id="${CSS.escape(id)}"]`);
-        if (!node) {
+        const find = () => box?.querySelector(`.msg[data-message-id="${CSS.escape(id)}"]`);
+        // Уходим от низа по своей воле: иначе закрепление внизу стягивало ленту обратно.
+        this._bottomIntent = false;
+        const glow = () => this.glowMessage(find());
+        if (find()) {
+            this.glideToMessage(id, box, find, glow);
+            return true;
+        }
+        if (!this.mountMessageForJump(id, box)) {
             this.addLogEntry({ type: 'INFO', msg: 'Исходное сообщение не загружено в этом чате', ts: new Date().toLocaleTimeString() });
             return false;
         }
-        node.scrollIntoView({ block: 'center', behavior: 'smooth' });
-        node.classList.remove('msg-flash');
-        // Reading offsetWidth forces the class removal to take effect before it is
-        // re-added, so a second click on the same quote replays the animation
-        // instead of doing nothing.
-        void node.offsetWidth;
-        node.classList.add('msg-flash');
-        // Таймер предыдущего клика снял бы класс посреди повторной вспышки.
-        clearTimeout(node.__zaliFlashTimer);
-        node.__zaliFlashTimer = setTimeout(() => node.classList.remove('msg-flash'), 1600);
+        // Сотни строк не пролистать: новое место мягко въезжает сверху, свечение — следом.
+        this._messageGlideStop?.();
+        if (!this.prefersReducedMotion()) {
+            box.animate?.([{ opacity: 0, transform: 'translateY(-24px)' }, { opacity: 1, transform: 'none' }], { duration: 320, easing: 'cubic-bezier(.2,.8,.2,1)' });
+        }
+        setTimeout(glow, 180);
         return true;
     }
+
+    /**
+     * Плавно подвозит сообщение к середине экрана. Не scrollIntoView({behavior:'smooth'}):
+     * тот едет к месту, посчитанному в начале, а по дороге окно ленты перестраивается и
+     * высоты строк уточняются — прокрутка останавливалась мимо. Здесь цель берётся с
+     * живого узла каждый кадр. Палец, колесо или клавиша прерывают движение.
+     */
+    glideToMessage(id, box, find, done) {
+        this._messageGlideStop?.();
+        // Сколько ещё ехать; у края ленты середина недостижима — едем до края.
+        const remaining = (node) => {
+            const b = box.getBoundingClientRect();
+            const r = node.getBoundingClientRect();
+            const lead = Math.max(b.height * 0.12, (b.height - r.height) / 2);
+            const top = box.scrollTop + (r.top - b.top) - lead;
+            return Math.max(0, Math.min(top, box.scrollHeight - box.clientHeight)) - box.scrollTop;
+        };
+        const settle = (node) => {
+            const off = node.getBoundingClientRect().top - box.getBoundingClientRect().top;
+            this.applyScrollRestore(box, { id, off });
+        };
+        const total = remaining(find());
+        if (this.prefersReducedMotion() || document.hidden || Math.abs(total) < 2) {
+            this.markProgrammaticScroll();
+            box.scrollTop += total;
+            settle(find());
+            done();
+            return;
+        }
+        const duration = Math.max(280, Math.min(720, 240 + Math.abs(total) * 0.22));
+        const ease = t => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+        const inputs = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
+        let raf = 0;
+        const stop = () => {
+            cancelAnimationFrame(raf);
+            for (const type of inputs) window.removeEventListener(type, stop, true);
+            this._messageGlideStop = null;
+        };
+        for (const type of inputs) window.addEventListener(type, stop, { capture: true, passive: true });
+        this._messageGlideStop = stop;
+        const startedAt = performance.now();
+        let glowing = false;
+        const step = () => {
+            const node = find();
+            if (!node) {
+                // Окно ленты ушло от сообщения (или чат сменился) — ставим его вокруг цели.
+                stop();
+                if (this.mountMessageForJump(id, box)) done();
+                return;
+            }
+            const t = Math.min(1, (performance.now() - startedAt) / duration);
+            this.markProgrammaticScroll();
+            box.scrollTop += remaining(node) - total * (1 - ease(t));
+            // Свечение разгорается на торможении, а не после остановки.
+            if (!glowing && t > 0.8) {
+                glowing = true;
+                done();
+            }
+            if (t < 1) raf = requestAnimationFrame(step);
+            else { stop(); settle(node); }
+        };
+        raf = requestAnimationFrame(step);
+    }
+
+    // В длинной переписке в DOM стоит только окно вокруг экрана (computeMessageWindow), и
+    // нажатие на цитату старого сообщения не делало ничего. Якорь восстановления места
+    // (restoreHoldIndex) строит окно вокруг нужной строки и держит её на середине экрана.
+    mountMessageForJump(id, box) {
+        if (!box || !(this.getCurrentMessages() || []).some(msg => String(msg?.id || '') === id)) return false;
+        const off = Math.round(box.clientHeight * 0.4);
+        const since = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        // jump — отрисовка не прижимает ленту к низу, даже если до нажатия она там стояла.
+        this._restoreHold = { id, off, since, until: since + 2500, jump: true };
+        this.pendingMessagesScroll = null;
+        this._renderMessagesNow();
+        return this.applyScrollRestore(box, { id, off });
+    }
+
+    /**
+     * Контур и ореол вокруг содержимого сообщения (`.msg-flash` в style.css). Рамка — общая
+     * на всё содержимое (фото и подпись под ним — одно целое), без имени и реакций; размеры
+     * через offset*, а не getBoundingClientRect: сжатие строки под пальцем их не искажает.
+     */
+    glowMessage(node) {
+        const host = node?.querySelector('.bwrap, .notice-stack');
+        if (!host) return;
+        const parts = [...host.children].filter(el => el.offsetWidth && !el.matches('.msg-sender, .reaction-row, .msg-state'));
+        if (!parts.length) return;
+        // position: relative из .msg-flash нужен до замера: offset* считаются от этого узла.
+        host.classList.remove('msg-flash');
+        host.style.position = 'relative';
+        const left = Math.min(...parts.map(el => el.offsetLeft));
+        const top = Math.min(...parts.map(el => el.offsetTop));
+        const right = Math.max(...parts.map(el => el.offsetLeft + el.offsetWidth));
+        const bottom = Math.max(...parts.map(el => el.offsetTop + el.offsetHeight));
+        const radius = (el, corner) => {
+            const own = parseFloat(getComputedStyle(el)[corner]) || 0;
+            const inner = own ? null : el.querySelector('.discord-media-shell, .file-message, .media');
+            return (own || (inner && parseFloat(getComputedStyle(inner)[corner])) || 14) + ZaliInterface.MSG_GLOW_GAP;
+        };
+        const first = parts[0];
+        const last = parts[parts.length - 1];
+        const gap = ZaliInterface.MSG_GLOW_GAP;
+        const vars = {
+            '--glow-x': `${left - gap}px`,
+            '--glow-y': `${top - gap}px`,
+            '--glow-w': `${right - left + gap * 2}px`,
+            '--glow-h': `${bottom - top + gap * 2}px`,
+            '--glow-r': [radius(first, 'borderTopLeftRadius'), radius(first, 'borderTopRightRadius'),
+                radius(last, 'borderBottomRightRadius'), radius(last, 'borderBottomLeftRadius')].map(r => `${r}px`).join(' '),
+        };
+        for (const [name, value] of Object.entries(vars)) host.style.setProperty(name, value);
+        // Чтение offsetWidth фиксирует снятый класс: повторный клик проигрывает всё заново.
+        void host.offsetWidth;
+        host.classList.add('msg-flash');
+        clearTimeout(host.__zaliFlashTimer);
+        host.__zaliFlashTimer = setTimeout(() => {
+            host.classList.remove('msg-flash');
+            host.style.position = '';
+            for (const name of Object.keys(vars)) host.style.removeProperty(name);
+        }, ZaliInterface.MSG_GLOW_MS + 100);
+    }
+
+    /** Зазор контура от пузыря и длительность — та же, что у `msg-glow-*` в style.css. */
+    static get MSG_GLOW_GAP() { return 3; }
+    static get MSG_GLOW_MS() { return 3000; }
 
     // ---- Editing ------------------------------------------------------
 

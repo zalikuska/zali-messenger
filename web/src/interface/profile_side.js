@@ -37,6 +37,8 @@ ZaliMixin(ZaliInterface, class {
     static get PROFILE_SIDE_MAX_BIO() { return 600; }
     static get PROFILE_SIDE_MAX_LINKS() { return 6; }
     static get PROFILE_SIDE_GAMES_SHOWN() { return 4; }
+    /** Сколько карточки игр видно под длинным профилем, прежде чем она начнёт его накрывать, px. */
+    static get PROFILE_SIDE_GAMES_PEEK_PX() { return 120; }
     /** Цвета обложки на выбор; пустой — нейтральный тон схемы. */
     static get PROFILE_SIDE_COVERS() {
         return ['', '#ff6b6b', '#ff9f43', '#f7c948', '#5fd068', '#4dabf7', '#8c7bff', '#f06fb0'];
@@ -535,17 +537,40 @@ ZaliMixin(ZaliInterface, class {
                     : this.renderProfileSideAbout(state, data) + this.renderProfileSideLinks(data))
                 + (isSelf && !state.editing && !hasAbout && !hasLinks
                     ? '<p class="ps-empty">Здесь пока пусто. Нажми «Редактировать» — добавь описание и ссылки.</p>'
-                    : '')
-                // Последней: шкала времени прилипает к низу колонки.
-                + this.renderProfileSideGames(state, data, login);
+                    : '');
         }
+        const games = data ? this.renderProfileSideGames(state, data, login) : '';
         const footer = state.editing
             ? `<div class="ps-footer">
                 <button class="ps-btn" type="button" data-ps-action="cancel"${state.saving ? ' disabled' : ''}>Отмена</button>
                 <button class="ps-btn ps-btn-main" type="button" data-ps-action="save"${state.saving ? ' disabled' : ''}>${state.saving ? 'Сохраняю…' : 'Сохранить'}</button>
             </div>`
             : '';
-        return `<div class="ps-scroll">${this.renderProfileSideHero(state, data, login, isSelf)}<div class="ps-content">${content}</div></div>${footer}`;
+        const about = `${this.renderProfileSideHero(state, data, login, isSelf)}<div class="ps-content">${content}</div>`;
+        if (!games) return `<div class="ps-scroll">${about}</div>${footer}`;
+        // Профиль стоит на месте, а «Недавно играл» при прокрутке поднимается поверх него.
+        // Форма редактирования прокручивается: иначе карточка закрыла бы её поля.
+        return `<div class="ps-scroll"><div class="ps-under${state.editing ? '' : ' is-pinned'}">${about}</div><div class="ps-over">${games}</div></div>${footer}`;
+    }
+
+    /**
+     * Где прилипает профиль под карточкой игр. Обычно — у верха колонки; если он выше неё,
+     * сперва долистывается до своего конца, оставляя место под начало карточки.
+     */
+    watchProfileUnder(host) {
+        if (typeof ResizeObserver !== 'function') return;
+        const under = host.querySelector('.ps-under.is-pinned');
+        if (this._psUnder === under) return;
+        this._psUnder = under;
+        this._psUnderObserver?.disconnect();
+        if (!under) return;
+        const scroller = under.parentElement;
+        this._psUnderObserver = new ResizeObserver(() => {
+            const top = scroller.clientHeight - under.offsetHeight - ZaliInterface.PROFILE_SIDE_GAMES_PEEK_PX;
+            under.style.top = `${Math.min(0, top)}px`;
+        });
+        this._psUnderObserver.observe(under);
+        this._psUnderObserver.observe(scroller);
     }
 
     renderProfileSide() {
@@ -582,6 +607,7 @@ ZaliMixin(ZaliInterface, class {
         }
         this.setHTMLIfChanged(host, this.renderProfileSideBody(state));
         this.syncGameTip();
+        this.watchProfileUnder(host);
         document.body.classList.add('profile-side-open');
         const nextScroller = host.querySelector('.ps-scroll');
         if (nextScroller && scrollTop) nextScroller.scrollTop = scrollTop;
@@ -607,6 +633,11 @@ ZaliMixin(ZaliInterface, class {
             const button = event.target.closest('[data-ps-action]');
             if (!button || !host.contains(button)) return;
             this.handleProfileSideAction(button.getAttribute('data-ps-action'), button);
+        });
+        // Tab на кнопку, которую накрыла карточка игр: возвращаем прокрутку, чтобы её было видно.
+        host.addEventListener('focusin', (event) => {
+            const under = event.target.closest('.ps-under.is-pinned');
+            if (under && event.target.matches(':focus-visible')) under.parentElement.scrollTop = 0;
         });
         host.addEventListener('input', (event) => {
             const target = event.target;

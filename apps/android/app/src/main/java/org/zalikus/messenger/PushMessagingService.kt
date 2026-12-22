@@ -135,7 +135,8 @@ class PushMessagingService : FirebaseMessagingService() {
         if (!data["recipient"].orEmpty().equals(session.username, ignoreCase = true)) return
         val roomId = data["roomId"].orEmpty()
         if (roomId.isEmpty()) return
-        val from = data["from"].orEmpty()
+        // Не `from`: этот ключ зарезервирован FCM (server/src/push.rs, incoming_call_fcm_data).
+        val from = data["caller"].orEmpty()
         val declineToken = data["declineToken"].orEmpty()
         // Приложение на экране звонит само — по сокету вебвью. Но этот сокет мог умереть в
         // фоне, и пуш был единственным, что знало о звонке: раньше его здесь выбрасывали,
@@ -164,7 +165,7 @@ class PushMessagingService : FirebaseMessagingService() {
         // Пропущенный показываем и тогда, когда звонок сюда пушем не дошёл (телефон был
         // вне сети): этот пуш FCM держит час, а звонок — минуту.
         if (wasRinging || CallNotifier.activeRoomId == null) {
-            CallNotifier.showMissed(applicationContext, roomId, data["from"].orEmpty())
+            CallNotifier.showMissed(applicationContext, roomId, data["caller"].orEmpty())
         }
     }
 

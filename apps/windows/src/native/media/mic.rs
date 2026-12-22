@@ -1,6 +1,6 @@
 //! Микрофон: WASAPI shared (роль `eConsole`), 48 кГц моно f32 → `VoiceProcessor`
 //! (AEC3 → DeepFilterNet3 → AGC2) → кадры по 20 мс. Опорный сигнал эхоподавления — loopback
-//! устройства вывода по умолчанию в соседнем потоке (`loopback::run_render_reference`).
+//! устройства, в которое играет звонок, в соседнем потоке (`loopback::run_render_reference`).
 
 use super::com::{now_us, ComGuard};
 use super::format::{audio_frame, FrameHeader, Processing, Tuning};
@@ -65,6 +65,7 @@ pub fn run(ctx: StartContext) {
     let _com = ComGuard::new();
     set_processing(Processing::from_start_options(&ctx.options, current_processing()));
     set_tuning(Tuning::from_options(&ctx.options, current_tuning()));
+    super::devices::set_call_speaker(&ctx.options);
     let mut processing = current_processing();
     let mut seen_gen = PROCESSING_GEN.load(Ordering::Acquire);
 
@@ -85,7 +86,7 @@ pub fn run(ctx: StartContext) {
                 move |samples, channels, ts_ns| {
                     if let Ok(mut p) = processor.lock() {
                         // По меткам: опорный приходит из своего потока позже микрофона —
-                        // обработчик сам дождётся его перед кадром (см. core Aligner).
+                        // обработчик сам дождётся его перед кадром (см. core `Reference`).
                         p.push_render_at(samples, channels, ts_ns);
                     }
                 },
