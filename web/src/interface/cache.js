@@ -1394,6 +1394,9 @@ ZaliMixin(ZaliInterface, class {
                 this.scheduleCacheSummaryRefresh();
                 return;
             }
+            // Настройки закрыты — смотреть некому: openSettingsView рисует сводку заново сам. Раньше она
+            // собиралась и посреди перехода между экранами.
+            if (!document.getElementById('viewSettings')?.classList.contains('active')) return;
             this.renderCacheSettings();
         }, 600);
     }

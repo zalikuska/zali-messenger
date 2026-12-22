@@ -2387,6 +2387,7 @@ ZaliMixin(ZaliInterface, class {
         this.applyUiV2Chrome();
         this.applyDesignMode();
         this.applyDecorArt();
+        this.outsideInteraction(() => {}); // слушатели касания — до первого касания
         this.applyWarmScreens();
         this.applyFpsMeter();
         this.applyCalmBg();

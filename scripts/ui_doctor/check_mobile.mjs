@@ -86,7 +86,9 @@ check('свайп влево по сообщению — ответ', /this\.sta
 console.log('\n──────── размытие');
 check('полосы без контента под собой не размываются', /:root\s*\{\s*--m-glass:\s*none;/.test(layer));
 check('стекло дока и меню — отдельный токен, гаснет на жесте и доводке',
-    /body\.mobile-nav-dragging,\s*body\.mobile-nav-animating\s*\{\s*--m-glass-float:\s*none/.test(layer)
+    // Правилом на самой панели: переменная на body пересчитывала стили всего документа дважды за переход.
+    /body:is\(\.mobile-nav-dragging, \.mobile-nav-animating\) \.mobile-dock\s*\{[^}]*[^-]backdrop-filter:\s*none/.test(layer)
+    && !/body\.mobile-nav-(?:dragging|animating)\s*\{[^}]*--m-glass/.test(layer)
     && /\.mobile-dock\s*\{[^}]*backdrop-filter:\s*var\(--m-glass-float\)/.test(layer));
 check('доводка перехода помечается классом', /classList\.add\('mobile-nav-animating'\)/.test(mobile));
 check('в мобильном слое нет размытия литералом',
@@ -135,7 +137,7 @@ check('капсула дока берёт геометрию из кеша Resiz
     && !/offset(Left|Width)/.test(method(mobile, 'syncMobileDockThumb').replace(/\/\/.*$/gm, '')));
 check('лента чата за краем телефона не перерисовывается (откладывается до показа)',
     /isMobileChatOffscreen\?\.\(\)/.test(read('web/src/interface/message_list.js'))
-    && /this\._messagesRenderDeferred\) this\._renderMessagesNow/.test(mobile));
+    && /clamped > 0 && this\._messagesRenderDeferred && [\s\S]{0,140}?\) this\._renderMessagesNow/.test(mobile));
 check('Хаб и ZaliCoin рисуются в ленте, даже если там ещё не были', /mobilePagerSynthetic\(section\)/.test(pager));
 check('недостающий режим списка рисуется без setNavMode (счётчики непрочитанного не трогаются)',
     /mobilePagerCaptureListMode\(section\)/.test(pager) && !/setNavMode\(/.test(pager));

@@ -199,6 +199,18 @@ ZaliMixin(ZaliInterface, class {
     // вкладку таймер не будит — там rAF и так придёт при показе.
     scheduleRenderMessages() {
         if (this.messageRenderRaf) return;
+        // Лента уже нарисована под пальцем (prerenderChat) — чат едет сразу, сверка после въезда.
+        if (this.chatFeedReady()) {
+            const ready = this._feedReady;
+            if (!ready.recheck) {
+                ready.recheck = true;
+                this.afterMobileTransition(() => {
+                    if (this._feedReady === ready) this._feedReady = null;
+                    this.scheduleRenderMessages();
+                });
+            }
+            return;
+        }
         const run = () => {
             if (!this.messageRenderRaf) return;
             cancelAnimationFrame(this.messageRenderRaf);
@@ -217,6 +229,51 @@ ZaliMixin(ZaliInterface, class {
                 this.messageRenderTimer = setTimeout(run, 50);
             }
         });
+    }
+
+    /**
+     * Телефон: лента чата, на строке которого лежит палец, — заранее, пока чат за краем экрана.
+     *
+     * Отрисовка ленты — 54 мс на V2036, и раньше она стояла между касанием и движением. Палец лежит
+     * 60–120 мс, поэтому к отпусканию лента готова и чат едет с первого кадра. Открытия чата тут нет:
+     * S.current подменяется на время одного синхронного вызова, прочитанное, шапка и ключи не трогаются.
+     * Передумали — _messagesRenderDeferred заставит перерисовать ленту настоящего чата, как только он покажется.
+     */
+    prerenderChat({ peer = '', channelId = '' } = {}) {
+        const S = this.S;
+        if (document.hidden || this.messageRenderRaf || this._historyStreamDepth > 0 || !this.isMobileChatOffscreen?.()) return false;
+        const servers = S.navMode === 'servers';
+        if (servers ? (!channelId || this.inSpaceView?.()) : !peer) return false;
+        if (servers) {
+            const channel = (this.currentServer()?.channels || []).find(ch => ch.id === channelId);
+            if (!channel || this.isVoiceChannel(channel)) return false;
+        }
+        const field = servers ? 'activeChannel' : 'current';
+        const was = S[field];
+        S[field] = servers ? channelId : peer;
+        try {
+            const msgs = this.getCurrentMessages();
+            if (!msgs.length) return false; // пустой чат решает сам: история в пути или её нет
+            const key = this.messageViewKey();
+            if (this.lastRenderedConversationKey !== key || this._messagesRenderDeferred) {
+                this._prerendering = true;
+                this._renderMessagesNow();
+            }
+            this._feedReady = { key, count: msgs.length, last: msgs[msgs.length - 1], at: this.nowMs(), recheck: false };
+            return true;
+        } finally {
+            this._prerendering = false;
+            S[field] = was;
+            this._messagesRenderDeferred = true;
+        }
+    }
+
+    /** Открытый чат — тот, чья лента нарисована под пальцем, и с тех пор в нём ничего не прибавилось. */
+    chatFeedReady() {
+        const ready = this._feedReady;
+        if (!ready || this.messageViewKey() !== ready.key || this.nowMs() - ready.at > 1500) return false;
+        const msgs = this.getCurrentMessages();
+        return msgs.length === ready.count && msgs[msgs.length - 1] === ready.last;
     }
 
     // Окно урезано (computeMessageWindow, открытие внизу): каждый кадр добавляет к нему
@@ -314,7 +371,7 @@ ZaliMixin(ZaliInterface, class {
         // каждое переключение вкладки — 15–35 мс при CPU ×12 (замер 2026-11-15), рывок
         // прокрутки списка на каждом сообщении. Отрисуем в тот момент, когда чат начнёт
         // выезжать (setMobileNavProgress) — синхронно, до первого кадра перехода.
-        if (this.isMobileChatOffscreen?.()) {
+        if (!this._prerendering && this.isMobileChatOffscreen?.()) {
             this._messagesRenderDeferred = true;
             return;
         }
@@ -333,7 +390,7 @@ ZaliMixin(ZaliInterface, class {
         const previousScrollTop = box.scrollTop;
         const previousScrollHeight = box.scrollHeight;
         // Уходим из переписки — запомнить, где человек в ней остановился (DOM ещё прежний).
-        if (conversationChanged && previousConversationKey && !this.isMobileChatOffscreen?.()) {
+        if (conversationChanged && previousConversationKey && (this._prerendering || !this.isMobileChatOffscreen?.())) {
             this.saveScrollMemory(previousConversationKey, box, this._renderedNewestTs);
         }
         // Намерение «держаться низа» переживает пересчёт высот: первая отрисовка внизу строит заглушки
@@ -861,7 +918,7 @@ ZaliMixin(ZaliInterface, class {
         this.requestMessagesScroll('bottom');
         const wasServers = this.S.navMode === 'servers';
         this.setNavMode('dm', { refresh: !wasServers });
-        this.resetMessageWindow();
+        if (!this.chatFeedReady()) this.resetMessageWindow();
 
         const set = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
         set('tbChat',       this.contactDisplayName(peer));
@@ -883,7 +940,9 @@ ZaliMixin(ZaliInterface, class {
             this.scheduleRenderMessages();
             this.renderVoicePanel();
         } else {
-            this.renderContacts();
+            // Телефон: подсветка строки и счётчик — под уезжающим чатом их не видно, а перерисовка списка
+            // стояла между касанием и первым кадром движения.
+            this.afterMobileTransition(() => this.renderContacts());
             this.scheduleRenderMessages();
             // «Принять/Отклонить» рисуются только при открытом личном чате
             // (renderVoiceRoomView проверяет S.current). Если входящий пришёл,

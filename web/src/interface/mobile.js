@@ -42,8 +42,8 @@ ZaliMixin(ZaliInterface, class {
             // Только если за это время список снова не показали с собственным правилом.
             if (sidebar.style.transition === 'none') sidebar.style.transition = '';
         };
-        try { requestAnimationFrame(() => requestAnimationFrame(restore)); } catch (e) {}
-        this._listParkRestoreTimer = setTimeout(restore, 80);
+        // После перехода, а не через два кадра: правка стиля на ходу будит главный поток, и движение теряет такт.
+        this._listParkRestoreTimer = setTimeout(restore, 460);
     }
 
     setMobileSidebarOpen(open, { animate = true, parkNow = false } = {}) {
@@ -130,29 +130,36 @@ ZaliMixin(ZaliInterface, class {
         if (!body) return;
         const clamped = Math.max(0, Math.min(1, Number(p) || 0));
         const moved = clamped !== this._mobileNavProgress;
+        // Отпущенный свайп: экран уже едет за пальцем, разгон с места его бы притормозил.
+        const fromDrag = this._mobileNavProgress > 0 && this._mobileNavProgress < 1;
         this._mobileNavProgress = clamped;
         // Лента, отложенная, пока чат был за краем (см. _renderMessagesNow), — до того,
         // как он покажется хоть на пиксель.
-        if (clamped > 0 && this._messagesRenderDeferred) this._renderMessagesNow?.();
+        // Уже нарисована под пальцем или заказана на ближайший кадр (въезд её дождётся) — второй раз не рисовать.
+        if (clamped > 0 && this._messagesRenderDeferred && !this.chatFeedReady?.()
+            && !(animate && this.messageRenderRaf && this.isMobileLayout())) this._renderMessagesNow?.();
         body.classList.toggle('mobile-nav-instant', !animate);
         // Доводка перехода (тап по диалогу, «назад», отпущенный свайп) двигает
         // #viewChat с обеими матовыми поверхностями внутри ровно так же, как
         // перетаскивание пальцем, но стекло снималось только на время
-        // перетаскивания: все 240 мс анимации каждый кадр заново размывал полосу
+        // перетаскивания: все 320 мс анимации каждый кадр заново размывал полосу
         // во всю ширину. На время доводки — тот же режим, что и при жесте.
         if (animate && moved && this.isMobileLayout()) {
             // Капля размытия в движении на выезде чата (длительность — как у перехода
-            // #viewChat в style.css, 240 мс).
+            // #viewChat в style.css, 320 мс).
             const chatView = document.getElementById('viewChat');
-            if (chatView?.classList.contains('active')) this.motionBlurAnimate?.(chatView, { duration: 240, peak: 0.8 });
+            if (chatView?.classList.contains('active')) this.motionBlurAnimate?.(chatView, { duration: 320, peak: 0.8 });
             body.classList.add('mobile-nav-animating');
             clearTimeout(this._mobileNavAnimTimer);
         }
         const vc = document.getElementById('viewChat');
         const place = () => {
+            this._mobileNavPending = false;
             if (animate && moved) {
-                this._mobileNavAnimTimer = setTimeout(() => body.classList.remove('mobile-nav-animating'), 300);
+                this._mobileNavAnimTimer = setTimeout(() => body.classList.remove('mobile-nav-animating'), 400);
             }
+            const easing = animate && fromDrag ? 'cubic-bezier(.22,.72,.24,1)' : '';
+            for (const el of [vc, document.querySelector('.mobile-dock')]) if (el) el.style.transitionTimingFunction = easing;
             if (vc) vc.style.transform = `translateX(${((1 - clamped) * 100).toFixed(4)}%)`;
             this.applyMobileDockTransform(clamped);
         };
@@ -161,12 +168,11 @@ ZaliMixin(ZaliInterface, class {
         // потом въезд. Вместе они попадали в один кадр, и GPU рисовал чат уже во время движения — 2–4 кадра
         // терялись в самом его начале (V2036, 2026-12-22).
         if (animate && moved && clamped === 1 && this.messageRenderRaf && this.isMobileLayout()) {
-            let left = 2;
-            const step = () => {
-                if (hold !== this._mobileNavHold) return;
-                if (left > 0) { left -= 1; requestAnimationFrame(step); } else place();
-            };
-            requestAnimationFrame(step);
+            // Кадр ленты и сразу следующий: дольше стоять нельзя, касание должно отвечать. Док ждёт вместе
+            // с чатом (_mobileNavPending, syncMobileChrome) — иначе он уезжал первым, а чат его догонял.
+            this._mobileNavPending = true;
+            const go = () => { if (hold === this._mobileNavHold) place(); };
+            requestAnimationFrame(() => requestAnimationFrame(go));
         } else place();
         this.notifyNativeMobileNav(clamped, animate);
     }
@@ -1212,6 +1218,8 @@ ZaliMixin(ZaliInterface, class {
         // servers mode.
         const contactsEl = document.getElementById('contacts');
         if (contactsEl) {
+            this.bindPressedState();
+            this.bindPressPrerender(contactsEl);
             this.bindMobileLongPress(contactsEl, '.contact, .sidebar-channel[data-channel-id]', (row, x, y) => {
                 if (row.classList.contains('sidebar-channel')) {
                     if (row.getAttribute('data-channel-kind') === 'voice') return;
@@ -1244,6 +1252,90 @@ ZaliMixin(ZaliInterface, class {
     }
 
     /**
+     * Нажатый вид кнопок, с которых начинается переход, — класс .is-pressed, а не :active. Браузер держит :active
+     * ещё ~150 мс после касания и снимает его уже посреди движения: пересчёт стилей, новая анимация — и кадр
+     * перехода выходит на такт позже (трасса 2026-12-22). Класс снимается сразу, вместе с началом движения.
+     */
+    bindPressedState() {
+        if (this._pressedStateBound) return;
+        this._pressedStateBound = true;
+        let held = null;
+        const release = () => { held?.classList.remove('is-pressed'); held = null; };
+        document.addEventListener('pointerdown', (e) => {
+            release();
+            held = e.target?.closest?.('.mobile-dock-btn, .chat-back-btn') || null;
+            held?.classList.add('is-pressed');
+        }, { capture: true, passive: true });
+        document.addEventListener('pointerup', release, { capture: true, passive: true });
+        document.addEventListener('pointercancel', release, { capture: true, passive: true });
+        // Сам :active у <button> никуда не делся (он в стилях браузера) и гас посреди движения. Отменённый
+        // touchend снимает его сразу; переключение при этом делаем сами: у дока — finishDrag по pointerup.
+        const dock = document.getElementById('mobileDock');
+        dock?.addEventListener('touchend', (e) => {
+            // Флаг ставит finishDrag, когда переключил раздел сам; иначе нужен обычный click браузера.
+            if (e.cancelable && dock.__suppressDockClick) e.preventDefault();
+        });
+        const back = document.getElementById('chatBackBtn');
+        const TAP_SLOP = 10; // LOCK_SLOP жеста «назад» (setupMobileNavGestures)
+        let tap = null;
+        back?.addEventListener('touchstart', (e) => {
+            const t = e.touches[0];
+            tap = t && e.touches.length === 1 ? { x: t.clientX, y: t.clientY } : null;
+        }, { passive: true });
+        back?.addEventListener('touchmove', (e) => {
+            const t = e.touches[0];
+            // Жест «назад» может начаться и с кнопки, а она едет вместе с чатом и остаётся под пальцем: по
+            // месту отпускания недотянутый свайп не отличить от касания — только по пройденному пути.
+            if (tap && t && Math.hypot(t.clientX - tap.x, t.clientY - tap.y) >= TAP_SLOP) tap = null;
+        }, { passive: true });
+        back?.addEventListener('touchend', (e) => {
+            const tapped = !!tap;
+            tap = null;
+            if (!e.cancelable || e.touches.length || !this.isMobileLayout()) return;
+            e.preventDefault();
+            if (!tapped) return;
+            // Обычное касание кнопки забрало бы фокус у поля и убрало клавиатуру.
+            const focused = document.activeElement;
+            if (focused && focused !== document.body) focused.blur();
+            back.click();
+        });
+    }
+
+    /** Идёт переход между экранами: фоновой работе, которая меняет страницу, — подождать. */
+    mobileInTransition() {
+        return !!this._mPager?.active || !!document.body?.classList.contains('mobile-nav-animating');
+    }
+
+    /** Палец лёг на строку чата и не ведёт список — рисуем ленту заранее (prerenderChat). */
+    bindPressPrerender(container) {
+        if (!container || container.__pressPrerenderBound) return;
+        container.__pressPrerenderBound = true;
+        const SETTLE_MS = 24; // прокрутка успевает заявить о себе сдвигом
+        const SLOP = 8;
+        let stop = null;
+        let x = 0;
+        let y = 0;
+        const cancel = () => { stop?.(); stop = null; };
+        container.addEventListener('touchstart', (e) => {
+            cancel();
+            const row = e.target?.closest?.('.contact[data-name], .sidebar-channel[data-channel-id]');
+            if (!row || e.touches.length !== 1 || !this.isMobileLayout()) return;
+            x = e.touches[0].clientX;
+            y = e.touches[0].clientY;
+            stop = this.whilePressed(() => {
+                stop = null;
+                this.prerenderChat({ peer: row.dataset.name || '', channelId: row.dataset.channelId || '' });
+            }, SETTLE_MS);
+        }, { passive: true });
+        container.addEventListener('touchmove', (e) => {
+            const t = e.touches[0];
+            if (stop && t && (Math.abs(t.clientX - x) > SLOP || Math.abs(t.clientY - y) > SLOP)) cancel();
+        }, { passive: true });
+        container.addEventListener('touchend', cancel, { passive: true });
+        container.addEventListener('touchcancel', cancel, { passive: true });
+    }
+
+    /**
      * Долгое нажатие с делегированием на постоянном контейнере.
      *
      * @param {HTMLElement} container контейнер, переживающий перерисовки списка
@@ -1265,6 +1357,19 @@ ZaliMixin(ZaliInterface, class {
         const cancelPress = () => {
             if (timer) { clearTimeout(timer); timer = null; }
             if (held) { held.classList.remove('press-hold'); held = null; }
+        };
+        // Касание строки списка открывает чат: сжатой она остаётся, пока он въезжает поверх неё. Отпускание
+        // кончалось посреди въезда, а последние 40 мс любой анимации Chromium будит главный поток каждый кадр.
+        const endPress = () => {
+            const row = timer && held?.matches('.contact, .sidebar-channel') && this.isMobileLayout() ? held : null;
+            if (row) {
+                held = null;
+                const release = () => { if (held !== row) row.classList.remove('press-hold'); };
+                this.afterMobileTransition(release);
+                // Строка чат не открыла (голосовой канал, папка) — держать её сжатой незачем.
+                setTimeout(() => { if (!this._mobileNavPending && !this.mobileInTransition()) release(); }, 120);
+            }
+            cancelPress();
         };
 
         container.addEventListener('touchstart', (e) => {
@@ -1291,7 +1396,7 @@ ZaliMixin(ZaliInterface, class {
             if (Math.abs(touch.clientX - startX) > MOVE_CANCEL || Math.abs(touch.clientY - startY) > MOVE_CANCEL) cancelPress();
         }, { passive: true });
 
-        container.addEventListener('touchend', cancelPress);
+        container.addEventListener('touchend', endPress);
         container.addEventListener('touchcancel', cancelPress);
 
         // Долгое нажатие по строке диалога иначе доигрывалось обычным кликом: меню
@@ -1335,7 +1440,8 @@ ZaliMixin(ZaliInterface, class {
         if (isMobile) {
             this.syncNativeMobileNav();
             // Экран мог смениться без движения самой навигации (чат -> Хаб).
-            if (!document.body?.classList.contains('mobile-nav-dragging')) {
+            // Чат ждёт свою ленту — док поедет вместе с ним.
+            if (!document.body?.classList.contains('mobile-nav-dragging') && !this._mobileNavPending) {
                 this.applyMobileDockTransform(this.currentMobileNavProgress());
             }
         }

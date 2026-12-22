@@ -545,7 +545,7 @@ button {
        setMobileNavProgress() has ever run. The actual value is written as a
        plain inline style by setMobileNavProgress() in interface.js. */
     transform: translate(-50%, 0);
-    transition: transform .24s cubic-bezier(.2,.8,.2,1);
+    transition: transform .32s cubic-bezier(.35,.4,.2,1);
     backdrop-filter: blur(28px) saturate(180%);
     -webkit-backdrop-filter: blur(28px) saturate(180%);
 }
@@ -600,10 +600,6 @@ button {
     overflow: hidden;
     text-overflow: ellipsis;
     max-width: 100%;
-}
-
-.mobile-dock-btn:active {
-    transform: scale(.94);
 }
 
 /* Капсула под активным пунктом. Двигает её JS (syncMobileDockThumb / setupMobileDockDrag):
@@ -1506,7 +1502,9 @@ body.is-mobile-layout:not([data-warm-screens="off"]) #viewMap.view.is-warm:not(.
 body.is-mobile-layout #viewChat:not(.active) {
     display: flex;
     flex-direction: column;
-    transform: translate3d(100%, 0, 0) !important;
+    /* Та же запись, что у setMobileNavProgress: translate3d(100%, 0, 0) — для браузера другое значение, и каждая
+       смена вкладки запускала у спрятанного чата переход из 100% в 100%. */
+    transform: translateX(100%) !important;
 }
 
 #viewChat {
@@ -8259,7 +8257,10 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
            setMobileNavProgress() in interface.js — see the comment there
            for why this isn't calc(var(--mnav)) driven. */
         transform: translateX(0);
-        transition: transform .24s cubic-bezier(.2,.8,.2,1);
+        /* Кривая касания (PAGER_TAP_EASING): с места — разгон. У (.22,.72,.24,1) первый же кадр проходил 20%
+           экрана (78px), и это читалось пропуском при полном счёте кадров; здесь 7%, а наибольший шаг 13%.
+           После свайпа кривую меняет setMobileNavProgress. Та же пара у .mobile-dock: едут вместе. */
+        transition: transform .32s cubic-bezier(.35,.4,.2,1);
         /* Свой слой — постоянно, а не на время движения. Слой, который появляется с
            переходом и снимается после него, стоит двух полных перерисовок экрана:
            Paint 25–40 мс + растр ровно в конце каждого открытия и закрытия чата
@@ -10014,15 +10015,6 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
         --m-hairline: rgba(var(--ink-rgb),.07);
     }
 
-    /* During the back-swipe #viewChat is being translated with both frosted
-       surfaces inside it, so every frame of the drag re-blurs a full-width
-       strip against content that is itself moving — the single most expensive
-       thing the client does on a phone. The gesture is the one moment the
-       material is not being looked at, so drop it for the duration. */
-    body.mobile-nav-dragging {
-        --m-glass: none;
-    }
-
     /* Оболочка Android (класс ставит NativeBridge.documentStartScript): без
        размытия вовсе, а не только на время жеста. Живой разбор DOM на телефоне
        показал на экране списка ТРИ вложенных backdrop-filter — полноэкранный
@@ -10209,10 +10201,12 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
         color: var(--text);
         cursor: pointer;
         -webkit-tap-highlight-color: transparent;
-        transition: background .18s var(--ease-out), transform .12s var(--ease-out);
+        /* Фон — сразу, без перехода: цвет видеочип не анимирует, и отпущенная кнопка будила главный поток
+           каждый кадр, пока чат уезжает, — кадры выходили на такт позже (трасса 2026-12-22). */
+        transition: transform .46s var(--ease-out); /* отпускание кончается после уезда чата, а не посреди него */
     }
     .chat-back-btn svg { width: 24px; height: 24px; }
-    .chat-back-btn:active { background: rgba(var(--ink-rgb),.06); transform: scale(.92); }
+    .chat-back-btn.is-pressed { background: rgba(var(--ink-rgb),.06); transform: scale(.92); transition-duration: .12s; }
     #viewChat .chat-hdr-ava { width: 40px; height: 40px; font-size: 16px; }
     #viewChat .msgs {
         margin-right: 0;
@@ -10395,7 +10389,7 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
     .contact {
         animation: none;
     }
-    .contact:active { background: rgba(var(--ink-rgb),.06); }
+    .contact.press-hold { background: rgba(var(--ink-rgb),.06); }
     /* Bigger avatars, and drop the heavy glow/pulse the desktop active row uses. */
 
 
@@ -10521,7 +10515,8 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
        states that only change on real interaction. */
 
     /* Press feedback on the primary touch targets. */
-    .mobile-dock-btn:active { transform: scale(.92); }
+    /* .is-pressed и .press-hold ставит mobile.js; :active на том, что начинает переход, не писать (bindPressedState). */
+    .mobile-dock-btn.is-pressed { transform: scale(.92); }
     .chat-hdr-actions .server-settings-btn:active { transform: scale(.9); }
     .send-btn:active { transform: scale(.9); }
     .attach-btn:active,
@@ -23787,11 +23782,6 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
         padding-bottom: 12px;
     }
 
-    /* ── Переходы: стекло снимается и на доводке, не только под пальцем ───── */
-    body.mobile-nav-animating {
-        --m-glass: none;
-    }
-
     /* ── Прокрутка: вертикаль — компоновщику, горизонталь — жестам ──────────
        Жесты слушают касания пассивно (mobile.js) и не могут отменить прокрутку
        через preventDefault — и не должны: `pan-y` говорит браузеру, что
@@ -23820,15 +23810,25 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
 
     /* Подсветка нажатия — сразу, без плавной перекраски. Слой списка — вся его высота, и каждый кадр
        перехода background рисовал его на GPU заново: 18–33 куска на одно касание строки против 2
-       (V2036, 2026-12-22). Так начинались и открытие чата, и каждая прокрутка списка. */
+       (V2036, 2026-12-22). Так начинались и открытие чата, и каждая прокрутка списка.
+       Сжатие строки (.press-hold) — плавно, его ведёт композитор. С transition: none строка щёлкала,
+       и до въезда чата (~200 мс) на экране не двигалось ничего: «сначала тормозит, потом рывок». */
     html body .contacts .contact,
     html body .contacts .sidebar-channel {
-        transition: none;
+        transition: transform .18s var(--ease-out);
+    }
+    /* Сжатие кончается до того, как поехал чат (касание ~90 мс): анимация, кончающаяся посреди чужого движения,
+       сбивает его на такт — последние 40 мс любой анимации Chromium будит главный поток (2026-12-22). */
+    html body .contacts :is(.contact, .sidebar-channel).press-hold {
+        transition-duration: .09s;
     }
     /* Кнопка дока: движение — на композиторе, цвет — сразу (его всё равно закрывает капсула).
        Плавный цвет перерисовывал слой дока вместе с его тенью каждый кадр переключения. */
+    html body .mobile-dock .mobile-dock-btn.is-pressed {
+        transition-duration: .14s;
+    }
     html body .mobile-dock .mobile-dock-btn {
-        transition: transform .22s cubic-bezier(.2,1.1,.3,1);
+        transition: transform .46s cubic-bezier(.2,1.1,.3,1); /* отпускание кончается после перехода, а не посреди него */
         /* Свой слой — постоянно (195×125, ~100 КБ на кнопку): слой, который заводится на время нажатия,
            заставляет перерисовать весь док с тенью дважды — при появлении и при исчезновении. */
         will-change: transform;
@@ -24031,9 +24031,7 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
         --m-glass: none;
         --m-glass-float: blur(12px);
     }
-    :root.is-android-shell,
-    body.mobile-nav-dragging,
-    body.mobile-nav-animating {
+    :root.is-android-shell {
         --m-glass-float: none;
     }
 
@@ -24052,6 +24050,13 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
     html body[data-design-mode] .mobile-dock {
         -webkit-backdrop-filter: var(--m-glass-float);
         backdrop-filter: var(--m-glass-float);
+    }
+    /* На ходу — без размытия. Правилом на самой панели, а не переменной на body: та наследуется, и каждый
+       переход дважды пересчитывал стили всего документа — перед первым кадром и сразу после последнего
+       (1138 элементов из 1138, 20 мс при CPU ×6, 2026-12-22). Меню на время перехода закрыты. */
+    html body:is(.mobile-nav-dragging, .mobile-nav-animating) .mobile-dock {
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
     }
     /* Android: стекла нет (см. выше), а 82% фона без размытия — это список,
        читаемый сквозь панель. Почти сплошная плашка, как была у нативной. */
@@ -25333,7 +25338,6 @@ body[data-decor-art="off"] .tr-hero-art {
         display: none;
     }
 
-    html body[data-design-mode] .contacts .contact:active,
     html body[data-design-mode] .contacts .contact.press-hold {
         background: var(--ml-fill);
     }
@@ -25550,7 +25554,6 @@ body[data-decor-art="off"] .tr-hero-art {
         display: none;
     }
 
-    html body[data-design-mode] .sidebar-channel:active,
     html body[data-design-mode] .sidebar-channel.press-hold {
         background: var(--ml-fill);
     }
@@ -25647,13 +25650,15 @@ body[data-decor-art="off"] .tr-hero-art {
 }
 
 @media (max-width: 760px) {
-    html body[data-design-mode] .m-server-bar {
-        display: none;
+    /* Раскладка строки — в любом режиме, от режима зависит только показ: снимок «Серверов» уезжает уже под
+       «Чатами», терял отступы и первым же кадром подпрыгивал на 10px (mobile_pager.js). */
+    html body[data-design-mode][data-nav-mode="servers"] .m-server-bar {
+        display: grid;
     }
 
-    html body[data-design-mode][data-nav-mode="servers"] .m-server-bar {
+    html body[data-design-mode] .m-server-bar {
         position: relative;
-        display: grid;
+        display: none;
         grid-template-areas: "slot";
         /* Ряд фиксированной высоты (шапка 68, лента 64): иначе слот менял
            высоту в конце перехода, и каналы под ним прыгали на 4 px. */
@@ -25666,12 +25671,12 @@ body[data-decor-art="off"] .tr-hero-art {
        по которому движок нашёл бы затронутые узлы, и смена data-nav-mode («Чаты» ↔ «Сервера»)
        пересчитывала стили ВСЕЙ страницы — 72–78 мс на касание (профиль V2036, 2026-12-21).
        Проверка — perf_doctor/check_css_invalidation.mjs. */
-    html body[data-design-mode][data-nav-mode="servers"] .m-server-bar > :is(.server-rail, .m-server-card) {
+    html body[data-design-mode][data-nav-mode] .m-server-bar > :is(.server-rail, .m-server-card) {
         grid-area: slot;
         min-width: 0;
     }
 
-    html body[data-design-mode][data-nav-mode="servers"] .m-server-bar .server-rail--sidebar:not([hidden]) {
+    html body[data-design-mode][data-nav-mode] .m-server-bar .server-rail--sidebar:not([hidden]) {
         position: relative;
         z-index: 2;
         display: block;

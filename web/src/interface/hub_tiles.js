@@ -96,9 +96,25 @@ ZaliMixin(ZaliInterface, class {
     }
 
     hubColumns(grid = document.getElementById('hubGrid')) {
-        const width = grid?.clientWidth || 0;
+        const width = this.hubGridWidth(grid);
         // Хаб занимает всю ширину панели: на широком окне прибавляются колонки, а не растут плитки.
         return width >= 1180 ? 6 : (width >= 960 ? 5 : (width >= 760 ? 4 : (width >= 480 ? 3 : 2)));
+    }
+
+    /**
+     * Ширина сетки — из ResizeObserver: чтение clientWidth на входе в Хаб заставляло браузер посчитать раскладку
+     * посреди перехода, а сразу за ней — ещё одну, уже с новой разметкой. Скрытая сетка (0) меряется сама.
+     */
+    hubGridWidth(grid) {
+        if (!grid) return 0;
+        if (typeof ResizeObserver === 'function' && this._hubGridObserved !== grid) {
+            this._hubGridObserver?.disconnect();
+            this._hubGridObserved = grid;
+            grid.__hubWidth = 0;
+            this._hubGridObserver = new ResizeObserver(() => { grid.__hubWidth = grid.clientWidth; });
+            this._hubGridObserver.observe(grid);
+        }
+        return grid.__hubWidth || grid.clientWidth || 0;
     }
 
     hubToolsHTML(editing) {
@@ -355,9 +371,7 @@ ZaliMixin(ZaliInterface, class {
     hubTransition(change, skip = '') {
         const before = this.hubCanAnimate() ? this.hubSnapshot() : null;
         change();
-        if (!before) return;
-        this.hubAnimate(before, skip);
-        this.playAfterRaster?.(document.getElementById('hubGrid')?.getAnimations({ subtree: true }));
+        if (before) this.hubAnimate(before, skip);
     }
 
     hubCanAnimate() {
@@ -626,6 +640,7 @@ ZaliMixin(ZaliInterface, class {
         if (typeof ResizeObserver === 'function') {
             // Другое число колонок (поворот, ширина окна, хаб открылся) — раскладка заново.
             new ResizeObserver(() => {
+                grid.__hubWidth = grid.clientWidth; // наблюдатели срабатывают по очереди — брать свежую
                 if (this._hubCols && grid.clientWidth && this.hubColumns(grid) !== this._hubCols) this.renderHub();
             }).observe(grid);
         }

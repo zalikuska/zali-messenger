@@ -48,6 +48,8 @@ ZaliMixin(ZaliInterface, class {
             this.loadMyCoinGifts(),
             this.loadServerPayouts(),
             this.loadReferral(),
+            // Ответы приходят как раз посреди въезда экрана — цифры и карточки ставятся, когда он встал.
+            new Promise(resolve => this.afterMobileTransition(resolve)),
         ]);
         this.renderZaliCoinView();
     }

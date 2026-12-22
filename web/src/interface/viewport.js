@@ -28,58 +28,77 @@ ZaliMixin(ZaliInterface, class {
      * 370 и 4 у того же перехода без касания. Контекст наследуют rAF, setTimeout, промисы и postTask;
      * сообщение порта — нет. Право на звук и файлы (user activation) от этого не теряется.
      * Движок без Soft Navigations (WebKit, старый Chromium, проверки) — вызов сразу.
+     *
+     * Одного порта мало: после касания Chromium ставит кадр выше любых задач, и сообщение ждало, пока он
+     * пройдёт, — каждый переход начинался на кадр позже (вкладки 28 → 53 мс, «назад» 41 → 57; Chromium ×6).
+     * Поэтому, пока палец на экране, идёт короткий цикл кадров: приоритетный кадр сам забирает переход.
+     * Запускать цикл — только из сообщения порта, отправленного на pointerdown: rAF, заказанный прямо в
+     * pointerdown/pointerup, контекст касания уже несёт (проверено в Chrome 159 записями
+     * interaction-contentful-paint). Порт с самим fn — запасной путь (клавиатура, долгое нажатие).
      */
     outsideInteraction(fn) {
-        let port = ZaliInterface._detachPort;
-        if (port === undefined) {
-            port = null;
+        let gate = ZaliInterface._detachGate;
+        if (gate === undefined) {
+            gate = null;
             try {
                 if (typeof MessageChannel === 'function' && typeof PerformanceObserver === 'function'
                     && PerformanceObserver.supportedEntryTypes?.includes('soft-navigation')) {
                     const channel = new MessageChannel();
                     const queue = [];
-                    channel.port1.onmessage = () => { queue.shift()?.(); };
-                    port = { post: (task) => { queue.push(task); channel.port2.postMessage(0); } };
+                    gate = { draining: false, press: null };
+                    const drain = () => {
+                        gate.draining = true;
+                        try { while (queue.length) queue.shift()(); } finally { gate.draining = false; }
+                    };
+                    channel.port1.onmessage = drain;
+                    const arm = new MessageChannel();
+                    let until = 0;
+                    let looping = false;
+                    const loop = () => {
+                        if (queue.length) { looping = false; drain(); return; }
+                        const now = performance.now();
+                        if (gate.press && now >= gate.press.at) {
+                            const { fn: task } = gate.press;
+                            gate.press = null;
+                            task();
+                        }
+                        looping = now < until;
+                        if (looping) requestAnimationFrame(loop);
+                    };
+                    arm.port1.onmessage = () => {
+                        if (looping) return;
+                        looping = true;
+                        requestAnimationFrame(loop);
+                    };
+                    const listen = (type, ms, start) => window.addEventListener(type, () => {
+                        until = performance.now() + ms;
+                        if (start) arm.port2.postMessage(0);
+                    }, { capture: true, passive: true });
+                    listen('pointerdown', 600, true);
+                    listen('pointerup', 60, false); // клик приходит следом, но не всегда в том же кадре
+                    listen('pointercancel', 0, false); // касание стало прокруткой
+                    gate.post = (task) => { queue.push(task); channel.port2.postMessage(0); };
                 }
-            } catch (e) { port = null; }
-            ZaliInterface._detachPort = port;
+            } catch (e) { gate = null; }
+            ZaliInterface._detachGate = gate;
         }
-        if (port) port.post(fn);
+        // Уже вне касания (отрисовка ленты из switchChat) — второй раз ждать нечего.
+        if (gate && !gate.draining) gate.post(fn);
         else fn();
     }
 
     /**
-     * Телефон: придержать движение на первом кадре, пока GPU рисует его слои (непрерываемая задача 25–70 мс
-     * съедает первые кадры). Едет, когда `calm` кадров подряд пришли вовремя, предел — 150 мс.
-     * Только для редкого и тяжёлого — правки Хаба (V2036, 2026-12-22, 4 чередованных прогона: 32 потери
-     * против 47). На вкладках и листе карты НЕ ставить: касание отвечало на 50 мс позже (93 → 143) ради
-     * 0,17 кадра за переход.
+     * Работа под лежащим пальцем, через `ms` после касания; возвращает отмену. Не таймером: Chromium ставит
+     * кадры выше таймеров, и на загруженном процессоре тот не успевал сработать до отпускания.
      */
-    playAfterRaster(anims, calm = 2) {
-        const held = (anims || []).filter(anim => anim && anim.playState === 'running' && typeof anim.pause === 'function');
-        if (!held.length || !this.isMobileLayout?.() || document.hidden) return;
-        for (const anim of held) anim.pause();
-        let quiet = 0;
-        let last = 0;
-        let done = false;
-        let timer = 0;
-        const play = () => {
-            if (done) return;
-            done = true;
-            clearTimeout(timer);
-            // Отменённую за это время анимацию play() запустил бы заново.
-            for (const anim of held) { if (anim.playState === 'paused') anim.play(); }
-        };
-        const step = () => {
-            if (done) return;
-            const t = performance.now();
-            quiet = last && t - last <= 21 ? quiet + 1 : 0;
-            last = t;
-            if (quiet >= calm) play();
-            else requestAnimationFrame(step);
-        };
-        requestAnimationFrame(step);
-        timer = setTimeout(play, 150); // кадров не дали или GPU занят дольше — экран не держать
+    whilePressed(fn, ms) {
+        const gate = ZaliInterface._detachGate;
+        if (gate) {
+            const task = gate.press = { fn, at: performance.now() + ms };
+            return () => { if (gate.press === task) gate.press = null; };
+        }
+        const timer = setTimeout(fn, ms);
+        return () => clearTimeout(timer);
     }
 
     scheduleMessagesRender() {
@@ -587,7 +606,7 @@ ZaliMixin(ZaliInterface, class {
             finish(false);
             return null;
         }
-        // Телефон: чат в это время въезжает (240 мс), а строки достраиваются выше экрана — их не
+        // Телефон: чат в это время въезжает (320 мс), а строки достраиваются выше экрана — их не
         // видно. Раскладка по куску в каждом кадре въезда отнимала кадры у самого перехода.
         // Дробить мельче нельзя: каждый кусок сдвигает ленту, и видимая часть рисуется на GPU заново
         // (V2036: 4 строки за кадр — 146 кусков растра и 700 мс вместо 64 и 370). Поэтому — один кусок,
@@ -651,7 +670,7 @@ ZaliMixin(ZaliInterface, class {
         let left = nodes.length;
         const fill = () => {
             if (this._msgLazyObserver !== observer || !box.isConnected) return;
-            if (performance.now() - Number(this._msgUserScrollAt || 0) < 500) {
+            if (performance.now() - Number(this._msgUserScrollAt || 0) < 500 || this.mobileInTransition?.()) {
                 setTimeout(() => idle(fill), 500);
                 return;
             }
@@ -1107,8 +1126,10 @@ ZaliMixin(ZaliInterface, class {
         this.markProgrammaticScroll();
         const delta = (rect.top - boxRect.top) - restore.off;
         if (Math.abs(delta) >= 1) box.scrollTop += delta;
-        // Читают историю, а не следуют за низом.
+        // Читают историю, а не следуют за низом. Отступ — тоже: нулевой, оставшийся от прежнего чата, наблюдатель
+        // высот (watchMessageRows) принимал за «мы внизу» и тут же уводил ленту в конец.
         this._bottomIntent = false;
+        if (this._msgFollowState) this._msgFollowState.gap = box.scrollHeight - box.scrollTop - box.clientHeight;
         this.syncJumpToBottom?.(box);
         // Пока высоты строк вокруг якоря ещё не измерены (чат только что загружен), окно и заглушки
         // считаются по оценкам и после замера сдвигаются — якорь уплывал на сотни строк. Короткое время
