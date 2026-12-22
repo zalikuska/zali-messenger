@@ -90,10 +90,10 @@ ZaliMixin(ZaliInterface, class {
                 // сервер «сворачивает» ленту в свою шапку (mobile_server_bar.js),
                 // а не уводит в чат.
                 if (rail.id === 'serverRailSidebar' && this.isMobileLayout()) {
-                    this.selectServerFromMobileBar(serverId);
+                    this.outsideInteraction(() => this.selectServerFromMobileBar(serverId));
                     return;
                 }
-                this.setActiveServer(serverId, { keepMobileList: rail.id === 'serverRailSidebar' });
+                this.outsideInteraction(() => this.setActiveServer(serverId, { keepMobileList: rail.id === 'serverRailSidebar' }));
             });
             // Настройки сервера и список участников переехали сюда с
             // одиночной кнопки-шестерёнки в шапке (та стояла посреди верхней
@@ -145,7 +145,7 @@ ZaliMixin(ZaliInterface, class {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ max_uses: 0, expires_hours: 168 }),
             });
-            if (!res.ok) throw new Error(res.status === 403 ? 'У вас нет права приглашать на этот сервер' : (await res.text() || 'Не удалось создать приглашение'));
+            if (!res.ok) throw new Error(res.status === 403 ? (server.space ? 'У вас нет права приглашать сюда' : 'У вас нет права приглашать на этот сервер') : (await res.text() || 'Не удалось создать приглашение'));
             invite = await res.json();
         } catch (err) {
             await this.confirmAction({
@@ -211,7 +211,15 @@ ZaliMixin(ZaliInterface, class {
         menu.className = 'peer-context-menu';
         menu.setAttribute('role', 'menu');
         menu.tabIndex = -1;
+        const spacePinned = !!space && this.isPeerPinned(this.spacePinKey(sid));
+        const spaceMuted = !!space && this.isSpaceMuted(server);
         menu.innerHTML = `
+            ${space ? `<button type="button" class="peer-context-menu-item" role="menuitem" data-action="pin">
+                ${this.uiIcon(spacePinned ? 'pin-off' : 'pin')}<span>${spacePinned ? 'Открепить' : 'Закрепить'}</span>
+            </button>
+            <button type="button" class="peer-context-menu-item" role="menuitem" data-action="mute">
+                ${this.uiIcon(spaceMuted ? 'bell' : 'bell-off')}<span>${spaceMuted ? 'Включить уведомления' : 'Заглушить уведомления'}</span>
+            </button>` : ''}
             ${space ? (isChannel && !isOwner ? `<button type="button" class="peer-context-menu-item" role="menuitem" data-action="donate">
                 ${this.uiIcon('coin')}<span>Поддержать канал</span>
             </button>` : '') : `<button type="button" class="peer-context-menu-item" role="menuitem" data-action="treasury">
@@ -250,6 +258,14 @@ ZaliMixin(ZaliInterface, class {
         menu.style.top = `${top}px`;
         menu.style.setProperty('--menu-origin', `${flipY ? 'bottom' : 'top'} ${flipX ? 'right' : 'left'}`);
 
+        menu.querySelector('[data-action="pin"]')?.addEventListener('click', () => {
+            this.closeServerRailContextMenu();
+            this.togglePinPeer(this.spacePinKey(sid));
+        });
+        menu.querySelector('[data-action="mute"]')?.addEventListener('click', () => {
+            this.closeServerRailContextMenu();
+            this.toggleMuteSpace(sid);
+        });
         menu.querySelector('[data-action="treasury"]')?.addEventListener('click', () => {
             this.closeServerRailContextMenu();
             this.openTreasuryModal(sid);
@@ -279,12 +295,9 @@ ZaliMixin(ZaliInterface, class {
             });
             if (!confirmed) return;
             try {
-                const res = await this.apiFetch(this.apiRoutes.servers.membership(sid), { method: 'DELETE' });
-                if (!res.ok && res.status !== 204) {
-                    throw new Error(await res.text() || 'Не удалось покинуть сервер');
-                }
-                await this.loadServers({ silent: true });
+                await this.leaveServerMembership(server);
             } catch (err) {
+                this.showToast?.({ title: leaveLabel, text: err?.message || 'Не удалось выйти', tone: 'error' });
                 this.addLogEntry({ type: 'WARN', msg: err?.message || 'Не удалось покинуть сервер', ts: new Date().toLocaleTimeString() });
             }
         });
@@ -385,6 +398,7 @@ ZaliMixin(ZaliInterface, class {
             v: 0,
             max: 0,
             raf: 0,
+            glide: null,
             lastTs: 0,
             mode: WHEEL,
             target: null,
@@ -403,10 +417,23 @@ ZaliMixin(ZaliInterface, class {
         st.measure = () => {
             st.max = Math.max(0, track.scrollWidth - rail.clientWidth);
             rail.classList.toggle('is-scrollable', st.max > 0);
-            if (!st.raf && !st.dragging) {
+            if (!st.raf && !st.glide && !st.dragging) {
                 st.x = Math.max(0, Math.min(st.max, st.x));
             }
             apply();
+        };
+
+        // Остановить ленту там, где она сейчас: и пружину (rAF), и точный твин (glideTo).
+        // Твин идёт в композиторе, и st.x на это время уже равен цели, — текущее место
+        // считается по той же кривой.
+        const halt = () => {
+            if (st.raf) { cancelAnimationFrame(st.raf); st.raf = 0; st.lastTs = 0; }
+            const glide = st.glide;
+            if (!glide) return;
+            st.glide = null;
+            const t = Math.max(0, Math.min(1, Number(glide.anim.currentTime || 0) / glide.duration));
+            st.x = glide.from + (glide.target - glide.from) * (1 - Math.pow(1 - t, 3));
+            glide.anim.cancel();
         };
 
         // Past an edge the finger pulls with diminishing effect, so the track can
@@ -476,6 +503,7 @@ ZaliMixin(ZaliInterface, class {
                 apply();
                 return;
             }
+            if (st.glide) halt();
             if (!st.raf) {
                 st.lastTs = 0;
                 st.raf = requestAnimationFrame(step);
@@ -489,9 +517,9 @@ ZaliMixin(ZaliInterface, class {
         // шапке, — в том числе за краем ленты — и затем ведёт её за точное время.
         // Своим твином, а не пружиной step(): у пружины время возврата не
         // ограничено, а переход вместе с заменой каналов длится ровно 500 мс.
-        // Твин живёт в st.raf, поэтому касание ленты (pointerdown) его прерывает.
+        // Касание ленты (pointerdown) его прерывает — halt().
         st.placeAt = (value) => {
-            if (st.raf) { cancelAnimationFrame(st.raf); st.raf = 0; st.lastTs = 0; }
+            halt();
             st.v = 0;
             st.target = null;
             st.x = value;
@@ -499,31 +527,31 @@ ZaliMixin(ZaliInterface, class {
         };
 
         st.glideTo = (target, durationMs, done) => {
-            if (st.raf) { cancelAnimationFrame(st.raf); st.raf = 0; st.lastTs = 0; }
+            halt();
             st.v = 0;
             st.target = null;
             const from = st.x;
-            if (reduceMotion || !(durationMs > 0) || Math.abs(target - from) < 0.5) {
+            if (reduceMotion || !(durationMs > 0) || Math.abs(target - from) < 0.5 || typeof track.animate !== 'function') {
                 st.x = target;
                 apply();
                 done?.();
                 return;
             }
-            const started = performance.now();
-            // Та же кривая, что --ease-out (.2,.8,.2,1): быстрый старт, мягкая посадка.
-            const ease = (t) => 1 - Math.pow(1 - t, 3);
-            const tick = (now) => {
-                const t = Math.min(1, (now - started) / durationMs);
-                st.x = from + (target - from) * ease(t);
-                apply();
-                if (t < 1) {
-                    st.raf = requestAnimationFrame(tick);
-                } else {
-                    st.raf = 0;
-                    done?.();
-                }
+            // Web Animation, а не rAF: в эти же 500 мс главный поток перерисовывает каналы
+            // нового сервера, и твин по кадрам вставал вместе с ним. (1/3,1)-(2/3,1) — это
+            // ровно 1-(1-t)³, по ней же halt() находит место прерванной ленты.
+            const at = (x) => ({ transform: `translate3d(${(-x).toFixed(2)}px, 0, 0)` });
+            const anim = track.animate([at(from), at(target)],
+                { duration: durationMs, easing: 'cubic-bezier(.33333, 1, .66667, 1)' });
+            const glide = { anim, from, target, duration: durationMs };
+            st.glide = glide;
+            st.x = target;
+            apply();
+            anim.onfinish = () => {
+                if (st.glide !== glide) return;
+                st.glide = null;
+                done?.();
             };
-            st.raf = requestAnimationFrame(tick);
         };
 
         st.revealActive = () => {
@@ -566,7 +594,8 @@ ZaliMixin(ZaliInterface, class {
             // it has to stop HERE, not once the drag threshold is crossed: the
             // offset and pointer origin are fixed at this moment, and a drag
             // measured from a later origin loses every pixel travelled before it.
-            if (st.raf) { cancelAnimationFrame(st.raf); st.raf = 0; st.lastTs = 0; }
+            halt();
+            apply();
             st.v = 0;
             st.target = null;
             st.press = {

@@ -96,8 +96,11 @@ ZaliMixin(ZaliInterface, class {
         }
         if (!alreadyPrimed) {
             this._historyPrimedChannels.add(key);
-        } else if (newlyInserted.length && !this.isServerChatAttended(key)) {
+        } else if (newlyInserted.length && !this._spaceFillKeys?.has(key)) {
+            const attended = this.isServerChatAttended(key);
+            const commented = this.spaceByCommentKey(key);
             newlyInserted.forEach(msg => {
+                if (attended && this.isServerMessageAttended(key, msg)) return;
                 // Комментарии канала — только ответ на мой комментарий (см. spaceCommentSilenced).
                 if (this.spaceCommentSilenced(msg.serverId, msg.channelId, msg.reply)) return;
                 this.notifyBackgroundMessage({
@@ -109,10 +112,18 @@ ZaliMixin(ZaliInterface, class {
                     messageId: msg.id,
                     timestamp: msg.timestamp,
                     catchUp: true,
+                    postId: commented ? this.spaceCommentPostId(commented, msg) : '',
                 });
             });
-            this.renderServerInterface();
-            this.renderContacts();
+            if (!attended || commented) {
+                this.renderServerInterface();
+                this.renderContacts();
+            }
+        }
+        // Счётчик комментариев под постами и строка группы в списке чатов берутся из этой истории.
+        if (newlyInserted.length) {
+            if (this.spaceFeedShowsCommentsOf(key)) this.scheduleRenderMessages();
+            if (!alreadyPrimed && this.uiNavMode() !== 'servers' && this.spaceServers().some(s => key.startsWith(`${s.id}:`))) this.renderContacts();
         }
         return next;
     }
@@ -156,9 +167,12 @@ ZaliMixin(ZaliInterface, class {
 
     // См. loadContacts: та же отметка для догонялки (loadServersUnlessFresh).
     loadServers(options = {}) {
-        const promise = this._loadServersNow(options);
-        this._serversLoad = { promise, startedAt: Date.now() };
-        return promise;
+        const load = { startedAt: Date.now() };
+        // Неудача «свежей» не считается: приложение, запущенное без связи, после подключения
+        // дожидалось той же сорвавшейся загрузки и оставалось без серверов, групп и каналов.
+        load.promise = this._loadServersNow(options).then((ok) => { if (!ok) load.startedAt = 0; });
+        this._serversLoad = load;
+        return load.promise;
     }
 
     loadServersUnlessFresh(maxAgeMs) {
@@ -167,6 +181,7 @@ ZaliMixin(ZaliInterface, class {
         return this.loadServers({ silent: true });
     }
 
+    /** true — список получен с сервера. */
     async _loadServersNow({ silent = false } = {}) {
         try {
             if (!this.S.session?.token) {
@@ -175,20 +190,24 @@ ZaliMixin(ZaliInterface, class {
                 this.renderContacts();
                 this.renderServerInterface();
                 this.scheduleRenderMessages();
-                return;
+                return false;
             }
             const res = await this.apiFetch(this.apiRoutes.servers.list);
             if (!res.ok) {
-                this.S.servers = [];
+                // Сервер ответил ошибкой — это не «серверов нет»: прежний список остаётся, иначе
+                // группы и каналы пропадали из чатов до следующей удачной загрузки.
                 this.ensureServerSelection();
                 this.renderContacts();
                 this.renderServerInterface();
                 this.scheduleRenderMessages();
-                return;
+                return false;
             }
             const data = await res.json();
+            const openSpace = this.inSpaceView() ? this.currentServer() : null;
             this.S.servers = this.normalizeServers(Array.isArray(data?.servers) ? data.servers : []);
             this.purgeForeignServerHistory();
+            this.dropLostServers();
+            if (openSpace && !this.S.servers.some(s => s.id === openSpace.id)) this.leaveLostSpace(openSpace);
             this.ensureServerSelection();
             this.renderContacts();
             this.renderServerInterface();
@@ -196,11 +215,11 @@ ZaliMixin(ZaliInterface, class {
             if (this.S.activeServer && this.S.activeChannel) {
                 this.loadServerMessages(this.S.activeServer, this.S.activeChannel, { silent: true });
             }
+            return true;
         } catch (e) {
             if (!silent) {
                 this.addLogEntry({ type: 'WARN', msg: 'Не удалось загрузить серверы', ts: new Date().toLocaleTimeString() });
             }
-            this.S.servers = [];
             this.ensureServerSelection();
             this.renderContacts();
             this.renderServerInterface();
@@ -208,6 +227,7 @@ ZaliMixin(ZaliInterface, class {
             if (this.S.activeServer && this.S.activeChannel) {
                 this.loadServerMessages(this.S.activeServer, this.S.activeChannel, { silent: true });
             }
+            return false;
         }
     }
 
@@ -722,7 +742,7 @@ ZaliMixin(ZaliInterface, class {
         const serverMenuBtn = document.getElementById('serverMenuBtn');
         if (serverMenuBtn) serverMenuBtn.hidden = !(isServers && server);
         if (serverMenuBtn && server) {
-            const label = server.space ? (server.space.kind === 'channel' ? 'Управление каналом' : 'Управление группой') : 'Управление сервером: казна, настройки, участники';
+            const label = server.space ? (server.space.kind === 'channel' ? 'Меню канала' : 'Меню группы') : 'Управление сервером: казна, настройки, участники';
             serverMenuBtn.title = label.split(':')[0];
             serverMenuBtn.setAttribute('aria-label', label);
         }
@@ -765,7 +785,9 @@ ZaliMixin(ZaliInterface, class {
 
         this.renderServerChatHeader(server, channel);
         if (tbChat) {
-            tbChat.textContent = channel
+            tbChat.textContent = server.space
+                ? `${server.name}${this.activeSpaceThread?.() ? ' / Комментарии' : ''}`
+                : channel
                 ? `${server.name} / ${this.channelKindLabel(channel.kind)}: ${channel.name}`
                 : server.name;
         }
@@ -789,21 +811,23 @@ ZaliMixin(ZaliInterface, class {
             const isVoice = !!channel && this.isVoiceChannel(channel);
             const members = Number(server.memberCount || 0);
             const isSpace = !!server.space;
-            const memberWords = server.space?.kind === 'channel' ? ['подписчик', 'подписчика', 'подписчиков'] : ['участник', 'участника', 'участников'];
             const countText = isVoice
                 ? 'Голосовой канал'
-                : (members > 0 ? `${members} ${this.ruPlural(members, ...memberWords)}` : '');
-            const title = isSpace
+                : (members > 0 ? `${members} ${this.ruPlural(members, 'участник', 'участника', 'участников')}` : '');
+            const thread = isSpace ? this.activeSpaceThread?.() : null;
+            const title = thread
+                ? '<span>Комментарии</span>'
+                : isSpace
                 ? `<span class="chat-hdr-channel-icon space-hdr-glyph" aria-hidden="true">${this.uiIcon(server.space.kind === 'channel' ? 'megaphone' : 'users')}</span><span>${this.esc(server.name)}</span>`
                 : channel
                 ? `${this.channelKindIcon(channel.kind, 'chat-hdr-channel-icon')}<span>${this.esc(channel.name)}</span>`
                 : `${this.esc(server.name)}${this.badgeHTML('server', server.id)}`;
-            this.setHTMLIfChanged(chatHdrName, `<span class="chat-hdr-title">${title}</span>${countText ? `<span class="chat-hdr-count">${this.esc(countText)}</span>` : ''}`);
+            this.setHTMLIfChanged(chatHdrName, `<span class="chat-hdr-title">${title}</span>${countText && !isSpace ? `<span class="chat-hdr-count">${this.esc(countText)}</span>` : ''}`);
         }
         const chatHdrSub = document.getElementById('chatHdrSub');
         if (chatHdrSub) {
             const sub = server.space
-                ? (server.space.commentChannelId && channel?.id === server.space.commentChannelId ? 'Комментарии' : (server.description || ''))
+                ? (server.space.commentChannelId && channel?.id === server.space.commentChannelId ? 'Комментарии' : this.spaceHeaderSub(server))
                 : (channel
                     ? `${server.name}${channel.topic ? ` · ${channel.topic}` : ''}`
                     : (server.description || 'Сервер'));
@@ -862,9 +886,8 @@ ZaliMixin(ZaliInterface, class {
         // Selecting the channel makes it visible again — clear whatever unread
         // counter it accrued while it wasn't the active one, mirroring switchChat's
         // S.unread[peer] = 0 for DMs.
-        this.S.channelUnread = this.S.channelUnread || {};
-        this.S.channelUnread[`${server.id}:${next}`] = 0;
         this.markConversationRead(true, `${server.id}:${next}`);
+        this.clearChannelUnread(`${server.id}:${next}`);
         this.syncTaskbarBadge();
         if (persist) this.saveStoredActiveChannel(next);
         this.saveStoredNavMode('servers');
@@ -929,9 +952,8 @@ ZaliMixin(ZaliInterface, class {
         // Mirror for the servers view: the already-selected channel becomes visible
         // again, so clear whatever it accrued while the DM view was covering it.
         if (next === 'servers' && this.S.activeServer && this.S.activeChannel) {
-            this.S.channelUnread = this.S.channelUnread || {};
-            this.S.channelUnread[`${this.S.activeServer}:${this.S.activeChannel}`] = 0;
             this.markConversationRead(true, `${this.S.activeServer}:${this.S.activeChannel}`);
+            this.clearChannelUnread(`${this.S.activeServer}:${this.S.activeChannel}`);
         }
         this.syncTaskbarBadge();
         this.updateNavModeButtons();

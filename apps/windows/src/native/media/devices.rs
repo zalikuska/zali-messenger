@@ -1,16 +1,21 @@
 //! Список микрофонов (MMDevice) и камер (Media Foundation), уведомления об изменениях.
 
 use super::com::{take_co_string, ComGuard};
+use super::mic_choice::{self, Jack, MicFacts};
 use super::EventSink;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use windows::core::{implement, Result, PCWSTR};
+use windows::core::{implement, Interface, Result, PCWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, EDataFlow, ERole, IAudioClient, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
+    eCapture, eConsole, eRender, EDataFlow, ERole, IAudioClient, IDeviceTopology, IPart, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
     IMMNotificationClient_Impl, MMDeviceEnumerator, DEVICE_STATE, DEVICE_STATE_ACTIVE,
+};
+use windows::Win32::Media::KernelStreaming::{
+    ePortConnBothIntegratedAndJack, ePortConnIntegratedDevice, IKsJackDescription, IKsJackDescription2,
+    JACKDESC2_PRESENCE_DETECT_CAPABILITY, KSJACK_DESCRIPTION,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
@@ -53,29 +58,96 @@ const PKEY_DEVICE_ENUMERATOR_NAME: PROPERTYKEY = PROPERTYKEY {
     pid: 24,
 };
 
-/// Микрофон — Bluetooth Hands-Free (HFP): Windows при его открытии переводит гарнитуру из
-/// стерео (A2DP) в телефонный профиль 8–16 кГц моно. Только признак для отчёта (`hfp`): жалоба
-/// «как из бочки» (2026-12-20, alisk_z) была и с ноутбучным микрофоном — причина не доказана.
-pub fn is_bluetooth_handsfree(device: &IMMDevice) -> bool {
-    let bus = property_string(device, &PKEY_DEVICE_ENUMERATOR_NAME).to_uppercase();
-    if bus.starts_with("BTH") && !bus.starts_with("BTHLE") {
-        return true;
+/// Гнездо или встроенный микрофон — из топологии устройства (`IKsJackDescription`). У USB и
+/// многих цифровых массивов описания нет — `None`.
+fn jack(device: &IMMDevice) -> Option<Jack> {
+    unsafe {
+        let topology = device.Activate::<IDeviceTopology>(CLSCTX_ALL, None).ok()?;
+        let part: IPart = topology.GetConnector(0).ok()?.GetConnectedTo().ok()?.cast().ok()?;
+        let mut raw = std::ptr::null_mut();
+        part.Activate(CLSCTX_ALL.0, &IKsJackDescription::IID, Some(&mut raw)).ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let description = IKsJackDescription::from_raw(raw);
+        if description.GetJackCount().ok()? == 0 {
+            return None;
+        }
+        let mut info = KSJACK_DESCRIPTION::default();
+        description.GetJackDescription(0, &mut info).ok()?;
+        let mut detects = false;
+        let mut raw2 = std::ptr::null_mut();
+        if part.Activate(CLSCTX_ALL.0, &IKsJackDescription2::IID, Some(&mut raw2)).is_ok() && !raw2.is_null() {
+            detects = IKsJackDescription2::from_raw(raw2)
+                .GetJackDescription2(0)
+                .is_ok_and(|info| info.JackCapabilities & JACKDESC2_PRESENCE_DETECT_CAPABILITY != 0);
+        }
+        Some(Jack {
+            detects,
+            integrated: info.PortConnection == ePortConnIntegratedDevice || info.PortConnection == ePortConnBothIntegratedAndJack,
+            connected: info.IsConnected.as_bool(),
+        })
     }
-    let label = friendly_name(device).to_lowercase();
-    label.contains("hands-free") || label.contains("handsfree") || label.contains("головной телефон")
+}
+
+fn mic_facts(device: &IMMDevice) -> MicFacts {
+    MicFacts {
+        bus: property_string(device, &PKEY_DEVICE_ENUMERATOR_NAME),
+        label: friendly_name(device),
+        mix_hz: endpoint_mix_hz(device),
+        jack: jack(device),
+    }
+}
+
+/// Микрофон — Bluetooth Hands-Free: пока он открыт, вся гарнитура играет 8–16 кГц моно.
+pub fn is_bluetooth_handsfree(device: &IMMDevice) -> bool {
+    mic_choice::is_handsfree(&mic_facts(device))
+}
+
+pub struct CaptureChoice {
+    pub device: IMMDevice,
+    /// Имя микрофона гарнитуры, вместо которого взят этот (пусто — замены не было): страница
+    /// говорит об этом человеку, молча подменять нельзя.
+    pub replaced: String,
 }
 
 /// Микрофон по id или по умолчанию (роль `eConsole` — см. шапку mod.rs).
-pub fn capture_device(id: &str) -> Result<IMMDevice> {
+///
+/// Bluetooth-гарнитуру заменяем другим микрофоном (`mic_choice`), чтобы наушники остались в
+/// стерео. Не заменяем, если человек сам выбрал её микрофон (`allow_bluetooth`) или надёжной
+/// замены нет.
+pub fn capture_device(id: &str, allow_bluetooth: bool) -> Result<CaptureChoice> {
     let enumerator = enumerator()?;
-    unsafe {
+    let device = unsafe {
         if id.is_empty() {
-            enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)
+            enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)?
         } else {
             let wide = super::com::wide(id);
-            enumerator.GetDevice(PCWSTR(wide.as_ptr()))
+            enumerator.GetDevice(PCWSTR(wide.as_ptr()))?
+        }
+    };
+    if (allow_bluetooth && !id.is_empty()) || !is_bluetooth_handsfree(&device) {
+        return Ok(CaptureChoice { device, replaced: String::new() });
+    }
+    let mut best: Option<(u8, IMMDevice)> = None;
+    unsafe {
+        let collection = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+        for i in 0..collection.GetCount().unwrap_or(0) {
+            let Ok(candidate) = collection.Item(i) else { continue };
+            let facts = mic_facts(&candidate);
+            let rank = mic_choice::substitute_rank(&facts);
+            tracing::info!("[ZALI][WIN] media mic candidate {facts:?} rank={rank:?}");
+            if let Some(rank) = rank {
+                if best.as_ref().map_or(true, |(b, _)| rank < *b) {
+                    best = Some((rank, candidate));
+                }
+            }
         }
     }
+    Ok(match best {
+        Some((_, other)) => CaptureChoice { device: other, replaced: friendly_name(&device) },
+        None => CaptureChoice { device, replaced: String::new() },
+    })
 }
 
 /// Частота, в которой устройство работает в общем режиме (`GetMixFormat`): 8000/16000 у
@@ -125,6 +197,7 @@ fn list_audio_inputs() -> Vec<Value> {
                 "id": id,
                 "label": friendly_name(&device),
                 "isDefault": id == default_id,
+                "bluetooth": is_bluetooth_handsfree(&device),
             }));
         }
     }

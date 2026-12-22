@@ -10,7 +10,8 @@
 //! Весь WinRT — в одном долгоживущем потоке с MTA: объекты Geolocator живут, пока жив
 //! апартамент, а поток окна (STA) блокировать ожиданием `RequestAccessAsync` нельзя.
 //! Фонового режима у десктопа нет: приложение работает, пока запущено (в том числе в
-//! трее), поэтому `background` здесь ничего не меняет.
+//! трее), поэтому `background` здесь ничего не меняет. Энергию бережёт `prompt` (открыта
+//! ли вкладка «Карта»): без неё — обычная точность и замеры раз в минуту.
 
 use super::AppEvent;
 use serde_json::Value;
@@ -29,12 +30,15 @@ fn emit(proxy: &EventLoopProxy<AppEvent>, payload: Value) {
     let _ = proxy.send_event(AppEvent::EvaluateScript(script));
 }
 
-fn worker(proxy: &EventLoopProxy<AppEvent>) -> Option<Sender<bool>> {
-    static WORKER: OnceLock<Mutex<Option<Sender<bool>>>> = OnceLock::new();
+/// (нужна ли позиция, открыта ли вкладка «Карта»).
+type Watch = (bool, bool);
+
+fn worker(proxy: &EventLoopProxy<AppEvent>) -> Option<Sender<Watch>> {
+    static WORKER: OnceLock<Mutex<Option<Sender<Watch>>>> = OnceLock::new();
     let slot = WORKER.get_or_init(|| Mutex::new(None));
     let mut guard = slot.lock().ok()?;
     if guard.is_none() {
-        let (tx, rx) = mpsc::channel::<bool>();
+        let (tx, rx) = mpsc::channel::<Watch>();
         let proxy = proxy.clone();
         std::thread::Builder::new()
             .name("zali-geo".into())
@@ -48,21 +52,22 @@ fn worker(proxy: &EventLoopProxy<AppEvent>) -> Option<Sender<bool>> {
 /// GEO_WATCH: `active` — позиция нужна (экран карты или «Делиться»).
 pub fn sync(payload: &Value, proxy: &EventLoopProxy<AppEvent>) {
     let active = payload.get("active").and_then(Value::as_bool).unwrap_or(false);
+    let precise = payload.get("prompt").and_then(Value::as_bool).unwrap_or(true);
     if !SUPPORTED {
         return;
     }
     if let Some(tx) = worker(proxy) {
-        let _ = tx.send(active);
+        let _ = tx.send((active, precise));
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn run(rx: mpsc::Receiver<bool>, _proxy: EventLoopProxy<AppEvent>) {
+fn run(rx: mpsc::Receiver<Watch>, _proxy: EventLoopProxy<AppEvent>) {
     while rx.recv().is_ok() {}
 }
 
 #[cfg(target_os = "windows")]
-fn run(rx: mpsc::Receiver<bool>, proxy: EventLoopProxy<AppEvent>) {
+fn run(rx: mpsc::Receiver<Watch>, proxy: EventLoopProxy<AppEvent>) {
     use serde_json::json;
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
     use windows::Devices::Geolocation::{
@@ -83,16 +88,16 @@ fn run(rx: mpsc::Receiver<bool>, proxy: EventLoopProxy<AppEvent>) {
         }
     };
 
-    let start = |proxy: &EventLoopProxy<AppEvent>| -> windows::core::Result<Option<(Geolocator, i64, i64)>> {
+    let start = |proxy: &EventLoopProxy<AppEvent>, precise: bool| -> windows::core::Result<Option<(Geolocator, i64, i64)>> {
         let access = Geolocator::RequestAccessAsync()?.get()?;
         if access != GeolocationAccessStatus::Allowed {
             emit(proxy, json!({ "type": "error", "code": "denied" }));
             return Ok(None);
         }
         let locator = Geolocator::new()?;
-        locator.SetDesiredAccuracy(PositionAccuracy::High)?;
+        locator.SetDesiredAccuracy(if precise { PositionAccuracy::High } else { PositionAccuracy::Default })?;
         locator.SetMovementThreshold(5.0)?;
-        locator.SetReportInterval(5_000)?;
+        locator.SetReportInterval(if precise { 5_000 } else { 60_000 })?;
         let pos_proxy = proxy.clone();
         let pos = locator.PositionChanged(&TypedEventHandler::<Geolocator, PositionChangedEventArgs>::new(
             move |_, args| {
@@ -127,19 +132,26 @@ fn run(rx: mpsc::Receiver<bool>, proxy: EventLoopProxy<AppEvent>) {
         Ok(Some((locator, pos, status)))
     };
 
-    while let Ok(mut active) = rx.recv() {
+    // Точность, с которой заведён текущий Geolocator.
+    let mut watching_precise = false;
+    while let Ok(mut command) = rx.recv() {
         // Пачка команд подряд — важна последняя.
         while let Ok(next) = rx.try_recv() {
-            active = next;
+            command = next;
         }
+        let (active, precise) = command;
         if !active {
             stop(&mut watch);
             continue;
         }
         if watch.is_some() {
-            continue;
+            if watching_precise == precise {
+                continue;
+            }
+            stop(&mut watch);
         }
-        match start(&proxy) {
+        watching_precise = precise;
+        match start(&proxy, precise) {
             Ok(w) => watch = w,
             Err(error) => {
                 eprintln!("geo: Geolocator: {error}");

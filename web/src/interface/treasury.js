@@ -224,9 +224,12 @@ ZaliMixin(ZaliInterface, class {
         const name = document.getElementById('treasuryServerName');
         if (name) {
             const members = Number(server.memberCount || 0);
-            const text = members > 0
-                ? `${t.name} · ${members} ${this.ruPlural(members, 'участник', 'участника', 'участников')}`
-                : t.name;
+            // У канала те же люди называются подписчиками (так же в профиле канала справа).
+            const isChannel = server.space?.kind === 'channel';
+            const noun = isChannel
+                ? this.ruPlural(members, 'подписчик', 'подписчика', 'подписчиков')
+                : this.ruPlural(members, 'участник', 'участника', 'участников');
+            const text = members > 0 ? `${t.name} · ${members} ${noun}` : t.name;
             if (name.textContent !== text) name.textContent = text;
         }
     }
@@ -389,6 +392,8 @@ ZaliMixin(ZaliInterface, class {
         show(document.getElementById('treasuryDepositSource')?.closest('.tr-field'), !donor);
         show(document.getElementById('treasuryHistoryTitle')?.closest('section'), !donor);
         show(modal.querySelector('.tr-side'), !donor);
+        // Донатор видит одну форму: без сетки с пустой правой колонкой она растягивалась на всю ширину.
+        modal.classList.toggle('is-donor', donor);
         if (!donor) return;
         const select = document.getElementById('treasuryDepositSource');
         if (select) {

@@ -74,14 +74,18 @@ ZaliMixin(ZaliInterface, class {
         // До входа сокета нет, а оболочка поставила бы кадр в очередь и полезла
         // подключаться без токена.
         if (!this.S.session?.token) return;
-        const conversation = this.currentViewedConversation();
+        const viewed = this.currentViewedConversation();
+        // Канал комментариев общий на все посты: «открыт» глушил бы на всех устройствах уведомления об
+        // ответах под другими постами. Серверу о нём не говорим, открытую ветку глушит сам веб.
+        const commentsOpen = !!viewed && !!this.spaceByCommentKey?.(viewed);
+        const conversation = commentsOpen ? '' : viewed;
         const deviceId = String(this.currentDeviceId?.() || '').trim();
         // Открытый на экране чат прочитан: стоящие в шторке уведомления о нём (сообщения,
         // пропущенные звонки) больше не нужны. Не зависит от того, ушёл ли кадр по сокету.
-        if (conversation !== this._lastClearedConversation) {
-            this._lastClearedConversation = conversation;
-            if (conversation) {
-                this.clearConversationNotifications?.(conversation);
+        if (viewed !== this._lastClearedConversation) {
+            this._lastClearedConversation = viewed;
+            if (viewed) {
+                if (!commentsOpen) this.clearConversationNotifications?.(viewed);
                 // Чат снова перед глазами (телефон: вернулись из списка жестом, без switchChat) —
                 // накопленное, пока он был за краем экрана, прочитано.
                 this.clearAttendedConversationUnread?.();
@@ -316,7 +320,9 @@ ZaliMixin(ZaliInterface, class {
         }, options);
         window.addEventListener('focus', note);
         document.addEventListener('visibilitychange', note);
-        setInterval(() => void this.refreshMeDeviceActivity(), ZaliInterface.ME_STATUS_POLL_MS);
+        setInterval(() => {
+            if (!this.isPhoneInBackground?.()) void this.refreshMeDeviceActivity();
+        }, ZaliInterface.ME_STATUS_POLL_MS);
         void this.refreshMeDeviceActivity();
     }
 });

@@ -197,7 +197,7 @@ ZaliMixin(ZaliInterface, class {
         if (typeof window === 'undefined' || typeof document === 'undefined') return;
         this._presencePollingInstalled = true;
         setInterval(() => {
-            if (!document.hidden) void this.refreshPresence();
+            if (!document.hidden && !this.isPhoneInBackground?.()) void this.refreshPresence();
             // «был N ч назад» стареет без новых кадров — пересчитываем подпись шапки.
             if (this.S.navMode !== 'servers' && this.S.current && this.lastSeenFor(this.S.current)) {
                 this.updateChatHeaderCryptoKey({ peer: this.S.current });

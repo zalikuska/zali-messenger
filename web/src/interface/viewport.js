@@ -19,6 +19,69 @@ ZaliMixin(ZaliInterface, class {
         };
     }
 
+    /**
+     * Крупная перемена экрана по касанию — вне контекста самого касания.
+     *
+     * Chromium (151+, Soft Navigations) помечает всё, что страница изменила вследствие настоящего клика
+     * или клавиши: следующий кадр обходит отрисовку ВСЕГО документа, а каждый элемент с outline при
+     * этом рисуется заново. V2036, 2026-12-22: переход «Чаты → Хаб» — 2200 узлов и 22 куска растра против
+     * 370 и 4 у того же перехода без касания. Контекст наследуют rAF, setTimeout, промисы и postTask;
+     * сообщение порта — нет. Право на звук и файлы (user activation) от этого не теряется.
+     * Движок без Soft Navigations (WebKit, старый Chromium, проверки) — вызов сразу.
+     */
+    outsideInteraction(fn) {
+        let port = ZaliInterface._detachPort;
+        if (port === undefined) {
+            port = null;
+            try {
+                if (typeof MessageChannel === 'function' && typeof PerformanceObserver === 'function'
+                    && PerformanceObserver.supportedEntryTypes?.includes('soft-navigation')) {
+                    const channel = new MessageChannel();
+                    const queue = [];
+                    channel.port1.onmessage = () => { queue.shift()?.(); };
+                    port = { post: (task) => { queue.push(task); channel.port2.postMessage(0); } };
+                }
+            } catch (e) { port = null; }
+            ZaliInterface._detachPort = port;
+        }
+        if (port) port.post(fn);
+        else fn();
+    }
+
+    /**
+     * Телефон: придержать движение на первом кадре, пока GPU рисует его слои (непрерываемая задача 25–70 мс
+     * съедает первые кадры). Едет, когда `calm` кадров подряд пришли вовремя, предел — 150 мс.
+     * Только для редкого и тяжёлого — правки Хаба (V2036, 2026-12-22, 4 чередованных прогона: 32 потери
+     * против 47). На вкладках и листе карты НЕ ставить: касание отвечало на 50 мс позже (93 → 143) ради
+     * 0,17 кадра за переход.
+     */
+    playAfterRaster(anims, calm = 2) {
+        const held = (anims || []).filter(anim => anim && anim.playState === 'running' && typeof anim.pause === 'function');
+        if (!held.length || !this.isMobileLayout?.() || document.hidden) return;
+        for (const anim of held) anim.pause();
+        let quiet = 0;
+        let last = 0;
+        let done = false;
+        let timer = 0;
+        const play = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            // Отменённую за это время анимацию play() запустил бы заново.
+            for (const anim of held) { if (anim.playState === 'paused') anim.play(); }
+        };
+        const step = () => {
+            if (done) return;
+            const t = performance.now();
+            quiet = last && t - last <= 21 ? quiet + 1 : 0;
+            last = t;
+            if (quiet >= calm) play();
+            else requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+        timer = setTimeout(play, 150); // кадров не дали или GPU занят дольше — экран не держать
+    }
+
     scheduleMessagesRender() {
         this.scheduleRenderMessages();
     }
@@ -79,9 +142,7 @@ ZaliMixin(ZaliInterface, class {
             // Догрузка старее окна — только когда человек сам листает к началу (не при открытии чата).
             if (box.scrollTop < 160 && nowMs - Number(this._msgUserScrollAt || 0) < 1500) this.maybeLoadOlderHistory();
             const msgs = this.getCurrentMessages();
-            const conversationKey = this.S.navMode === 'servers'
-                ? this.currentServerChatKey()
-                : String(this.S.current || '').trim();
+            const conversationKey = this.messageViewKey();
             const nextWindow = this.computeMessageWindow(msgs, box, {
                 conversationChanged: conversationKey !== (this.messageWindow?.conversationKey || ''),
                 stickToBottom: this.isMessagesNearBottom(box) || !!this._bottomIntent,
@@ -154,7 +215,7 @@ ZaliMixin(ZaliInterface, class {
             stores.set(key, store);
             return store;
         }
-        store = { key, map: new Map(), sum: 0, version: 0, tops: null, topsFor: null, topsLen: -1, topsVersion: -1, topsFallback: 0, fix: 0 };
+        store = { key, map: new Map(), boxes: new Map(), sum: 0, version: 0, tops: null, topsFor: null, topsLen: -1, topsVersion: -1, topsFallback: 0, fix: 0 };
         stores.set(key, store);
         while (stores.size > 8) stores.delete(stores.keys().next().value);
         return store;
@@ -216,6 +277,8 @@ ZaliMixin(ZaliInterface, class {
             nextTop = top;
             if (!(h > 0 && h < 4000)) continue;
             const key = this.messageHeightKey(rendered[i]);
+            // Высота самой строки (без отступов и разделителя дня) — для строк за экраном при следующем открытии.
+            if (store.boxes && !nodes[i].classList?.contains('msg-lazy')) store.boxes.set(key, nodes[i].offsetHeight);
             const old = store.map.get(key) || 0;
             if (Math.abs(old - h) < 1) continue;
             store.map.set(key, h);
@@ -298,7 +361,11 @@ ZaliMixin(ZaliInterface, class {
         let capped = false;
         if (anchorIndex < 0 && (conversationChanged || stickToBottom)) {
             // Первый кадр — видимая часть плюс небольшой запас: строка ~1 мс на CPU ×6, кадр — 16,7 мс.
-            if (conversationChanged) this._windowCap = Math.max(8, Math.ceil(Math.max(1, box.clientHeight) / avg) + 2);
+            // Телефон окно не урезает: догон перерисовывал всю ленту каждые 12 строк (47–115 мс подряд на
+            // V2036), а строки за экраном и так откладывает deferOffscreenMessageRows.
+            if (conversationChanged) {
+                this._windowCap = this.isMobileLayout?.() ? 0 : Math.max(8, Math.ceil(Math.max(1, box.clientHeight) / avg) + 2);
+            }
             // Пока строки истории идут потоком, окно у низа держится коротким: перерисовка с полным
             // окном (~150 строк) на CPU ×6 не укладывается в кадр. Расширение — по кадрам после потока.
             if (this._historyStreamDepth > 0) {
@@ -442,10 +509,15 @@ ZaliMixin(ZaliInterface, class {
     // над экраном сдвигал бы читаемое. Ввод человека (колесо, касание) на время достройки —
     // достроить всё сразу. Возвращает состояние (onDone вызывается, когда все строки настоящие) или
     // null, если откладывать нечего или движок content-visibility не знает.
-    deferOffscreenMessageRows(box, nodes, windowInfo, conversationKey) {
+    deferOffscreenMessageRows(box, nodes, windowInfo, conversationKey, rendered = null) {
         if (!box || !nodes || typeof requestAnimationFrame !== 'function') return null;
+        this._msgLazyObserver?.disconnect();
+        this._msgLazyObserver = null;
         const total = nodes.length;
-        const keep = Math.max(28, (Number(windowInfo?.viewportCount) || 0) + 8);
+        // Телефон: первый кадр — только видимое и небольшой запас; строк на экране мало, а каждая стоит
+        // 1–2 мс стилей и раскладки. Хватило ли — проверяется по настоящей высоте ниже.
+        const phone = !!this.isMobileLayout?.();
+        const keep = phone ? 14 : Math.max(28, (Number(windowInfo?.viewportCount) || 0) + 8);
         if (total <= keep + 24) return null;
         try {
             if (typeof CSS === 'undefined' || !CSS.supports?.('content-visibility', 'hidden')) return null;
@@ -454,14 +526,30 @@ ZaliMixin(ZaliInterface, class {
         const avg = this.messageHeightAverage(store, Number(this.messageWindow?.avgHeight || 92));
         const deferred = Array.prototype.slice.call(nodes, 0, total - keep);
         const anchor = nodes[total - 1];
-        box.style.setProperty('--msg-defer-h', `${Math.max(24, Math.round(avg) - 8)}px`);
-        for (const node of deferred) node.classList.add('msg-defer');
-        const state = { next: deferred.length, onDone: null, raf: 0, carry: 0 };
+        // Оценка — на каждой строке, а не на ленте: переменная наследуется, и её снятие с #msgs в конце
+        // достройки пересчитывало стили всех пузырей разом (654 элемента, 40 мс на V2036, 2026-12-22).
+        const guess = `${Math.max(24, Math.round(avg) - 8)}px`;
+        for (const node of deferred) {
+            node.style.setProperty('--msg-defer-h', guess);
+            node.classList.add('msg-defer');
+        }
+        const state = { next: deferred.length, onDone: null, raf: 0, carry: 0, chunk: ZaliInterface.DEFER_CHUNK };
         box.__msgDefer = state;
+        // Короткие сообщения: четырнадцати строк может не хватить на экран — показать ещё, до кадра.
+        if (phone) {
+            const need = box.clientHeight + 120;
+            for (let guard = 0; guard < 12 && state.next > 0; guard += 1) {
+                const shown = anchor.getBoundingClientRect().bottom - nodes[state.next].getBoundingClientRect().top;
+                if (shown >= need) break;
+                for (let n = 0; n < 6 && state.next > 0; n += 1) {
+                    state.next -= 1;
+                    deferred[state.next].classList.remove('msg-defer');
+                }
+            }
+        }
         const finish = (completed) => {
             if (box.__msgDefer !== state) return;
             box.__msgDefer = null;
-            box.style.removeProperty('--msg-defer-h');
             if (completed && state.onDone) state.onDone();
         };
         // Свёрнутому окну кадров не дают — страховочный таймер, иначе строки остались бы оценками.
@@ -476,7 +564,7 @@ ZaliMixin(ZaliInterface, class {
             if (box.__msgDefer !== state || !box.isConnected || !anchor.isConnected) { finish(false); return; }
             const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
             const userActive = now - Number(this._msgUserScrollAt || 0) < 300;
-            const chunk = userActive ? state.next : ZaliInterface.DEFER_CHUNK;
+            const chunk = userActive ? state.next : state.chunk;
             const before = anchor.getBoundingClientRect().top;
             for (let n = 0; n < chunk && state.next > 0; n += 1) {
                 state.next -= 1;
@@ -493,11 +581,101 @@ ZaliMixin(ZaliInterface, class {
             if (state.next > 0) schedule();
             else finish(true);
         };
-        schedule();
+        // Телефон, чат уже показывали: высоты строк известны точно, поэтому достраивать нечего — строка
+        // собирается, когда к ней подъезжают (rememberedLazyRows).
+        if (phone && this.rememberedLazyRows(box, deferred.slice(0, state.next), rendered, store)) {
+            finish(false);
+            return null;
+        }
+        // Телефон: чат в это время въезжает (240 мс), а строки достраиваются выше экрана — их не
+        // видно. Раскладка по куску в каждом кадре въезда отнимала кадры у самого перехода.
+        // Дробить мельче нельзя: каждый кусок сдвигает ленту, и видимая часть рисуется на GPU заново
+        // (V2036: 4 строки за кадр — 146 кусков растра и 700 мс вместо 64 и 370). Поэтому — один кусок,
+        // когда анимаций уже нет. Касание начинает достройку сразу.
+        if (this.isMobileLayout?.()) {
+            let started = false;
+            const start = () => {
+                if (started) return;
+                started = true;
+                box.removeEventListener('touchstart', start);
+                schedule();
+            };
+            state.chunk = state.next;
+            box.addEventListener('touchstart', start, { passive: true });
+            setTimeout(() => {
+                if (typeof requestIdleCallback === 'function') requestIdleCallback(start, { timeout: 1200 });
+                else start();
+            }, 480);
+        } else schedule();
         return state;
     }
 
     static get DEFER_CHUNK() { return 24; }
+
+    /**
+     * Строки выше экрана, чья настоящая высота осталась с прошлого показа чата: занимают ровно своё место
+     * (.msg-lazy), а содержимое получают, когда до них остаётся полтора экрана. false — хотя бы одна высота
+     * неизвестна: тогда нужна обычная достройка, иначе лента прыгала бы при прокрутке.
+     */
+    rememberedLazyRows(box, nodes, rendered, store) {
+        if (!nodes.length || !store?.boxes || !Array.isArray(rendered) || typeof IntersectionObserver !== 'function') return false;
+        const heights = nodes.map((node, i) => store.boxes.get(this.messageHeightKey(rendered[i])));
+        if (heights.some(h => !(h > 0))) return false;
+        nodes.forEach((node, i) => {
+            node.style.setProperty('--msg-defer-h', `${heights[i]}px`);
+            node.classList.remove('msg-defer');
+            node.classList.add('msg-lazy');
+        });
+        const reveal = (targets) => {
+            if (!targets.length) return;
+            // Высота могла устареть (картинка догрузилась, сменился шрифт) — видимое остаётся на месте.
+            const tail = box.lastElementChild;
+            const before = tail ? tail.getBoundingClientRect().top : 0;
+            for (const target of targets) {
+                target.classList.remove('msg-lazy');
+                target.style.removeProperty('--msg-defer-h');
+                observer.unobserve(target);
+            }
+            const shift = tail ? Math.round(tail.getBoundingClientRect().top - before) : 0;
+            if (shift) {
+                this.markProgrammaticScroll();
+                box.scrollTop += shift;
+            }
+        };
+        const observer = new IntersectionObserver((entries) => {
+            reveal(entries.filter(e => e.isIntersecting && e.target.classList.contains('msg-lazy')).map(e => e.target));
+        }, { root: box, rootMargin: '1300px 0px' });
+        // Остальное — заранее, в простое и понемногу, ближние к экрану первыми: иначе строки собирались
+        // под пальцем и прокрутка вверх теряла кадры. Высоты точные — видимое при этом не сдвигается.
+        const idle = (fn) => (typeof requestIdleCallback === 'function' ? requestIdleCallback(fn) : setTimeout(fn, 60));
+        let left = nodes.length;
+        const fill = () => {
+            if (this._msgLazyObserver !== observer || !box.isConnected) return;
+            if (performance.now() - Number(this._msgUserScrollAt || 0) < 500) {
+                setTimeout(() => idle(fill), 500);
+                return;
+            }
+            const batch = [];
+            while (left > 0 && batch.length < 8) {
+                left -= 1;
+                if (nodes[left].classList.contains('msg-lazy')) batch.push(nodes[left]);
+            }
+            reveal(batch);
+            if (left > 0) idle(fill);
+        };
+        this._msgLazyObserver = observer;
+        // Ближние строки собираются после въезда чата, а не посреди него; касание начинает сразу.
+        const start = () => {
+            box.removeEventListener('touchstart', start);
+            if (this._msgLazyObserver !== observer || observer.started) return;
+            observer.started = true;
+            for (const node of nodes) observer.observe(node);
+            setTimeout(() => idle(fill), 500);
+        };
+        box.addEventListener('touchstart', start, { passive: true });
+        setTimeout(start, 600);
+        return true;
+    }
 
     // Height is not final at the moment we scroll: the virtual window's spacers are
     // sized from an average message height that this very render recalibrates, and
@@ -901,7 +1079,7 @@ ZaliMixin(ZaliInterface, class {
     saveCurrentScrollMemory() {
         const box = document.getElementById('msgs');
         if (!box || this.isMobileChatOffscreen?.()) return;
-        const key = this.S.navMode === 'servers' ? this.currentServerChatKey() : String(this.S.current || '').trim();
+        const key = this.messageViewKey();
         if (!key || this.lastRenderedConversationKey !== key) return;
         if (this.saveScrollMemory(key, box, this._renderedNewestTs)) this.persistScrollMemory({ now: true });
     }

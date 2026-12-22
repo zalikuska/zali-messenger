@@ -49,7 +49,10 @@ ZaliMixin(ZaliInterface, class {
 
         // Snapshotted before the first await: the user can dismiss the reply bar
         // (or start another reply) while the key resolution below is in flight.
-        const replyQuote = isDirectPost ? null : this.S.replyDraft;
+        // В ветке комментариев всё уходит ответом на пост: стикер, GIF и карточка отправлялись без
+        // цитаты и не попадали ни в одну ветку — комментарий терялся для всех (spaces.js).
+        const replyQuote = this.spaceThreadReplyQuote?.(isDirectPost ? null : this.S.replyDraft)
+            || (isDirectPost ? null : this.S.replyDraft);
         const replyPayload = replyQuote ? JSON.stringify(replyQuote) : '';
 
         // Карточка перевода ZaliCoin приходит со своим clientId: сервер привязал к нему
@@ -1156,7 +1159,7 @@ ZaliMixin(ZaliInterface, class {
                 ? 'Писать в канале могут только админы'
                 : (noTarget
                     ? (servers ? 'Выберите канал, чтобы написать' : 'Выберите собеседника, чтобы написать')
-                    : 'Сообщение...');
+                    : (servers && this.composerSpacePlaceholder?.()) || 'Сообщение...');
         }
         for (const id of ['attachBtn', 'coinTransferBtn']) {
             const control = document.getElementById(id);
@@ -1324,11 +1327,11 @@ ZaliMixin(ZaliInterface, class {
                     // Заглушка — без уведомления и без прочтения.
                 } else if (this._historyReplayKeys?.has(`ch:${key}`)) {
                     // Первая загрузка истории канала в этой сессии — не уведомляем.
-                } else if (!this.isServerChatAttended(key)) {
+                } else if (!this.isServerMessageAttended(key, { reply })) {
                     const replay = this._historyStreamDepth > 0;
                     // Комментарии канала — только ответ на мой комментарий (точку покажет пост).
                     if (!this.spaceCommentSilenced(serverId, channelId, reply)) {
-                        this.notifyBackgroundMessage({ sender, text: incomingText, attachmentCount: incomingAttachments.length, serverId, channelId, messageId, ...(replay ? { timestamp: incomingTs || timestamp, catchUp: true } : {}) });
+                        this.notifyBackgroundMessage({ sender, text: incomingText, attachmentCount: incomingAttachments.length, serverId, channelId, messageId, ...(replay ? { timestamp: incomingTs || timestamp, catchUp: true, postId: this.spaceCommentPostId(this.spaceByCommentKey(key), { reply }) } : {}) });
                     }
                 } else {
                     this.markConversationRead(true, key);
@@ -1349,6 +1352,8 @@ ZaliMixin(ZaliInterface, class {
             } else {
                 this.renderServerInterface();
                 this.renderContacts();
+                // Комментарий пришёл, пока открыта лента постов: под постом меняются счётчик и точка.
+                if (this.spaceFeedShowsCommentsOf(key)) this.scheduleRenderMessages();
             }
             this.scheduleConversationRefresh({
                 serverId,

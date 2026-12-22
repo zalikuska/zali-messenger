@@ -43,7 +43,7 @@
     <link rel="manifest" href="manifest.json">
     <link rel="icon" href="icon.svg" type="image/svg+xml">
     <link rel="apple-touch-icon" href="apple-touch-icon.png">
-    <link rel="stylesheet" href="style.css?v=20261220-dwell2">
+    <link rel="stylesheet" href="style.css?v=20261222-spaces5">
     <title>ZaliMessenger</title>
 </head>
 <body data-design-mode="focus">
@@ -748,6 +748,13 @@
                                     <!-- Содержимое рисует renderCacheSettings() (web/src/interface/cache.js):
                                          режимы, слайдер потолка и сводка обращений считаются из индекса
                                          в памяти и меняются на каждой записи в кеш. -->
+                                    <label class="server-toggle settings-toggle warm-screens-toggle">
+                                        <input id="inputWarmScreens" type="checkbox">
+                                        <span>
+                                            <strong>Держать экраны готовыми</strong>
+                                            <small>Хаб, ZaliCoin и Карта остаются в памяти и открываются без рывка. Выключите, если телефону не хватает памяти</small>
+                                        </span>
+                                    </label>
                                     <div class="cache-settings" id="cacheSettings"></div>
                                     <p class="settings-help">Кеш хранится на этом устройстве и ускоряет открытие: аватарки, иконки серверов и профили показываются сразу, без ожидания сети. Когда места не хватает, первыми удаляются файлы, к которым обращались реже всего относительно их размера.</p>
                                 </div>
@@ -2182,7 +2189,7 @@
         <button class="a2hs-banner-close" id="a2hsBannerClose" type="button" aria-label="Закрыть">&times;</button>
     </div>
 
-    <script src="app.js?v=20261220-dwell2"></script>
+    <script src="app.js?v=20261222-spaces5"></script>
 
 
 </body>

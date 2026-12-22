@@ -92,7 +92,8 @@ ZaliMixin(ZaliInterface, class {
         // пополнение — обычный взнос в казну канала, см. treasury.js.
         const isOwner = this.normalizeMemberRole(server.myRole || server.my_role || '') === 'owner';
         const donate = isChannel && !isOwner ? '<button class="ps-btn ps-btn-main" type="button" data-ps-action="sp-donate">Поддержать</button>' : '';
-        const actions = [donate, canManage ? '<button class="ps-btn ps-btn-main" type="button" data-ps-action="sp-edit">Редактировать</button>' : ''].filter(Boolean).join('');
+        const invite = (server.canInvite || canManage) ? '<button class="ps-btn" type="button" data-ps-action="sp-invite">Пригласить</button>' : '';
+        const actions = [donate, canManage ? '<button class="ps-btn ps-btn-main" type="button" data-ps-action="sp-edit">Редактировать</button>' : '', invite].filter(Boolean).join('');
         const hero = `<div class="ps-cover">
                 <button class="ps-close" type="button" data-ps-action="close" title="Закрыть" aria-label="Закрыть профиль">×</button>
             </div>
@@ -119,10 +120,10 @@ ZaliMixin(ZaliInterface, class {
             if (members.length) {
                 const rows = members.map(m => {
                     const name = String(m.username || m.name || '').trim();
-                    return `<div class="ps-row">
+                    return `<button class="ps-row ps-row-link" type="button" data-ps-action="sp-member" data-ps-name="${this.esc(name)}">
                     <span class="ps-member-ava">${this.renderAvatarHTML(name, 'avatar-img', name)}</span>
                     <span class="ps-row-body"><span class="ps-value">${this.esc(this.messageSenderLabel(name))}</span><span class="ps-hint">${this.esc(this.roleLabel(m.role))}</span></span>
-                </div>`;
+                </button>`;
                 }).join('');
                 const more = canManage ? '<button class="ps-link-btn" type="button" data-ps-action="sp-members">Управлять участниками</button>' : '';
                 cards.push(`<section class="ps-card"><h3 class="ps-title">Участники</h3>${rows}${more}</section>`);
@@ -131,11 +132,13 @@ ZaliMixin(ZaliInterface, class {
         return `<div class="ps-scroll">${hero}<div class="ps-content">${cards.join('')}</div></div>`;
     }
 
-    handleSpaceProfileAction(action) {
+    handleSpaceProfileAction(action, el = null) {
         const state = this.profileSideState();
         const server = (this.S.servers || []).find(s => s.id === state.spaceId);
         if (!server) return;
         if (action === 'sp-donate') this.openTreasuryModal(server.id);
+        else if (action === 'sp-invite') void this.inviteToServer(server.id);
+        else if (action === 'sp-member') void this.openProfile(el?.getAttribute('data-ps-name'));
         else if (action === 'sp-edit') this.openSpaceAdmin(server.id, 'main');
         else if (action === 'sp-members') this.openSpaceAdmin(server.id, server.space.kind === 'channel' ? 'admins' : 'members');
         else if (action === 'sp-copy-link' && server.joinLink) {
@@ -231,10 +234,16 @@ ZaliMixin(ZaliInterface, class {
         if (memo && memo.list === list && memo.size === list.length && memo.last === list[list.length - 1]) return memo.map;
         // Ответ на комментарий относится к посту, под которым тот комментарий: поднимаем цепочку
         // ответов до поста (посты — не в этом списке, поэтому цепочка на нём и останавливается).
+        // Новые комментарии несут пост прямо в цитате (`root`): удалят промежуточный комментарий —
+        // ответы на него останутся в ветке.
         const parentOf = new Map();
         for (const msg of list) {
-            const parent = this.normalizeReplyQuote(msg.reply)?.id;
-            if (parent && msg.id) parentOf.set(msg.id, parent);
+            const quote = this.normalizeReplyQuote(msg.reply);
+            const parent = quote?.root || quote?.id;
+            if (!parent) continue;
+            if (msg.id) parentOf.set(msg.id, parent);
+            // Ответили на комментарий, пока он ещё отправлялся: в цитате его временный id.
+            if (msg.clientId && msg.clientId !== parent) parentOf.set(msg.clientId, parent);
         }
         const rootOf = (id) => {
             let cur = id;
@@ -243,13 +252,169 @@ ZaliMixin(ZaliInterface, class {
         };
         const map = new Map();
         for (const msg of list) {
-            const id = rootOf(this.normalizeReplyQuote(msg.reply)?.id);
+            const quote = this.normalizeReplyQuote(msg.reply);
+            const id = rootOf(quote?.root || quote?.id);
             if (!id) continue;
             if (!map.has(id)) map.set(id, []);
             map.get(id).push(msg);
         }
-        this._spaceCommentMemo = { list, size: list.length, last: list[list.length - 1], map };
+        this._spaceCommentMemo = { list, size: list.length, last: list[list.length - 1], map, rootOf };
         return map;
+    }
+
+    /** Группа или канал, чей канал комментариев лежит под ключом `<сервер>:<канал>`; иначе null. */
+    spaceByCommentKey(key) {
+        const id = String(key || '');
+        return (this.S.servers || []).find(s => s?.space?.commentChannelId && `${s.id}:${s.space.commentChannelId}` === id) || null;
+    }
+
+    /** Пост, под которым стоит комментарий (в том числе ответ на другой комментарий). */
+    spaceCommentPostId(server, msg) {
+        const quote = this.normalizeReplyQuote(msg?.reply);
+        if (!server || !quote) return '';
+        if (quote.root) return quote.root;
+        this.spaceCommentIndex(server);
+        return this._spaceCommentMemo?.rootOf(quote.id) || quote.id;
+    }
+
+    /**
+     * Сообщение канала перед глазами. Комментарии всех постов лежат в одном канале, поэтому открытой
+     * ветки мало: ответ под другим постом человек не видит, и раньше он молча считался прочитанным.
+     */
+    isServerMessageAttended(key, msg) {
+        if (!this.isServerChatAttended(key)) return false;
+        const server = this.spaceByCommentKey(key);
+        return !server || this.S.spaceThread?.postId === this.spaceCommentPostId(server, msg);
+    }
+
+    /** Непрочитанные ответы на мои комментарии по всем постам — столько и должен показывать счётчик. */
+    spaceRepliesUnread(server) {
+        const key = `${server.id}:${server.space.commentChannelId}`;
+        const channelMark = this.readMarkFor(key);
+        const me = this.myName();
+        return (this.S.serverChats?.[key] || []).filter(msg => {
+            if (this.spaceSameUser(msg.sender, me)) return false;
+            if (!this.spaceSameUser(this.normalizeReplyQuote(msg.reply)?.sender, me)) return false;
+            const at = this.messageTimestampValue(msg.timestamp);
+            return at > channelMark && at > this.readMarkFor(this.spaceCommentReadKey(server, this.spaceCommentPostId(server, msg)));
+        }).length;
+    }
+
+    /**
+     * Переписка открыта — снять её счётчик. У комментариев остаётся то, что под другими постами:
+     * открытая ветка читает только себя. Зовётся после отметки «прочитано». true — счётчик изменился.
+     */
+    clearChannelUnread(key) {
+        this.S.channelUnread = this.S.channelUnread || {};
+        const current = Number(this.S.channelUnread[key] || 0);
+        const server = this.spaceByCommentKey(key);
+        const next = server ? Math.min(current, this.spaceRepliesUnread(server)) : 0;
+        this.S.channelUnread[key] = next;
+        return next !== current;
+    }
+
+    /** Ключ того, что нарисовано в ленте: у ветки комментариев он свой, а не общий на все посты. */
+    messageViewKey() {
+        if (this.S.navMode !== 'servers') return String(this.S.current || '').trim();
+        const key = this.currentServerChatKey();
+        const thread = this.activeSpaceThread?.();
+        return thread ? `${key}#${thread.postId}` : key;
+    }
+
+    /** На экране лента постов этого канала, а сообщение — комментарий: под постом меняется счётчик. */
+    spaceFeedShowsCommentsOf(key) {
+        const server = this.spacePostFeedServer();
+        return !!server?.space.commentChannelId && key === `${server.id}:${server.space.commentChannelId}`;
+    }
+
+    /** Лента ветки, как в Telegram: сам пост, под ним комментарии. */
+    spaceThreadMessages(thread) {
+        const server = this.currentServer();
+        const post = this.findMessageById(thread.postId)?.msg;
+        const comments = this.spaceCommentsOf(server, thread.postId);
+        return post ? [post, ...comments] : comments;
+    }
+
+    /** Канал, от чьего имени стоит сообщение: пост в ленте или пост над комментариями. Иначе null. */
+    messageSpaceChannel(msg) {
+        const feed = this.spacePostFeedServer();
+        if (feed) return feed;
+        if (!this.S.spaceThread || !msg) return null;
+        const thread = this.activeSpaceThread();
+        return thread && String(msg.id || '') === thread.postId ? this.currentServer() : null;
+    }
+
+    /** Пустая лента группы, канала или ветки: [заголовок, подсказка]. */
+    spaceEmptyText(server) {
+        if (this.activeSpaceThread()) return ['Комментариев пока нет', 'Напишите первый'];
+        if (server.space.kind === 'group') return ['Нет сообщений', 'Начните разговор'];
+        return ['Постов пока нет', server.canManage ? 'Опубликуйте первый' : 'Здесь появятся посты канала'];
+    }
+
+    /** Подзаголовок шапки, как в Telegram: «12 подписчиков · описание». Плашка рядом с названием его обрезала. */
+    spaceHeaderSub(server) {
+        const members = Number(server.memberCount || 0);
+        const words = server.space.kind === 'channel' ? ['подписчик', 'подписчика', 'подписчиков'] : ['участник', 'участника', 'участников'];
+        return [members > 0 ? `${members} ${this.ruPlural(members, ...words)}` : '', String(server.description || '').trim()]
+            .filter(Boolean).join(' · ');
+    }
+
+    /** Черта между постом и комментариями. */
+    spaceThreadSeparatorHTML(count) {
+        const label = count
+            ? `${count} ${this.ruPlural(count, 'комментарий', 'комментария', 'комментариев')}`
+            : 'Комментариев пока нет';
+        return `<div class="date-sep space-thread-sep"><span>${label}</span></div>`;
+    }
+
+    /**
+     * Уведомление о сообщении группы или канала: заголовок — их название, а не «dev1 в канале».
+     * Пост выходит от имени канала, поэтому автор только у групп и комментариев. null — обычный сервер.
+     */
+    spaceNotification(serverId, channelId, sender, text, attachmentCount = 0) {
+        const server = (this.S.servers || []).find(s => s.id === serverId && s.space);
+        if (!server) return null;
+        const isPost = server.space.kind === 'channel' && channelId === server.space.postChannelId;
+        const body = this.notificationBodyFor(isPost ? this.plainPostText(text) : text, attachmentCount);
+        return {
+            title: String(server.name || '').trim() || this.spaceKindLabel(server.space),
+            text: isPost ? body : `${this.messageSenderLabel(sender)}: ${body}`,
+        };
+    }
+
+    /** Пост одной строкой, без разметки: «# Релиз **важно**» → «Релиз важно». */
+    plainPostText(text) {
+        return String(text || '')
+            .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+            .replace(/^[#>\-*•]+\s*/gm, '')
+            .replace(/(\*\*|~~|`|(?<![\w])[*_]|[*_](?![\w]))/g, '');
+    }
+
+    /**
+     * Оболочки держат окно последних сообщений, а счётчик «N комментариев» и ветка считаются по
+     * всему каналу: под старыми постами комментариев не хватало. Догружаем историю, пока канал открыт.
+     */
+    async fillSpaceComments(server) {
+        if (!this.nativeSupports('olderHistory') || !server?.space?.commentChannelId) return;
+        const channelId = server.space.commentChannelId;
+        const key = `${server.id}:${channelId}`;
+        this._spaceFillKeys = this._spaceFillKeys || new Set();
+        if (this._spaceFillKeys.has(key)) return;
+        this._spaceFillKeys.add(key);
+        const target = { id: `channel:${key}`, fields: { serverId: server.id, channelId } };
+        const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+        const open = () => this.S.navMode === 'servers' && this.S.activeServer === server.id;
+        try {
+            for (let i = 0; i < 20 && this.isServerHistoryPending(key); i += 1) await wait(250);
+            for (let page = 0; page < 10 && open() && (this.S.serverChats?.[key] || []).length; page += 1) {
+                if (this._olderHistory?.get(target.id)?.exhausted) break;
+                this.requestOlderHistory(target);
+                for (let i = 0; i < 100 && this._olderHistory?.get(target.id)?.loading; i += 1) await wait(100);
+            }
+        } finally {
+            this._spaceFillKeys.delete(key);
+        }
+        if (open()) this.scheduleRenderMessages();
     }
 
     spaceCommentsOf(server, postId) {
@@ -264,7 +429,8 @@ ZaliMixin(ZaliInterface, class {
     spaceCommentsFooter(msg) {
         const server = this.spacePostFeedServer();
         const postId = String(msg?.id || '').trim();
-        if (!server?.space.commentChannelId || !postId) return '';
+        // Пост ещё отправляется — его id временный, и комментарий к нему потерялся бы.
+        if (!server?.space.commentChannelId || !postId || msg.status === 'sending' || msg.status === 'error') return '';
         const comments = this.spaceCommentsOf(server, postId);
         const count = comments.length;
         const senders = [...new Set(comments.map(c => String(c.sender || '').trim()).filter(Boolean))].slice(-3);
@@ -352,20 +518,30 @@ ZaliMixin(ZaliInterface, class {
             this.armSpaceThreadReply();
             this.scheduleRenderMessages();
         });
+        const key = `${info.server.id}:${info.space.commentChannelId}`;
+        if (!Number(this.S.channelUnread?.[key] || 0)) this.clearConversationNotifications?.(key);
+        void this.fillSpaceComments(info.server);
     }
 
     /**
      * Уведомление о комментарии ведёт в ветку поста, на который он ответил. Канал комментариев без
-     * выбранного поста редиректится в ленту постов — раньше уведомление вело туда и не показывало сам
-     * комментарий. Нет комментария в памяти (холодный старт) — остаёмся в ленте постов.
+     * выбранного поста редиректится в ленту постов. Уведомляет только ответ на комментарий, поэтому пост
+     * ищется по всей цепочке, а не по прямой цитате. На холодном старте история ещё в пути — ждём её,
+     * пока человек не ушёл из канала.
      */
-    openSpaceCommentFromNotification(server, messageId) {
-        const comments = this.S.serverChats?.[`${server.id}:${server.space.commentChannelId}`] || [];
-        const comment = messageId ? comments.find(msg => msg.id === messageId) : null;
-        const postId = comment ? this.normalizeReplyQuote(comment.reply)?.id : null;
-        this.setActiveServer(server.id);
-        this.setActiveChannel(server.space.postChannelId);
-        if (postId) this.openSpaceThread(postId);
+    async openSpaceCommentFromNotification(server, messageId) {
+        this.openSpace(server.id);
+        const key = `${server.id}:${server.space.commentChannelId}`;
+        for (let attempt = 0; attempt < 32; attempt += 1) {
+            const comment = messageId ? (this.S.serverChats?.[key] || []).find(msg => msg.id === messageId) : null;
+            const postId = comment ? this.spaceCommentPostId(server, comment) : '';
+            if (postId && this.findMessageById(postId)) {
+                this.openSpaceThread(postId);
+                return;
+            }
+            await new Promise(resolve => setTimeout(resolve, 250));
+            if (this.S.activeServer !== server.id || this.S.activeChannel !== server.space.postChannelId) return;
+        }
     }
 
     closeSpaceThread() {
@@ -445,6 +621,26 @@ ZaliMixin(ZaliInterface, class {
         this.renderComposerContext();
     }
 
+    /**
+     * Цитата для отправки из ветки: без неё комментарий не попал бы ни под один пост. Ответ на
+     * комментарий несёт и сам пост (`root`), и постоянный id, если тот к этому времени отправился.
+     * Вне ветки — null.
+     */
+    spaceThreadReplyQuote(draft) {
+        const thread = this.activeSpaceThread();
+        if (!thread) return null;
+        if (!draft || draft.id === thread.postId) return thread.quote;
+        const liveId = String(this.findMessageById(draft.id)?.msg.id || '').trim();
+        return { ...draft, id: liveId || draft.id, root: thread.postId };
+    }
+
+    composerSpacePlaceholder() {
+        const space = this.currentServer()?.space;
+        if (!space) return '';
+        if (this.activeSpaceThread()) return 'Комментарий...';
+        return space.kind === 'channel' ? 'Новый пост...' : '';
+    }
+
     /** Ветка открыта сейчас: комментарии именно этого поста. */
     activeSpaceThread() {
         const thread = this.S.spaceThread;
@@ -453,7 +649,7 @@ ZaliMixin(ZaliInterface, class {
         return thread;
     }
 
-    /** Группы и каналы пользователя — в порядке создания. */
+    /** Группы и каналы пользователя. */
     spaceServers() {
         return (this.S.servers || []).filter(server => server && server.space);
     }
@@ -506,41 +702,151 @@ ZaliMixin(ZaliInterface, class {
             if (post && !this._spacePreviewAsked.has(server.id)) {
                 this._spacePreviewAsked.add(server.id);
                 Promise.resolve(this.loadServerMessages(server.id, post, { silent: true }))
-                    .then(() => { if (this.S.navMode !== 'servers') this.renderContacts(); })
+                    .then(() => { if (this.uiNavMode() !== 'servers') this.renderContacts(); })
                     .catch(() => {});
             }
             return this.spaceSummary(server);
         }
-        const mine = last.sender === this.myName();
-        const who = mine ? 'Вы: ' : (server.space.kind === 'group' && last.sender ? `${last.sender}: ` : '');
         const summary = this.messageSummary(last);
-        // В строке канала — пост без разметки: «# Релиз **важно**» → «Релиз важно».
-        const plain = server.space.kind === 'channel'
-            ? String(summary).replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/^[#>\-*•]+\s*/gm, '').replace(/(\*\*|~~|`|(?<![\w])[*_]|[*_](?![\w]))/g, '')
-            : summary;
-        return who + plain;
+        // Пост выходит от имени канала — без «Вы:» и без разметки.
+        if (server.space.kind === 'channel') return this.plainPostText(summary);
+        const who = this.spaceSameUser(last.sender, this.myName()) ? 'Вы' : this.messageSenderLabel(last.sender);
+        return who ? `${who}: ${summary}` : summary;
     }
 
-    /** Строки групп и каналов для списка чатов; `query` — тот же поиск, что у диалогов. */
-    spaceRowsHTML(query = '', onlyUnread = false) {
+    /** Заглушены и посты (чат), и комментарии: выключатель у группы и канала один. */
+    isSpaceMuted(server) {
+        return this.isChannelMuted(server?.id, server?.space?.postChannelId);
+    }
+
+    toggleMuteSpace(serverId) {
+        const server = this.spaceServers().find(s => s.id === serverId);
+        if (!server) return;
+        const mute = !this.isSpaceMuted(server);
+        this.S.mutedChats = this.S.mutedChats || {};
+        for (const channelId of [server.space.postChannelId, server.space.commentChannelId].filter(Boolean)) {
+            if (mute) this.S.mutedChats[`${server.id}:${channelId}`] = true;
+            else delete this.S.mutedChats[`${server.id}:${channelId}`];
+        }
+        this.saveStoredMutedChats();
+        this.renderContacts();
+    }
+
+    /** Ключ закрепления: логином он быть не может — в логине нет двоеточия. */
+    spacePinKey(serverId) {
+        return `space:${serverId}`;
+    }
+
+    /**
+     * Строки групп и каналов для списка чатов; `query` — тот же поиск, что у диалогов. Порядок у них
+     * с диалогами общий (renderContacts): закреплённые, затем по последнему сообщению.
+     */
+    spaceRowItems(query = '', onlyUnread = false) {
         const activeId = this.inSpaceView() ? this.S.activeServer : '';
         const q = String(query || '').trim().toLowerCase();
+        const pins = this.pinnedChats();
         return this.spaceServers()
-            .filter(server => !q || String(server.name || '').toLowerCase().includes(q))
+            .filter(server => !q || String(server.name || '').toLowerCase().includes(q)
+                || String(server.space.handle || '').includes(q.replace(/^@/, '')))
             .filter(server => !onlyUnread || this.spaceUnread(server) > 0)
             .map(server => {
                 const unread = this.spaceUnread(server);
-                const badge = unread > 0 ? `<div class="badge">${unread > 99 ? '99+' : unread}</div>` : '';
+                const last = this.spaceLastMessage(server);
+                const pinnedAt = pins[this.spacePinKey(server.id)] || 0;
+                const name = String(server.name || '') || 'Без названия';
                 const isChannel = server.space.kind === 'channel';
-                return `<div class="contact space-row${server.id === activeId ? ' active' : ''}${unread > 0 ? ' has-unread' : ''}" data-space-id="${this.esc(server.id)}" data-space-kind="${this.esc(server.space.kind)}">
+                const time = last ? this.chatRowTimeLabel(last.timestamp) : '';
+                const html = () => `<div class="contact space-row${server.id === activeId ? ' active' : ''}${unread > 0 ? ' has-unread' : ''}${pinnedAt ? ' is-pinned' : ''}" data-space-id="${this.esc(server.id)}" data-space-kind="${this.esc(server.space.kind)}">
                     <div class="ava">${this.renderServerAvatarHTML(server, 'avatar-img')}</div>
                     <div class="contact-info">
-                        <div class="contact-name"><span class="space-kind-glyph" aria-hidden="true">${this.uiIcon(isChannel ? 'megaphone' : 'users')}</span>${this.esc(server.name || 'Без названия')}</div>
+                        <div class="contact-name"><span class="space-kind-glyph" aria-hidden="true">${this.uiIcon(isChannel ? 'megaphone' : 'users')}</span>${this.esc(name)}${pinnedAt ? this.contactPinBadgeHTML() : ''}</div>
                         <div class="contact-prev">${this.esc(this.spacePreview(server))}</div>
                     </div>
-                    <div class="contact-actions">${badge}</div>
+                    <div class="contact-actions">
+                        ${time ? `<span class="contact-time">${this.esc(time)}</span>` : ''}
+                        ${unread > 0 ? `<div class="badge">${unread > 99 ? '99+' : unread}</div>` : ''}
+                        ${this.isSpaceMuted(server) ? this.contactMuteIndicatorHTML() : ''}
+                        <button class="contact-more" type="button" data-space-more="${this.esc(server.id)}" title="Действия" aria-label="${this.esc(`Действия: ${name}`)}" aria-haspopup="menu">${this.uiIcon('more')}</button>
+                    </div>
                 </div>`;
+                return {
+                    name,
+                    pinnedAt,
+                    // Ещё без сообщений — по времени создания: новая группа не должна теряться внизу.
+                    lastMessageAt: this.messageTimestampValue(last?.timestamp) || this.messageTimestampValue(server.createdAt || server.created_at) || 0,
+                    html,
+                };
             });
+    }
+
+    /**
+     * Открытой группы или канала больше нет в списке: удалили, вышли или исключили. Возвращаемся в
+     * «Чаты» — раньше человека выбрасывало в первый попавшийся сервер на вкладке «Сервера».
+     */
+    leaveLostSpace(server) {
+        this.S.spaceThread = null;
+        this.setNavMode('dm');
+        if (this.isMobileLayout()) this.openChatView({ showList: true });
+        if (this._leavingSpaceId === server.id) return;
+        this.showToast?.({
+            title: String(server.name || this.spaceKindLabel(server.space)),
+            text: server.space.kind === 'channel' ? 'Канал больше недоступен' : 'Группа больше недоступна',
+            tone: 'warn',
+        });
+    }
+
+    /** Список серверов перечитан: закрыть окна пропавших групп и убрать счётчики пропавших серверов. */
+    dropLostServers() {
+        const known = new Set((this.S.servers || []).map(s => s.id));
+        for (const key of Object.keys(this.S.channelUnread || {})) {
+            if (!known.has(key.split(':')[0])) delete this.S.channelUnread[key];
+        }
+        const profileId = this.profileSideState?.().spaceId;
+        if (profileId && !known.has(profileId)) this.closeProfileSide();
+        const admin = this.S.spaceAdmin && this.spaceAdminServer();
+        if (this.S.spaceAdmin && (!admin || !this.canManageServer(admin))) this.closeSpaceAdmin();
+    }
+
+    /** Состав или роли изменились на глазах: перечитать участников в открытом профиле и окне управления. */
+    async refreshSpacePanels(serverId) {
+        const inProfile = () => this.profileSideState().open && this.profileSideState().spaceId === serverId;
+        const inAdmin = () => this.S.spaceAdmin?.serverId === serverId;
+        if (!inProfile() && !inAdmin()) return;
+        let members;
+        try {
+            members = await this.loadServerMembers(serverId);
+        } catch (e) {
+            return;
+        }
+        if (inProfile()) this.setProfileSideState({ members });
+        if (inAdmin() && JSON.stringify(this.S.spaceAdmin.members) !== JSON.stringify(members)) {
+            this.S.spaceAdmin.members = members;
+            this.renderSpaceAdmin();
+        }
+    }
+
+    /** Текст ошибки сервера: тело бывает и JSON ({"error": …}), и простой строкой. */
+    async responseErrorText(res, fallback) {
+        const raw = String(await res.text().catch(() => '') || '').trim();
+        if (!raw) return fallback;
+        try {
+            const parsed = JSON.parse(raw);
+            return String(parsed?.error || '') || fallback;
+        } catch (e) {
+            return raw;
+        }
+    }
+
+    /** Выйти из группы, канала или сервера (после подтверждения). */
+    async leaveServerMembership(server) {
+        this._leavingSpaceId = server.id;
+        try {
+            const res = await this.apiFetch(this.apiRoutes.servers.membership(server.id), { method: 'DELETE' });
+            if (!res.ok && res.status !== 204) throw new Error(await this.responseErrorText(res, 'Не удалось выйти'));
+            await this.loadServers({ silent: true });
+        } finally {
+            this._leavingSpaceId = '';
+        }
     }
 
     /** Открыть группу или канал: сервер с этим id, канал постов. */
@@ -559,6 +865,7 @@ ZaliMixin(ZaliInterface, class {
             Promise.resolve(this.loadServerMessages(server.id, comments, { silent: true }))
                 .then(() => { if (this.S.activeServer === server.id) this.scheduleRenderMessages(); })
                 .catch(() => {});
+            void this.fillSpaceComments(server);
         }
     }
 

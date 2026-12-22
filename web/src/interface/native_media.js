@@ -849,6 +849,7 @@ ZaliMixin(ZaliInterface, class {
             // Windows: частота микрофона и устройства вывода, признак Bluetooth Hands-Free (devices.rs).
             hfp: entry.info?.bluetoothHandsfree ? 1 : '',
             mixHz: entry.info?.mixHz || '',
+            instead: entry.info?.replacedBluetoothMic || '',
             renderDevice: entry.info?.renderDevice || '',
             renderHz: entry.info?.renderHz || '',
         });

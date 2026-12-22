@@ -331,6 +331,9 @@ impl PushNotification {
             ("channelId", field("channelId")),
             ("messageId", field("messageId")),
             ("sentAt", field("sentAt")),
+            // Группа или канал (spaces.rs): название и вид — см. `for_space`.
+            ("spaceTitle", field("spaceTitle")),
+            ("spaceKind", field("spaceKind")),
             ("silent", if self.silent { "1" } else { "" }.to_string()),
             (
                 "force",
@@ -371,6 +374,23 @@ impl PushNotification {
             silent: false,
             inline_archive: None,
         }
+    }
+
+    /// Сообщение группы или канала: заголовок — их название, а не «dev1 в канале».
+    /// `kind` — `group`, `post` (пост канала, автор не называется) или `comment`
+    /// (ответ на комментарий адресата).
+    pub(crate) fn for_space(mut self, title: &str, kind: &str, sender: &str) -> Self {
+        self.title = title.to_string();
+        self.body = match kind {
+            "post" => "Новый пост".to_string(),
+            "comment" => format!("{sender}: ответ на ваш комментарий"),
+            _ => format!("{sender}: новое сообщение"),
+        };
+        if let Some(data) = self.data.as_object_mut() {
+            data.insert("spaceTitle".to_string(), serde_json::Value::String(title.to_string()));
+            data.insert("spaceKind".to_string(), serde_json::Value::String(kind.to_string()));
+        }
+        self
     }
 }
 
@@ -1232,5 +1252,22 @@ mod tests {
         assert_eq!(channel.tag, "zali:s1:c1");
         assert_eq!(channel.title, "alice в канале");
         assert_eq!(channel.data["channelId"], "c1");
+    }
+
+    #[test]
+    fn a_push_from_a_group_or_channel_is_titled_with_its_name() {
+        let base = || PushNotification::channel_message("alice", "s1", "c1", "m2");
+        let group = base().for_space("Семья", "group", "alice");
+        assert_eq!((group.title.as_str(), group.body.as_str()), ("Семья", "alice: новое сообщение"));
+        assert_eq!(group.tag, "zali:s1:c1", "ключ переписки не меняется");
+        let native = group.native_data("bob");
+        assert_eq!(native["spaceTitle"], "Семья");
+        assert_eq!(native["spaceKind"], "group");
+
+        let post = PushNotification::channel_message("Новости", "s1", "c1", "m3").for_space("Новости", "post", "Новости");
+        assert_eq!((post.title.as_str(), post.body.as_str()), ("Новости", "Новый пост"));
+        let comment = base().for_space("Новости", "comment", "alice");
+        assert_eq!(comment.body, "alice: ответ на ваш комментарий");
+        assert_eq!(base().native_data("bob")["spaceTitle"], "", "обычный канал сервера — как раньше");
     }
 }

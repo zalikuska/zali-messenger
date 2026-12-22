@@ -19,6 +19,8 @@
 // Доводка ленты: чуть длиннее и мягче прежних 320 мс cubic-bezier(.2,.8,.2,1) —
 // у той 90% пути проходилось за первую треть, и смена раздела читалась рывком.
 const PAGER_SETTLE_MS = 340;
+/** Столько тишины (ни касаний, ни прокрутки) нужно, чтобы строить снимок списка другого режима. */
+const PAGER_QUIET_MS = 2500;
 const PAGER_EASING = 'cubic-bezier(.22,.72,.24,1)';
 
 ZaliMixin(ZaliInterface, class {
@@ -59,6 +61,12 @@ ZaliMixin(ZaliInterface, class {
         observer.observe(document.body, { attributes: true });
         observer.observe(document.documentElement, { attributes: true });
         state.observer = observer;
+        // Последнее касание или прокрутка — для warmMobilePagerCache: тяжёлые снимки только в тишине.
+        const touched = () => { state.inputAt = Date.now(); };
+        touched();
+        for (const type of ['pointerdown', 'touchmove', 'scroll']) {
+            window.addEventListener(type, touched, { capture: true, passive: true });
+        }
         // Прокрутка и размер окна в снимке зашиты (scrolls, раскладка).
         window.addEventListener('scroll', (e) => {
             // Прокрутка внутри самой ленты снимков (rAF после вставки) и наша же доводка
@@ -81,6 +89,7 @@ ZaliMixin(ZaliInterface, class {
     mobilePagerLiveScreen(section) {
         if (section === 'hub') return document.getElementById('viewHub');
         if (section === 'zalicoin') return document.getElementById('viewZaliCoin');
+        if (section === 'map') return document.getElementById('viewMap');
         if (section === 'chats' || section === 'servers') return document.querySelector('.sidebar');
         return null;
     }
@@ -88,25 +97,33 @@ ZaliMixin(ZaliInterface, class {
     /** Оба раздела — отдельные постоянные экраны (чаты↔сервера делят один список, им нужен снимок). */
     mobilePagerLivePair(from, target) {
         if (!this.isMobileLayout?.() || !document.body?.classList.contains('is-mobile-layout')) return false;
+        // «Готовые экраны» выключены (prefs.js) — неактивный экран гаснет сразу, уезжать должен его снимок.
+        if (document.body.dataset?.warmScreens === 'off') return false;
         const a = this.mobilePagerLiveScreen(from);
         const b = this.mobilePagerLiveScreen(target);
         return !!a && !!b && a !== b;
     }
 
-    // Припаркованный экран не должен читаться скринридером и ловить фокус: он на месте, но за краем.
+    // Припаркованный экран не должен читаться скринридером и держать фокус: он на месте, но за краем.
+    // aria-hidden, а не inert: inert наследуется, и каждое открытие Хаба/ZaliCoin пересчитывало
+    // стили всего экрана дважды — у уходящего и у приходящего — в первом кадре перехода.
     mobileParkedViewsInert() {
         const sync = () => {
-            for (const id of ['viewHub', 'viewZaliCoin']) {
+            for (const id of ['viewHub', 'viewZaliCoin', 'viewMap']) {
                 const v = document.getElementById(id);
                 if (!v) continue;
                 const parked = !v.classList.contains('active') && !v.classList.contains('is-under');
-                if (v.inert !== parked) v.inert = parked;
+                if (parked === (v.getAttribute('aria-hidden') === 'true')) continue;
+                if (parked) {
+                    v.setAttribute('aria-hidden', 'true');
+                    if (v.contains(document.activeElement)) document.activeElement.blur?.();
+                } else v.removeAttribute('aria-hidden');
             }
         };
         if (this._parkedInertObs) { sync(); return; }
         if (typeof MutationObserver !== 'function') return;
         this._parkedInertObs = new MutationObserver(sync);
-        for (const id of ['viewHub', 'viewZaliCoin']) {
+        for (const id of ['viewHub', 'viewZaliCoin', 'viewMap']) {
             const v = document.getElementById(id);
             if (v) this._parkedInertObs.observe(v, { attributes: true, attributeFilter: ['class'] });
         }
@@ -320,6 +337,11 @@ ZaliMixin(ZaliInterface, class {
 
     // Догоняет кеш в простое: по одному недостающему разделу за проход простоя, чтобы
     // уже первый жест показывал все разделы, а не названия.
+    //
+    // «Чаты»/«Сервера» снимаются перерисовкой списка туда и обратно — одна задача до 190 мс
+    // (профиль V2036, 2026-12-21). Таймаут простоя запускал её и под пальцем: внезапный фриз
+    // через пару секунд после запуска или касания. Поэтому такая работа ждёт настоящей тишины
+    // (PAGER_QUIET_MS без касаний и прокрутки), а таймаут её не форсирует.
     warmMobilePagerCache() {
         const state = this.mobilePagerState();
         if (state.warming) return;
@@ -328,6 +350,15 @@ ZaliMixin(ZaliInterface, class {
             if (state.active || !this.isMobileLayout?.() || this.mobilePagerOnChatScreen()) return;
             const missing = this.mobilePagerSections().filter((s) => !state.snaps[s]);
             if (!missing.length) return;
+            const quietFor = Date.now() - Number(state.inputAt || 0);
+            if (quietFor < PAGER_QUIET_MS || deadline?.didTimeout) {
+                state.warming = true;
+                setTimeout(() => {
+                    if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(step);
+                    else step(null);
+                }, Math.max(500, PAGER_QUIET_MS - quietFor));
+                return;
+            }
             if (deadline && !deadline.didTimeout && deadline.timeRemaining() < 10) {
                 state.warming = true;
                 window.requestIdleCallback(step, { timeout: 4000 });
@@ -398,7 +429,8 @@ ZaliMixin(ZaliInterface, class {
 
         const pages = sections.map((section) => {
             let snap = section === current ? fresh : state.snaps[section];
-            if (!snap) {
+            // Список другого режима под пальцем не строим (до 190 мс) — покажем страницу с названием.
+            if (!snap && section !== 'chats' && section !== 'servers') {
                 snap = this.mobilePagerBuild(section);
                 if (snap) state.snaps[section] = snap;
             }
@@ -652,6 +684,15 @@ ZaliMixin(ZaliInterface, class {
             });
         } catch (e) { /* без rAF — снимок сверху */ }
         return { overlay, track };
+    }
+
+    /**
+     * Работа, которая не нужна первому кадру нового экрана (движок карты, виджеты, догонка истории), —
+     * после перехода, а не в обработчике касания и не посреди анимации. На компьютере — сразу.
+     */
+    afterMobileTransition(fn) {
+        if (!this.isMobileLayout?.()) { fn(); return; }
+        setTimeout(fn, PAGER_SETTLE_MS + 40);
     }
 
     /** Контейнер настоящего экрана раздела, который въезжает при касании. */

@@ -81,6 +81,9 @@
     "web/src/interface/zalicoin.js|data-zc-pct|pct.toFixed(2)",
     "web/src/interface/zalicoin.js|data-zc-value|seg.value",
     "web/src/interface/zalicoin.js|style|seg.color",
-    "web/src/interface/server_modal.js|style|bannerStyle"
+    "web/src/interface/server_modal.js|style|bannerStyle",
+    "web/src/interface/attachments.js|style|t.ratio.toFixed(4)",
+    "web/src/interface/attachments.js|style|w",
+    "web/src/interface/attachments.js|style|h"
   ]
 }

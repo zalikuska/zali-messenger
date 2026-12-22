@@ -185,6 +185,12 @@ object MessageNotifier {
         }
     }
 
+    /** Пост канала одной строкой, без разметки — как `plainPostText` в вебе. */
+    fun plainPost(text: String): String = text
+        .replace(Regex("\\[([^\\]]+)\\]\\([^)]*\\)"), "$1")
+        .replace(Regex("(?m)^[#>\\-*•]+\\s*"), "")
+        .replace(Regex("\\*\\*|~~|`"), "")
+
     /** Текст, затем вложения, затем общее — как `notificationBodyFor` в вебе и Windows. */
     fun bodyFor(text: String, attachmentCount: Int): String {
         var trimmed = text.trim()
@@ -221,6 +227,8 @@ object MessageNotifier {
         // ждём (до 4 с), иначе уведомление ушло бы без неё и поток бы убили до дозагрузки.
         // Живая доставка идёт с потока моста — там сеть не ждём, а аватарку дорисовываем.
         waitForAvatar: Boolean = false,
+        // Группа или канал: заголовок — их название, автор уже в тексте (spaces.js, push.rs).
+        title: String = "",
     ) {
         if (!canNotify(context)) return
         val appContext = context.applicationContext
@@ -237,13 +245,15 @@ object MessageNotifier {
         val ids = if (messageId.isBlank() || already) priorIds
             else (priorIds + messageId).takeLast(MAX_BUNDLED_IDS)
 
-        var avatar = if (sender.isEmpty()) null else NotificationAvatar.cached(appContext, sender)
-        if (sender.isNotEmpty() && avatar == null && waitForAvatar) {
-            avatar = NotificationAvatar.fetch(appContext, sender)
+        // Пост выходит от имени канала: человека с таким логином нет, аватарку не ищем.
+        val person = if (title.isNotEmpty() && (sender.startsWith("@") || sender == title)) "" else sender
+        var avatar = if (person.isEmpty()) null else NotificationAvatar.cached(appContext, person)
+        if (person.isNotEmpty() && avatar == null && waitForAvatar) {
+            avatar = NotificationAvatar.fetch(appContext, person)
         }
-        post(appContext, id, conversation, sender, text, attachmentCount, serverId, channelId, silent, true, avatar, count, ids)
+        post(appContext, id, conversation, sender, text, attachmentCount, serverId, channelId, silent, true, avatar, count, ids, title)
 
-        if (sender.isEmpty()) return
+        if (person.isEmpty()) return
         if (avatar != null && !NotificationAvatar.isStale(appContext, sender)) return
         // Нет аватарки или она устарела: скачиваем в фоне. Если картинки не было совсем —
         // перерисовываем то же уведомление (тот же id, без повторного звука). Перерисовка
@@ -255,7 +265,7 @@ object MessageNotifier {
             if (bundledIds(now).lastOrNull() != messageId) return@refreshAsync
             post(
                 appContext, id, conversation, sender, text, attachmentCount, serverId, channelId,
-                silent, false, fresh, now.getInt(EXTRA_COUNT, count), bundledIds(now),
+                silent, false, fresh, now.getInt(EXTRA_COUNT, count), bundledIds(now), title,
             )
         }
     }
@@ -275,9 +285,10 @@ object MessageNotifier {
         avatar: android.graphics.Bitmap?,
         count: Int,
         ids: List<String>,
+        spaceTitle: String,
     ) {
         // Заголовок — только отправитель: пометка «в канале» была неясна пользователю.
-        val title = sender.ifEmpty { "Zali Messenger" }
+        val title = spaceTitle.ifEmpty { sender.ifEmpty { "Zali Messenger" } }
         // Нажатие ведёт в переписку уведомления (MainActivity.consumeNotificationIntent).
         val intent = Intent(appContext, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -295,7 +306,7 @@ object MessageNotifier {
             // Фото отправителя; нет его — буква на лайме, как заглушка в приложении.
             .apply {
                 if (sender.isNotEmpty()) {
-                    setLargeIcon(NotificationAvatar.withLogo(appContext, avatar ?: NotificationAvatar.letter(sender)))
+                    setLargeIcon(NotificationAvatar.withLogo(appContext, avatar ?: NotificationAvatar.letter(if (sender.startsWith("@")) title else sender)))
                 }
             }
             .setContentTitle(title)

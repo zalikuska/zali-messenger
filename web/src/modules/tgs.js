@@ -392,7 +392,7 @@
                     animation.pause();
                 }
             });
-        }, { rootMargin: '200px' });
+        }, { rootMargin: '200px 0px' }); // по горизонтали запаса нет: чат за правым краем телефона — не «рядом»
         return observer;
     }
 

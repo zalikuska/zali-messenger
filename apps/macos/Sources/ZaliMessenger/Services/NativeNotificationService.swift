@@ -15,6 +15,7 @@ final class NativeNotificationService {
         let silent: Bool
         let conversation: String?
         let unreadCount: Int
+        let title: String?
     }
 
     private var authorizationKnown = false
@@ -49,7 +50,8 @@ final class NativeNotificationService {
     /// `conversation` — ключ переписки (`dm:<собеседник>` / `<сервер>:<канал>`), `unreadCount` —
     /// сколько непрочитанного в ней накопилось. Одно уведомление на переписку: каждое новое
     /// сообщение заменяет предыдущее, а не стоит отдельной строкой в центре уведомлений.
-    func showMessageNotification(sender: String, text: String, attachmentCount: Int, serverId: String?, channelId: String?, silent: Bool = false, conversation: String? = nil, unreadCount: Int = 1) {
+    /// `title` — готовый заголовок от веба: у групп и каналов это их название (spaces.js).
+    func showMessageNotification(sender: String, text: String, attachmentCount: Int, serverId: String?, channelId: String?, silent: Bool = false, conversation: String? = nil, unreadCount: Int = 1, title: String? = nil) {
         refreshAuthorizationStatusIfNeeded()
         if !authorizationKnown {
             pendingNotifications.append(PendingNotification(
@@ -60,7 +62,8 @@ final class NativeNotificationService {
                 channelId: channelId,
                 silent: silent,
                 conversation: conversation,
-                unreadCount: unreadCount
+                unreadCount: unreadCount,
+                title: title
             ))
             requestAuthorization()
             return
@@ -78,7 +81,8 @@ final class NativeNotificationService {
             channelId: channelId,
             silent: silent,
             conversation: conversation,
-            unreadCount: unreadCount
+            unreadCount: unreadCount,
+            title: title
         )
     }
 
@@ -95,12 +99,13 @@ final class NativeNotificationService {
                 channelId: notification.channelId,
                 silent: notification.silent,
                 conversation: notification.conversation,
-                unreadCount: notification.unreadCount
+                unreadCount: notification.unreadCount,
+                title: notification.title
             )
         }
     }
 
-    private func deliverMessageNotification(sender: String, text: String, attachmentCount: Int, serverId: String?, channelId: String?, silent: Bool, conversation: String?, unreadCount: Int) {
+    private func deliverMessageNotification(sender: String, text: String, attachmentCount: Int, serverId: String?, channelId: String?, silent: Bool, conversation: String?, unreadCount: Int, title: String?) {
         let cleanSender = sender.trimmingCharacters(in: .whitespacesAndNewlines)
         let titleSender = cleanSender.isEmpty ? "Zali Messenger" : cleanSender
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -126,7 +131,11 @@ final class NativeNotificationService {
         }
 
         let content = UNMutableNotificationContent()
-        content.title = serverId == nil && channelId == nil ? titleSender : "\(titleSender) в канале"
+        if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            content.title = title
+        } else {
+            content.title = serverId == nil && channelId == nil ? titleSender : "\(titleSender) в канале"
+        }
         content.body = body
         if unreadCount > 1 {
             content.subtitle = "Новых сообщений: \(unreadCount)"

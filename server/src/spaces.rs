@@ -49,6 +49,8 @@ pub(crate) async fn init_tables(pool: &SqlitePool) {
             created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
         )",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_spaces_handle ON spaces(handle) WHERE handle IS NOT NULL",
+        // До 2026-12-22 удаление группы оставляло её запись, и адрес был занят навсегда.
+        "DELETE FROM spaces WHERE server_id NOT IN (SELECT id FROM servers)",
     ];
     for sql in statements {
         sqlx::query(sql).execute(pool).await.expect("Ошибка создания таблицы spaces");

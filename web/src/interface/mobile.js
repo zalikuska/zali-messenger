@@ -108,8 +108,9 @@ ZaliMixin(ZaliInterface, class {
         };
         chatEl.addEventListener('transitionend', onEnd);
         // Fallback in case the transform didn't actually change (transitionend
-        // never fires) or something else interrupts the transition.
-        setTimeout(finish, 340);
+        // never fires) or something else interrupts the transition. Longer than the slide itself:
+        // it may start a few frames late, waiting for the feed to be drawn (setMobileNavProgress).
+        setTimeout(finish, 620);
     }
 
     // Drives the mobile list<->chat push navigation. p=0 shows the fullscreen
@@ -146,13 +147,27 @@ ZaliMixin(ZaliInterface, class {
             if (chatView?.classList.contains('active')) this.motionBlurAnimate?.(chatView, { duration: 240, peak: 0.8 });
             body.classList.add('mobile-nav-animating');
             clearTimeout(this._mobileNavAnimTimer);
-            this._mobileNavAnimTimer = setTimeout(() => {
-                body.classList.remove('mobile-nav-animating');
-            }, 300);
         }
         const vc = document.getElementById('viewChat');
-        if (vc) vc.style.transform = `translateX(${((1 - clamped) * 100).toFixed(4)}%)`;
-        this.applyMobileDockTransform(clamped);
+        const place = () => {
+            if (animate && moved) {
+                this._mobileNavAnimTimer = setTimeout(() => body.classList.remove('mobile-nav-animating'), 300);
+            }
+            if (vc) vc.style.transform = `translateX(${((1 - clamped) * 100).toFixed(4)}%)`;
+            this.applyMobileDockTransform(clamped);
+        };
+        const hold = this._mobileNavHold = (this._mobileNavHold || 0) + 1;
+        // Лента открываемого чата ещё не нарисована (scheduleRenderMessages): сначала она, за краем экрана,
+        // потом въезд. Вместе они попадали в один кадр, и GPU рисовал чат уже во время движения — 2–4 кадра
+        // терялись в самом его начале (V2036, 2026-12-22).
+        if (animate && moved && clamped === 1 && this.messageRenderRaf && this.isMobileLayout()) {
+            let left = 2;
+            const step = () => {
+                if (hold !== this._mobileNavHold) return;
+                if (left > 0) { left -= 1; requestAnimationFrame(step); } else place();
+            };
+            requestAnimationFrame(step);
+        } else place();
         this.notifyNativeMobileNav(clamped, animate);
     }
 
@@ -1116,6 +1131,8 @@ ZaliMixin(ZaliInterface, class {
         // 4. Открытый чат → список диалогов.
         if (!document.body?.classList.contains('mobile-sidebar-open')
             && this.currentMobileNavProgress() >= 0.5) {
+            // Ветка комментариев — шаг внутри канала: сначала к постам.
+            if (this.activeSpaceThread?.()) { this.closeSpaceThread(); return true; }
             this.openChatView({ showList: true });
             return true;
         }
@@ -1201,6 +1218,10 @@ ZaliMixin(ZaliInterface, class {
                     const sid = row.getAttribute('data-server-id');
                     const cid = row.getAttribute('data-channel-id');
                     if (sid && cid) this.toggleMuteChannel(sid, cid);
+                    return;
+                }
+                if (row.dataset.spaceId) {
+                    this.openServerRailContextMenu(row.dataset.spaceId, x, y);
                     return;
                 }
                 if (!row.dataset.name) return;
@@ -1496,7 +1517,7 @@ ZaliMixin(ZaliInterface, class {
         this.closeMobileSidebar({ parkNow: true });
         this.stopHubEditing();
         this.renderHub();
-        void this.refreshHubWidgets({ force: true });
+        this.afterMobileTransition(() => { if (this.isHubViewActive()) void this.refreshHubWidgets({ force: true }); });
         this.renderHubSegmentNav();
         this.syncMobileChrome();
         // Whether the call strip shows depends on which tab is on screen.

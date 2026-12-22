@@ -94,6 +94,8 @@ pub fn run(ctx: StartContext) {
         });
     }
 
+    // Человек сам выбрал микрофон Bluetooth-гарнитуры (prefs.js, bluetoothMic).
+    let allow_bluetooth = ctx.options["allowBluetoothMic"].as_bool().unwrap_or(false);
     let mut announced = false;
     let mut raw: Vec<f32> = Vec::with_capacity(4800);
     let mut processed: Vec<f32> = Vec::with_capacity(4800);
@@ -107,13 +109,15 @@ pub fn run(ctx: StartContext) {
     let mut zero_warned = false;
 
     'device: while !ctx.stopped() {
-        let opened = super::devices::capture_device(&ctx.device_id).and_then(|device| {
+        let opened = super::devices::capture_device(&ctx.device_id, allow_bluetooth).and_then(|choice| {
+            let device = choice.device;
             let capture = WasapiCapture::open_endpoint(&device, 1, false)?;
             capture.start()?;
             tracing::info!("[ZALI][WIN] media mic opened raw={}", capture.raw);
             let info = json!({
                 "bluetoothHandsfree": super::devices::is_bluetooth_handsfree(&device),
                 "mixHz": super::devices::endpoint_mix_hz(&device),
+                "replacedBluetoothMic": choice.replaced,
             });
             Ok((capture, super::devices::friendly_name(&device), super::devices::device_id(&device), info))
         });
@@ -142,6 +146,7 @@ pub fn run(ctx: StartContext) {
                 "codec": "pcm-f32", "label": label, "deviceId": device_id,
                 "bluetoothHandsfree": device_info["bluetoothHandsfree"],
                 "mixHz": device_info["mixHz"],
+                "replacedBluetoothMic": device_info["replacedBluetoothMic"],
                 "renderDevice": render_name, "renderHz": render_hz,
             }));
             announced = true;

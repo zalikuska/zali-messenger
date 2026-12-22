@@ -132,16 +132,46 @@ ZaliMixin(ZaliInterface, class {
     async tryNativeMicStream(deviceId = this.audioPrefs?.micDeviceId || '') {
         if (!this.nativeCaptureAvailable?.('mic')) return null;
         try {
-            return await this.openNativeMediaStream({
+            const stream = await this.openNativeMediaStream({
                 kind: 'mic',
                 deviceId,
                 defaultIfUnknown: true,
-                options: { processing: this.voiceFlags(), tuning: this.voiceTuning() },
+                options: {
+                    processing: this.voiceFlags(),
+                    tuning: this.voiceTuning(),
+                    // Только Windows (devices.rs: capture_device), остальные ключ не читают.
+                    ...(this.audioPrefs?.bluetoothMic ? { allowBluetoothMic: true } : {}),
+                },
             });
+            this.noteBluetoothMic(stream?.__zaliNativeInfo);
+            return stream;
         } catch (error) {
             this.voiceDiag('native-mic-fallback', { error: error?.message || String(error), code: error?.code || '' }, 'WARN');
             return null;
         }
+    }
+
+    // Windows, Bluetooth-гарнитура: пока открыт её микрофон, весь звук в наушниках — телефонный
+    // (8–16 кГц моно), это ограничение самого Bluetooth. Оболочка берёт другой микрофон, а здесь
+    // говорим об этом человеку: один раз на устройство за запуск.
+    noteBluetoothMic(info) {
+        if (!info) return;
+        const replaced = String(info.replacedBluetoothMic || '');
+        const own = info.bluetoothHandsfree && !this.audioPrefs?.bluetoothMic ? String(info.label || '') : '';
+        if (!replaced && !own) return;
+        if (replaced && this.audioPrefs?.micDeviceId) {
+            // Гарнитура была выбрана до появления замены. Сбрасываем на «по умолчанию»: так в
+            // настройках видно правду, а повторный выбор гарнитуры уже осознанный.
+            this.audioPrefs.micDeviceId = '';
+            this.saveAudioPrefs?.();
+            this.refreshAudioDeviceOptions?.();
+        }
+        const key = `${replaced}|${own}`;
+        if (this._bluetoothMicNoted === key) return;
+        this._bluetoothMicNoted = key;
+        this.showToast?.(replaced
+            ? { title: `Говорите в «${info.label}»`, text: 'Микрофон наушников включил бы в них телефонный звук. Сменить: Настройки → Звук и звонки.', timeoutMs: 9000 }
+            : { title: 'Звук в наушниках хуже из-за их микрофона', text: 'Подключите другой микрофон и выберите его: Настройки → Звук и звонки.', tone: 'warn', timeoutMs: 9000 });
     }
 
     // Видеодорожка камеры: из оболочки, при отказе — getUserMedia. deviceId === null —

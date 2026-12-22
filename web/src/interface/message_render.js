@@ -331,7 +331,7 @@ ZaliMixin(ZaliInterface, class {
             };
 
             const ensurePlaying = () => {
-                if (video.dataset.userPaused === '1') return;
+                if (video.dataset.userPaused === '1' || video.dataset.offscreen === '1') return;
                 if (video.paused) {
                     video.play?.().catch(() => {});
                 }
@@ -351,6 +351,7 @@ ZaliMixin(ZaliInterface, class {
                 const observer = new IntersectionObserver((entries) => {
                     const entry = entries[0];
                     if (!entry) return;
+                    video.dataset.offscreen = entry.isIntersecting ? '0' : '1';
                     if (video.dataset.userPaused === '1') return;
                     if (entry.isIntersecting) {
                         ensurePlaying();
@@ -363,8 +364,12 @@ ZaliMixin(ZaliInterface, class {
                     // stickers already do exactly this (modules/tgs.js); a
                     // paused element keeps its current frame, so nothing about
                     // the picture changes, only the work behind it.
-                    if (!video.paused) video.pause?.();
-                }, { root: null, threshold: 0.15, rootMargin: '160px' });
+                    // Звать и на ещё не начавшемся: наблюдатель срабатывает раньше, чем ролик загрузится, и
+                    // без этого autoplay запускал его за экраном навсегда — пять гифок в спрятанном чате
+                    // держали ~50% ядра и декодер в простое (V2036, 2026-12-22). pause() снимает и autoplay.
+                    video.pause?.();
+                    // Запас — только по вертикали: чат, стоящий за правым краем телефона, — не «рядом».
+                }, { root: null, threshold: 0.15, rootMargin: '160px 0px' });
                 observer.observe(video);
                 video.dataset.gifObserver = '1';
                 return;
@@ -511,6 +516,11 @@ ZaliMixin(ZaliInterface, class {
     messageSenderLabel(username) {
         const name = String(username || '').trim();
         if (!name) return '';
+        // Автор поста — сам канал: служебную подпись «@channel» человеку не показываем (spaces.js).
+        if (name === ZaliInterface.SPACE_ANON_SENDER) {
+            const server = this.currentServer?.();
+            return (server?.space?.kind === 'channel' && String(server.name || '').trim()) || 'Канал';
+        }
         const mapped = this._senderDisplayNames?.get(name.toLowerCase());
         return this.localNickname(name) || mapped || name;
     }
@@ -540,7 +550,7 @@ ZaliMixin(ZaliInterface, class {
 
     /** Аватарка слева от сообщения; в постах канала — аватарка канала, а не автора (spaces.js). */
     messageAvatarBlock(msg) {
-        const anon = this.spacePostFeedServer?.();
+        const anon = this.messageSpaceChannel?.(msg);
         if (anon) return `<div class="msg-ava" data-space-profile="${this.esc(anon.id)}" role="button">${this.renderServerAvatarHTML(anon, 'avatar-img')}</div>`;
         return `<div class="msg-ava"${this.profileOpenAttrs(msg.sender)}>${this.renderAvatarHTML(msg.sender, 'avatar-img', msg.sender)}</div>`;
     }
@@ -548,7 +558,7 @@ ZaliMixin(ZaliInterface, class {
     renderMessageSenderLabel(msg) {
         const sender = String(msg?.sender || '').trim();
         if (!sender) return '';
-        const anon = this.spacePostFeedServer?.();
+        const anon = this.messageSpaceChannel?.(msg);
         if (anon) return `<button type="button" class="msg-sender" data-space-profile="${this.esc(anon.id)}">${this.esc(anon.name || 'Канал')}</button>`;
         const label = this.messageSenderLabel(sender);
         const title = label === sender ? `Профиль: ${sender}` : `${label} (@${sender})`;
@@ -571,7 +581,7 @@ ZaliMixin(ZaliInterface, class {
 
         if (!isOnlyUrl || previewBlocks.length === 0 || (msg.text || '').trim() !== urls[0]) {
             if (msg.text) {
-                bodyParts.push(`<div class="msg-text">${this.renderMessageText(msg.text)}</div>`);
+                bodyParts.push(`<div class="msg-text">${this.renderMessageText(msg.text, msg)}</div>`);
             }
         }
 
@@ -1140,7 +1150,7 @@ ZaliMixin(ZaliInterface, class {
         return true;
     }
 
-    finalizePendingMessage(clientId, messageId, { render = true, timestamp = '' } = {}) {
+    finalizePendingMessage(clientId, messageId, { render = true, timestamp = '', peerHint = '' } = {}) {
         const pendingId = String(clientId || '').trim();
         if (!pendingId) return false;
         const serverId = String(messageId || '').trim();
@@ -1195,10 +1205,16 @@ ZaliMixin(ZaliInterface, class {
             if (serverId) msg.id = serverId;
             return !!was;
         };
-        for (const peer of Object.keys(this.S.chats)) {
+        let foundIn = null;
+        // Сначала — переписка, к которой запись относится: история зовёт это на каждую свою
+        // строку, и поиск по всем чатам подряд стоил строк×сообщений (54 мс на пачку, V2036).
+        const peers = Object.keys(this.S.chats);
+        if (peerHint && this.S.chats[peerHint]) peers.unshift(peerHint);
+        for (const peer of peers) {
             const msgs = this.S.chats[peer];
             for (let i = msgs.length - 1; i >= 0; i--) {
                 if (String(msgs[i].clientId || '').trim() === pendingId) {
+                    foundIn = msgs;
                     changed = mark(msgs[i]);
                     if (adoptServerTime(msgs, i)) changed = true;
                     updated = true;
@@ -1212,6 +1228,7 @@ ZaliMixin(ZaliInterface, class {
                 const msgs = this.S.serverChats[key];
                 for (let i = msgs.length - 1; i >= 0; i--) {
                     if (String(msgs[i].clientId || '').trim() === pendingId) {
+                        foundIn = msgs;
                         changed = mark(msgs[i]);
                         if (adoptServerTime(msgs, i)) changed = true;
                         updated = true;
@@ -1235,11 +1252,9 @@ ZaliMixin(ZaliInterface, class {
                 }
                 return removed;
             };
-            const stores = [...Object.values(this.S.chats || {}), ...Object.values(this.S.serverChats || {})];
-            for (const msgs of stores) {
-                const keep = msgs.find(m => String(m.clientId || '').trim() === pendingId);
-                if (keep && dropTwin(msgs, keep)) changed = true;
-            }
+            // Дубль ложится в ту же переписку, где найдена запись, — остальные не обходим.
+            const keep = foundIn.find(m => String(m.clientId || '').trim() === pendingId);
+            if (keep && dropTwin(foundIn, keep)) changed = true;
         }
         this._finalizeChanged = updated && changed;
         if (updated && changed && render) {

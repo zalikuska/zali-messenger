@@ -8,11 +8,8 @@ ZaliMixin(ZaliInterface, class {
         if (this.S.navMode === 'servers') {
             const key = this.currentServerChatKey();
             const thread = this.activeSpaceThread?.();
-            const list = this.S.serverChats[key] || [];
-            // Ветка комментариев под постом: только ответы на этот пост (spaces.js).
-            return this.withoutBlockedMessages(thread
-                ? list.filter(msg => this.normalizeReplyQuote(msg.reply)?.id === thread.postId)
-                : list);
+            // Ветка: пост и все комментарии под ним, включая ответы на комментарии (spaces.js).
+            return this.withoutBlockedMessages(thread ? this.spaceThreadMessages(thread) : (this.S.serverChats[key] || []));
         }
         return this.withoutBlockedMessages(this.S.chats[this.S.current] || []);
     }
@@ -210,10 +207,16 @@ ZaliMixin(ZaliInterface, class {
             this.messageRenderTimer = 0;
             this._renderMessagesNow();
         };
-        this.messageRenderRaf = requestAnimationFrame(run);
-        if (typeof document === 'undefined' || !document.hidden) {
-            this.messageRenderTimer = setTimeout(run, 50);
-        }
+        // −1 — «запланировано»: сам кадр заказывается вне контекста клика/клавиши (outsideInteraction),
+        // иначе отправка сообщения перепроверяла бы отрисовку всего документа.
+        this.messageRenderRaf = -1;
+        this.outsideInteraction(() => {
+            if (this.messageRenderRaf !== -1) return;
+            this.messageRenderRaf = requestAnimationFrame(run);
+            if (typeof document === 'undefined' || !document.hidden) {
+                this.messageRenderTimer = setTimeout(run, 50);
+            }
+        });
     }
 
     // Окно урезано (computeMessageWindow, открытие внизу): каждый кадр добавляет к нему
@@ -222,7 +225,7 @@ ZaliMixin(ZaliInterface, class {
         if (this._windowGrowRaf) return;
         this._windowGrowRaf = requestAnimationFrame(() => {
             this._windowGrowRaf = 0;
-            const now = this.S.navMode === 'servers' ? this.currentServerChatKey() : String(this.S.current || '').trim();
+            const now = this.messageViewKey();
             if (now !== conversationKey) {
                 this._windowCap = 0;
                 return;
@@ -318,7 +321,13 @@ ZaliMixin(ZaliInterface, class {
         this._messagesRenderDeferred = false;
         this.hideReactionMenu();
         const isServers = this.S.navMode === 'servers';
-        const conversationKey = isServers ? this.currentServerChatKey() : String(this.S.current || '').trim();
+        // Вид ленты для стилей (имя над пузырём в личке спрятано). Пишется вместе с отрисовкой: спрятанная
+        // за край лента не меняется от одного касания вкладки.
+        // Группа и ветка комментариев живут во вкладке «Чаты», но людей в них много — имена нужны; у ленты
+        // постов автор один, сам канал (spaces.js).
+        const viewKind = !isServers ? 'dm' : (this.spacePostFeedServer?.() ? 'posts' : 'servers');
+        if (box.dataset && box.dataset.view !== viewKind) box.dataset.view = viewKind;
+        const conversationKey = this.messageViewKey();
         const previousConversationKey = this.lastRenderedConversationKey || '';
         const conversationChanged = previousConversationKey !== conversationKey;
         const previousScrollTop = box.scrollTop;
@@ -388,7 +397,7 @@ ZaliMixin(ZaliInterface, class {
         if (msgs.length === 0 && !this.S.loading) {
             this._lastMessagesHTML = null;
             this.lastRenderedConversationKey = conversationKey;
-            if (isServers && channel && this.isServerHistoryPending(conversationKey)) {
+            if (isServers && channel && this.isServerHistoryPending(this.currentServerChatKey())) {
                 // История ещё в пути — не обещать «Нет сообщений» (см.
                 // markServerHistoryPending): спокойная пустая лента без анимации.
                 this.setMessagesPlaceholder(box, '<div class="msgs-pending" aria-busy="true" aria-label="Загрузка сообщений"></div>');
@@ -414,8 +423,8 @@ ZaliMixin(ZaliInterface, class {
                     ${hasServers ? '' : this.emptyActionsHTML('servers')}
                 </div>`
                     : `<div class="empty-state">
-                    <div class="empty-ttl">${this.activeSpaceThread?.() ? 'Комментариев пока нет' : 'Нет сообщений в канале'}</div>
-                    <div class="empty-sub">${this.activeSpaceThread?.() ? 'Напишите первый' : `#${this.esc(channel.name)}`}</div>
+                    <div class="empty-ttl">${server?.space ? this.esc(this.spaceEmptyText(server)[0]) : 'Нет сообщений в канале'}</div>
+                    <div class="empty-sub">${server?.space ? this.esc(this.spaceEmptyText(server)[1]) : `#${this.esc(channel.name)}`}</div>
                 </div>`);
                 return;
             }
@@ -477,10 +486,12 @@ ZaliMixin(ZaliInterface, class {
         const items = renderedMsgs.map(toItem);
         const groupItems = [...(prevCtx ? [prevCtx] : []), ...items, ...(nextCtx ? [nextCtx] : [])];
 
+        // Пост в группу с комментариями не склеивается: его автор — канал, даже если это я.
+        const groupSender = (msg) => (this.messageSpaceChannel?.(msg) ? ZaliInterface.SPACE_ANON_SENDER : String(msg?.sender || '').trim());
         let activeGroup = null;
         groupItems.forEach((item) => {
             const isGroupable = !this.detectSystemNotice(item.msg?.text) && !this.parseCoinCard(item.msg?.text) && !!item.ts && !!item.dayKey && !!String(item.msg?.sender || '').trim();
-            const sameSender = !!(activeGroup && activeGroup.sender === item.msg.sender);
+            const sameSender = !!(activeGroup && activeGroup.sender === groupSender(item.msg));
             const sameDay = !!(activeGroup && activeGroup.dayKey === item.dayKey);
             const withinWindow = !!(activeGroup && item.ts && activeGroup.lastTs && (item.ts - activeGroup.lastTs) <= GROUP_WINDOW_MS);
             // Реакции под сообщением разрывают группу: следующее сообщение начинает новую
@@ -502,7 +513,7 @@ ZaliMixin(ZaliInterface, class {
             item.groupPos = 'single';
             if (isGroupable) {
                 activeGroup = {
-                    sender: String(item.msg.sender || '').trim(),
+                    sender: groupSender(item.msg),
                     dayKey: item.dayKey,
                     lastTs: item.ts,
                     items: [item],
@@ -516,8 +527,11 @@ ZaliMixin(ZaliInterface, class {
         // высота уже входит в верхнюю заглушку (он часть строки перед ней). Появится,
         // как только окно доедет до предыдущего сообщения.
         let lastDate = winStart > 0 && renderedMsgs.length ? this.fmtDate(renderedMsgs[0].timestamp) : null;
-        items.forEach(item => {
+        const threadPostId = this.activeSpaceThread?.()?.postId || '';
+        const threadSeparator = () => rows.push(this.spaceThreadSeparatorHTML(msgs.length - 1));
+        items.forEach((item, itemIndex) => {
             const msg = item.msg;
+            if (threadPostId && itemIndex > 0 && String(items[itemIndex - 1].msg.id || '') === threadPostId) threadSeparator();
             const isOut = this.isOutgoingMessage(msg);
             const isCall = msg.kind === 'call';
             const coinCard = !isCall ? this.parseCoinCard(msg.text) : null;
@@ -537,7 +551,7 @@ ZaliMixin(ZaliInterface, class {
             const inlineTimeLabel = this.messageInlineTimeLabel(msg);
             // Посты канала выходят от имени канала: у всех они «чужие» — одного цвета и с аватаркой канала,
             // а не лаймовые у того администратора, который их написал (spaces.js).
-            const channelFeed = !!this.spacePostFeedServer?.();
+            const channelFeed = !!this.messageSpaceChannel?.(msg);
             const dir = (isOut && !channelFeed) ? 'out' : 'in';
             // «Все сообщения с одной стороны» (prefs.js, msgOneSide): свои встают в колонку
             // чужих, поэтому им тоже нужен аватар — иначе слева не оказывается «моего кружка».
@@ -627,7 +641,7 @@ ZaliMixin(ZaliInterface, class {
                 html += `<div class="bwrap image-caption-wrap">
                     ${senderLabelHtml}
                     <div class="image-caption-media">${mediaHtml}</div>
-                    <div class="bubble image-caption-text msg-time-anchor"${hoverTimeLabel ? ` title="${this.esc(hoverTimeLabel)}"` : ''}>${this.renderReplyQuote(msg) || ''}${this.renderMessageText(msg.text)}${this.spaceCommentsFooter?.(msg) || ''}${inlineTimeLabel ? `<span class="msg-time" aria-hidden="true">${this.esc(inlineTimeLabel)}</span>` : ''}</div>
+                    <div class="bubble image-caption-text msg-time-anchor"${hoverTimeLabel ? ` title="${this.esc(hoverTimeLabel)}"` : ''}>${this.renderReplyQuote(msg) || ''}${this.renderMessageText(msg.text, msg)}${this.spaceCommentsFooter?.(msg) || ''}${inlineTimeLabel ? `<span class="msg-time" aria-hidden="true">${this.esc(inlineTimeLabel)}</span>` : ''}</div>
                     ${this.renderMessageState(msg, isOut)}
                     ${this.renderMessageReactions(msg)}</div></div>`;
                 rows.push(html);
@@ -651,6 +665,8 @@ ZaliMixin(ZaliInterface, class {
                 ${!isCall ? this.renderMessageReactions(msg) : ''}</div></div>`;
             rows.push(html);
         });
+
+        if (threadPostId && msgs.length === 1 && String(msgs[0].id || '') === threadPostId) threadSeparator();
 
         // Скелетон — только для пустой ленты. Нативные шеллы держат S.loading всё
         // время стартовой загрузки истории (setLoading), и раньше четыре серых
@@ -716,7 +732,7 @@ ZaliMixin(ZaliInterface, class {
                 // раскладку против ~4). Высоты строк записываются, когда все они настоящие:
                 // у отложенных offsetTop — это оценка, а не высота.
                 const deferState = conversationChanged && !restore && this.pendingMessagesScroll !== 'top'
-                    ? this.deferOffscreenMessageRows(box, msgNodes, windowInfo, conversationKey)
+                    ? this.deferOffscreenMessageRows(box, msgNodes, windowInfo, conversationKey, renderedMsgs)
                     : null;
                 // Во время потока истории замер высот откладываем: каждый замер — принудительная раскладка
                 // всего окна (главный расход перерисовки на CPU ×6). Конец потока замеряет окно одним проходом
@@ -881,7 +897,15 @@ ZaliMixin(ZaliInterface, class {
         // переписку, перечитанную пару секунд назад (A → B → A), не трогаем: всё новое
         // в ней пришло пушем.
         if (reopened) this.syncActiveConversation();
-        else this.syncActiveConversation({ force: true, recentMs: this.S.wsOn ? 5000 : 0 });
+        else {
+            const sync = () => {
+                if (this.S.current === peer && this.S.navMode !== 'servers') this.syncActiveConversation({ force: true, recentMs: this.S.wsOn ? 5000 : 0 });
+            };
+            // Лента уже есть из кеша — догонка не должна разбирать историю посреди въезда чата.
+            // Пустой чат ждать не может: ему нужно хоть что-то показать.
+            if ((this.S.chats[peer] || []).length && this.afterMobileTransition) this.afterMobileTransition(sync);
+            else sync();
+        }
         this.closeMobileSidebar();
         this.syncMobileChrome();
     }

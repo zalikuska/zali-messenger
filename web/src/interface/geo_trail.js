@@ -23,6 +23,11 @@ const GEO_TRAIL_STEP_M = 5;
 const GEO_TRAIL_STEP_MS = 60 * 1000;
 const GEO_TRAIL_SAVE_MS = 60 * 1000;
 const GEO_TRAIL_SEND_MS = 2 * 60 * 1000;
+// След уходит целиком (до 96 КБ на получателя), поэтому в фоне — реже, а пока человек
+// стоит, перевыкладывать нечего: только продлить стоянку и не дать следу истечь.
+const GEO_TRAIL_SEND_BG_MS = 5 * 60 * 1000;
+const GEO_TRAIL_SEND_IDLE_MS = 15 * 60 * 1000;
+const GEO_TRAIL_IDLE_RADIUS_M = 30;
 /** Допуск упрощения: хранение (точнее) и отправка (короче). */
 const GEO_TRAIL_KEEP_TOL_M = 2;
 const GEO_TRAIL_SEND_TOL_M = 6;
@@ -271,7 +276,19 @@ ZaliMixin(ZaliInterface, class {
         this.geoTrailPrune();
         const now = Date.now();
         if (now - trail.savedAt > GEO_TRAIL_SAVE_MS) this.geoTrailSave();
-        if (now - trail.sentAt > GEO_TRAIL_SEND_MS) void this.geoTrailSend();
+        if (this.geoTrailDue(now)) void this.geoTrailSend();
+    }
+
+    /** Пора ли перевыложить след после новой точки. */
+    geoTrailDue(now) {
+        const trail = this.geo?.trail;
+        if (!trail) return false;
+        const since = now - trail.sentAt;
+        if (since <= (this.isPhoneInBackground?.() ? GEO_TRAIL_SEND_BG_MS : GEO_TRAIL_SEND_MS)) return false;
+        const sent = trail.sentTail;
+        const n = trail.pts.length;
+        if (!sent || !window.ZaliGeoMap || since > GEO_TRAIL_SEND_IDLE_MS) return true;
+        return window.ZaliGeoMap.distance(sent, { lat: trail.pts[n - 3], lon: trail.pts[n - 2] }) >= GEO_TRAIL_IDLE_RADIUS_M;
     }
 
     /** Точность фиксов в среднем грубая (Wi‑Fi/сотовые, не GPS) — тогда след сглаживаем сильнее. */
@@ -319,6 +336,7 @@ ZaliMixin(ZaliInterface, class {
         if (trail.pts.length < 6) return;
         trail.sending = true;
         trail.sentAt = Date.now();
+        trail.sentTail = { lat: trail.pts[trail.pts.length - 3], lon: trail.pts[trail.pts.length - 2] };
         try {
             const real = geoTrailDropJumps(trail.pts);
             const bytes = core.encode(core.simplify(geoTrailTidy(real, this.geoTrailCoarse()), GEO_TRAIL_SEND_TOL_M));

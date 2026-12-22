@@ -91,12 +91,19 @@ ZaliMixin(ZaliInterface, class {
                     const channelId = channelRow.getAttribute('data-channel-id');
                     if (channelId) {
                         this.closeChatPanelModals();
-                        this.setActiveChannel(channelId);
+                        this.outsideInteraction(() => this.setActiveChannel(channelId));
                     }
                     e.stopPropagation();
                     return;
                 }
                 const moreBtn = e.target.closest('.contact-more');
+                const spaceMore = moreBtn?.getAttribute('data-space-more');
+                if (spaceMore) {
+                    const rect = moreBtn.getBoundingClientRect();
+                    this.openServerRailContextMenu(spaceMore, rect.right, rect.bottom + 6);
+                    e.stopPropagation();
+                    return;
+                }
                 if (moreBtn) {
                     const username = moreBtn.getAttribute('data-contact-more');
                     if (username) {
@@ -127,13 +134,15 @@ ZaliMixin(ZaliInterface, class {
                 const spaceRow = e.target.closest('.contact[data-space-id]');
                 if (spaceRow) {
                     this.closeChatPanelModals();
-                    this.openSpace(spaceRow.dataset.spaceId);
+                    const spaceId = spaceRow.dataset.spaceId;
+                    this.outsideInteraction(() => this.openSpace(spaceId));
                     return;
                 }
                 const row = e.target.closest('.contact');
                 if (row && row.dataset.name) {
                     this.closeChatPanelModals();
-                    this.switchChat(row.dataset.name);
+                    const peer = row.dataset.name;
+                    this.outsideInteraction(() => this.switchChat(peer));
                 }
             });
             // Двойной клик по голосовому каналу — сразу войти в него. Первый клик этого же
@@ -179,6 +188,11 @@ ZaliMixin(ZaliInterface, class {
                     return;
                 }
                 const row = e.target.closest('.contact');
+                if (row?.dataset.spaceId) {
+                    e.preventDefault();
+                    this.openServerRailContextMenu(row.dataset.spaceId, e.clientX, e.clientY);
+                    return;
+                }
                 if (!row || !row.dataset.name) return;
                 e.preventDefault();
                 this.openContactContextMenu(row.dataset.name, e.clientX, e.clientY);
@@ -517,7 +531,11 @@ ZaliMixin(ZaliInterface, class {
         });
         const chatBackBtn = document.getElementById('chatBackBtn');
         if (chatBackBtn) {
-            chatBackBtn.addEventListener('click', () => this.openChatView({ showList: true }));
+            chatBackBtn.addEventListener('click', () => this.outsideInteraction(() => {
+                // Из ветки комментариев — к постам канала, а не сразу к списку чатов.
+                if (this.activeSpaceThread?.()) this.closeSpaceThread();
+                else this.openChatView({ showList: true });
+            }));
         }
 
     }
@@ -774,6 +792,12 @@ ZaliMixin(ZaliInterface, class {
         };
         msgsEl.addEventListener('keydown', (e) => {
             if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+            const comments = e.target.closest?.('[data-space-comments]');
+            if (comments && (e.key === 'Enter' || e.key === ' ')) {
+                e.preventDefault();
+                this.openSpaceThread(comments.getAttribute('data-space-comments'));
+                return;
+            }
             const msgEl = e.target.closest?.('.msg[data-message-id]');
             const onList = e.target === msgsEl;
             if (!msgEl && !onList) return;
@@ -1422,7 +1446,7 @@ ZaliMixin(ZaliInterface, class {
             this.openSettingsView();
         };
 
-        if (settingsBtn) settingsBtn.addEventListener('click', () => {
+        if (settingsBtn) settingsBtn.addEventListener('click', () => this.outsideInteraction(() => {
             this.applyNetworkConfigToInputs();
             this.renderUiV2Settings();
             this.renderAudioDeviceSettings();
@@ -1434,10 +1458,10 @@ ZaliMixin(ZaliInterface, class {
             // привязанная к одной этой кнопке, в тех двух путях оставалась
             // пустой.
             showSettingsView();
-        });
+        }));
         if (inputAudioMic) {
             inputAudioMic.addEventListener('change', () => {
-                this.setAudioInputDevice(inputAudioMic.value);
+                this.pickAudioInputDevice(inputAudioMic.value);
             });
         }
         const inputVoiceProcessing = document.getElementById('inputVoiceProcessing');
@@ -1529,6 +1553,10 @@ ZaliMixin(ZaliInterface, class {
             inputDecorArt.addEventListener('change', () => {
                 this.saveDecorArt(!!inputDecorArt.checked);
             });
+        }
+        const inputWarmScreens = document.getElementById('inputWarmScreens');
+        if (inputWarmScreens) {
+            inputWarmScreens.addEventListener('change', () => this.saveWarmScreens(!!inputWarmScreens.checked));
         }
         const inputFpsMeter = document.getElementById('inputFpsMeter');
         if (inputFpsMeter) {
@@ -1986,9 +2014,9 @@ ZaliMixin(ZaliInterface, class {
         }
         // Кнопки нижней панели: раздел въезжает
         // лентой (mobileSwitchSection, mobile_pager.js), а не появляется скачком.
-        const switchSection = (section, doSwitch) => (this.mobileSwitchSection
+        const switchSection = (section, doSwitch) => this.outsideInteraction(() => (this.mobileSwitchSection
             ? this.mobileSwitchSection(section, doSwitch)
-            : doSwitch());
+            : doSwitch()));
         const mobileChatsBtn = document.getElementById('mobileChatsBtn');
         if (mobileChatsBtn) {
             mobileChatsBtn.addEventListener('click', () => switchSection('chats', () => {
@@ -2359,6 +2387,7 @@ ZaliMixin(ZaliInterface, class {
         this.applyUiV2Chrome();
         this.applyDesignMode();
         this.applyDecorArt();
+        this.applyWarmScreens();
         this.applyFpsMeter();
         this.applyCalmBg();
         this.applyMsgOneSide();

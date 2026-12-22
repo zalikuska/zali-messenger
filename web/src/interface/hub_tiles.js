@@ -16,6 +16,23 @@ const ZALI_HUB_SIZES = { s: [1, 1], w: [2, 1], t: [1, 2], b: [2, 2] };
 const ZALI_HUB_MOVE = { duration: 300, easing: 'cubic-bezier(.2,.9,.25,1)' };
 const ZALI_HUB_ENTER = { duration: 320, easing: 'cubic-bezier(.2,1.25,.35,1)', fill: 'backwards' };
 const ZALI_HUB_EXIT = { duration: 200, easing: 'cubic-bezier(.4,0,1,1)', fill: 'forwards' };
+/** Кадры встречного масштаба: растягивающаяся плитка и её содержимое должны идти ровно в ногу. */
+const ZALI_HUB_RESIZE_STEPS = 24;
+/** ZALI_HUB_MOVE.easing числом: доля пути по доле времени. */
+const zaliHubMoveEase = (() => {
+    const [x1, y1, x2, y2] = [0.2, 0.9, 0.25, 1];
+    const axis = (a, b, s) => 3 * a * s * (1 - s) ** 2 + 3 * b * s * s * (1 - s) + s ** 3;
+    return (t) => {
+        if (t <= 0 || t >= 1) return Math.max(0, Math.min(1, t));
+        let lo = 0;
+        let hi = 1;
+        for (let i = 0; i < 24; i += 1) {
+            const mid = (lo + hi) / 2;
+            if (axis(x1, x2, mid) < t) lo = mid; else hi = mid;
+        }
+        return axis(y1, y2, (lo + hi) / 2);
+    };
+})();
 /** Пока человек ничего не менял: порядок и размеры разделов по числу колонок. */
 const ZALI_HUB_DEFAULTS = {
     2: [['settings', 's'], ['support', 't'], ['bug', 's'], ['coins', 's'], ['addons', 's']],
@@ -338,7 +355,9 @@ ZaliMixin(ZaliInterface, class {
     hubTransition(change, skip = '') {
         const before = this.hubCanAnimate() ? this.hubSnapshot() : null;
         change();
-        if (before) this.hubAnimate(before, skip);
+        if (!before) return;
+        this.hubAnimate(before, skip);
+        this.playAfterRaster?.(document.getElementById('hubGrid')?.getAnimations({ subtree: true }));
     }
 
     hubCanAnimate() {
@@ -357,7 +376,13 @@ ZaliMixin(ZaliInterface, class {
         const tiles = new Map();
         for (const el of grid.querySelectorAll('.hub-tile[data-hub-id]')) {
             const art = el.querySelector('.hub-tile-art, .hub-tile-pic, .hub-addon-icon, .hub-tile-avatar');
-            tiles.set(el.getAttribute('data-hub-id'), { el, box: rel(el, origin), art, artBox: art ? rel(art, el.getBoundingClientRect()) : null });
+            const text = el.querySelector('.hub-tile-text');
+            const base = el.getBoundingClientRect();
+            tiles.set(el.getAttribute('data-hub-id'), {
+                el, box: rel(el, origin), art, text,
+                artBox: art ? rel(art, base) : null,
+                textBox: text ? rel(text, base) : null,
+            });
         }
         const gallery = grid.querySelector('.hub-gallery');
         const chips = new Map();
@@ -380,7 +405,6 @@ ZaliMixin(ZaliInterface, class {
         const host = bento.getBoundingClientRect();
         const origin = grid.getBoundingClientRect();
         const modeChanged = !!before.gallery !== !!after.gallery;
-        const px = (box) => ({ left: `${box.left}px`, top: `${box.top}px`, width: `${box.width}px`, height: `${box.height}px` });
         const moved = (a, b) => Math.abs(a.left - b.left) > 0.5 || Math.abs(a.top - b.top) > 0.5;
         const resized = (a, b) => Math.abs(a.width - b.width) > 0.5 || Math.abs(a.height - b.height) > 0.5;
 
@@ -391,18 +415,18 @@ ZaliMixin(ZaliInterface, class {
                 now.el.animate([{ transform: 'scale(.4)', opacity: 0 }, { transform: 'none', opacity: 1 }], ZALI_HUB_ENTER);
                 continue;
             }
-            if (moved(old.box, now.box) || resized(old.box, now.box)) {
-                const from = { transform: `translate(${old.box.left - now.box.left}px, ${old.box.top - now.box.top}px)` };
-                const to = { transform: 'translate(0px, 0px)' };
-                if (resized(old.box, now.box)) {
-                    Object.assign(from, { width: `${old.box.width}px`, height: `${old.box.height}px` });
-                    Object.assign(to, { width: `${now.box.width}px`, height: `${now.box.height}px` });
-                }
-                now.el.animate([from, to], ZALI_HUB_MOVE);
+            const stretched = resized(old.box, now.box);
+            if (stretched) this.hubStretch(now, old);
+            else if (moved(old.box, now.box)) {
+                now.el.animate([{ transform: `translate(${old.box.left - now.box.left}px, ${old.box.top - now.box.top}px)` }, { transform: 'translate(0px, 0px)' }], ZALI_HUB_MOVE);
             }
-            // Вход и выход из правки меняют компоновку внутри плитки: значок переезжает, а не прыгает.
-            if (modeChanged && old.artBox && now.art) {
-                now.art.animate([{ ...px(old.artBox), transform: 'none' }, { ...px(now.artBox), transform: 'none' }], ZALI_HUB_MOVE);
+            // Вход и выход из правки меняют компоновку внутри плитки, смена размера — тоже:
+            // значок и подпись переезжают, а не прыгают.
+            if ((modeChanged || stretched) && old.artBox && now.art) this.hubGlideArt(now.art, old.artBox, now.artBox);
+            if (stretched && old.textBox?.width && now.textBox?.width) {
+                const dx = (old.textBox.left + old.textBox.width / 2) - (now.textBox.left + now.textBox.width / 2);
+                const dy = old.textBox.top - now.textBox.top;
+                now.text.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'translate(0px, 0px)' }], ZALI_HUB_MOVE);
             }
         }
         for (const [id, old] of before.tiles) {
@@ -437,6 +461,68 @@ ZaliMixin(ZaliInterface, class {
         grid.querySelectorAll('.hub-edit-remove, .hub-edit-grip, .hub-edit-resize').forEach(el => el.animate(appear, ZALI_HUB_ENTER));
         grid.querySelectorAll('.hub-tools, .hub-tile[data-hub-id] :is(.hub-tile-text, .hub-tile-value)')
             .forEach(el => el.animate([{ opacity: 0 }, { opacity: getComputedStyle(el).opacity }], ZALI_HUB_MOVE));
+    }
+
+    /**
+     * Смена размера плитки без раскладки: место в сетке она занимает сразу, а едет transform
+     * с масштабом от старого размера. Содержимое идёт встречным масштабом и остаётся
+     * неискажённым — плитка для него только окно. Ширина и высота в ключевых кадрах
+     * пересчитывали раскладку плитки (это контейнер запросов) и перерисовывали маску значка
+     * на каждом кадре. Встречный масштаб — обратная величина, кривой его не задать, поэтому
+     * обе анимации идут по одним и тем же посчитанным точкам.
+     */
+    hubStretch(now, old) {
+        const sx = old.box.width / now.box.width;
+        const sy = old.box.height / now.box.height;
+        const dx = old.box.left - now.box.left;
+        const dy = old.box.top - now.box.top;
+        const shell = [];
+        const inner = [];
+        for (let i = 0; i <= ZALI_HUB_RESIZE_STEPS; i += 1) {
+            const left = 1 - zaliHubMoveEase(i / ZALI_HUB_RESIZE_STEPS);
+            const kx = 1 + (sx - 1) * left;
+            const ky = 1 + (sy - 1) * left;
+            shell.push({ transform: `translate(${dx * left}px, ${dy * left}px) scale(${kx}, ${ky})` });
+            inner.push(`scale(${1 / kx}, ${1 / ky})`);
+        }
+        const timing = { duration: ZALI_HUB_MOVE.duration, easing: 'linear' };
+        // Точка отсчёта — стилем, а не в кадрах: transform-origin в кадрах снял бы анимацию
+        // с композитора.
+        const play = (el, frames, origin) => {
+            const anim = el.animate(frames, timing);
+            el.style.transformOrigin = origin;
+            el.__hubStretch = anim;
+            const release = () => {
+                if (el.__hubStretch !== anim) return;
+                el.__hubStretch = null;
+                el.style.transformOrigin = '';
+            };
+            anim.onfinish = release;
+            anim.oncancel = release;
+        };
+        play(now.el, shell, '0 0');
+        for (const child of now.el.children) {
+            // Кнопки правки держатся за свой угол плитки, содержимое — за левый верхний.
+            const origin = child.classList.contains('hub-tile-in') ? '0 0'
+                : `${child.offsetLeft > now.box.width / 2 ? '100%' : '0'} ${child.offsetTop > now.box.height / 2 ? '100%' : '0'}`;
+            play(child, inner.map(transform => ({ transform })), origin);
+        }
+    }
+
+    /** Значок едет из старого места в новое масштабом: он вписан в свою рамку, поэтому масштаб один. */
+    hubGlideArt(art, from, to) {
+        const side = (box) => Math.min(box.width, box.height);
+        if (!side(from) || !side(to)) return;
+        const dx = (from.left + from.width / 2) - (to.left + to.width / 2);
+        const dy = (from.top + from.height / 2) - (to.top + to.height / 2);
+        const own = getComputedStyle(art).transform;
+        const rest = own === 'none' ? '' : ` ${own}`;
+        // Собственный сдвиг значка (translate(-50%, -50%) у картинок аддонов) остаётся последним:
+        // масштаб — вокруг его настоящей середины, а не вокруг рамки до сдвига.
+        const m = own === 'none' ? { e: 0, f: 0 } : new DOMMatrix(own);
+        const k = side(from) / side(to);
+        const frame = (x, y, s) => ({ transform: `translate(${x + m.e}px, ${y + m.f}px) scale(${s}) translate(${-m.e}px, ${-m.f}px)${rest}` });
+        art.animate([frame(dx, dy, k), frame(0, 0, 1)], ZALI_HUB_MOVE);
     }
 
     /** Копия ушедшего элемента доигрывает исчезновение поверх новой разметки. */
@@ -794,7 +880,7 @@ ZaliMixin(ZaliInterface, class {
         if (tool) {
             const what = tool.getAttribute('data-hub-edit');
             if (what === 'start') {
-                this.startHubEditing();
+                this.outsideInteraction(() => this.startHubEditing());
                 return true;
             }
             if (what === 'reset') {
@@ -807,10 +893,10 @@ ZaliMixin(ZaliInterface, class {
                 });
                 return true;
             }
-            this.hubTransition(() => {
+            this.outsideInteraction(() => this.hubTransition(() => {
                 this.stopHubEditing();
                 this.renderHub();
-            });
+            }));
             return true;
         }
         if (!this._hubEditing) return false;

@@ -213,6 +213,25 @@ ZaliMixin(ZaliInterface, class {
         if (toggle) toggle.checked = this.decorArt;
     }
 
+    // «Держать экраны готовыми» (телефон): Хаб, ZaliCoin и открытая однажды Карта стоят за краем
+    // нарисованными, а не гаснут (style.css: data-warm-screens). Только это устройство: дело в его памяти.
+    loadWarmScreens() {
+        try { return localStorage.getItem('zali_warm_screens_v1') !== '0'; } catch (e) { return true; }
+    }
+
+    saveWarmScreens(enabled) {
+        this.warmScreens = !!enabled;
+        try { localStorage.setItem('zali_warm_screens_v1', this.warmScreens ? '1' : '0'); } catch (e) { /* без хранилища */ }
+        this.applyWarmScreens();
+    }
+
+    applyWarmScreens() {
+        if (typeof this.warmScreens !== 'boolean') this.warmScreens = this.loadWarmScreens();
+        document.body?.setAttribute('data-warm-screens', this.warmScreens ? 'on' : 'off');
+        const toggle = document.getElementById('inputWarmScreens');
+        if (toggle) toggle.checked = this.warmScreens;
+    }
+
     voiceTraceStorageKey() {
         return 'zali_voice_trace_enabled_v1';
     }
@@ -256,13 +275,15 @@ ZaliMixin(ZaliInterface, class {
     }
 
     loadAudioPrefs() {
-        const fallback = { micDeviceId: '', speakerDeviceId: '', masterVolumePercent: 100, notificationVolumePercent: 100, peerVolumePercents: {}, screenVolumePercents: {}, voiceProcessing: null, voiceFx: this.sanitizeVoiceFx(null), messageSound: '', ringtone: '', voiceSounds: true, spatialVoices: false, spatialSpread: 0, subVolumes: { outside: 0, inside: 30 }, zoneVolumes: {} };
+        const fallback = { micDeviceId: '', bluetoothMic: false, speakerDeviceId: '', masterVolumePercent: 100, notificationVolumePercent: 100, peerVolumePercents: {}, screenVolumePercents: {}, voiceProcessing: null, voiceFx: this.sanitizeVoiceFx(null), messageSound: '', ringtone: '', voiceSounds: true, spatialVoices: false, spatialSpread: 0, subVolumes: { outside: 0, inside: 30 }, zoneVolumes: {} };
         try {
             const raw = localStorage.getItem(this.audioPrefsStorageKey());
             if (!raw) return fallback;
             const parsed = JSON.parse(raw);
             return {
                 micDeviceId: String(parsed?.micDeviceId || ''),
+                // Микрофон Bluetooth-гарнитуры выбран осознанно (pickAudioInputDevice).
+                bluetoothMic: parsed?.bluetoothMic === true,
                 speakerDeviceId: String(parsed?.speakerDeviceId || ''),
                 masterVolumePercent: Number.isFinite(parsed?.masterVolumePercent) ? Math.max(0, Math.min(200, parsed.masterVolumePercent)) : 100,
                 // Отдельная от masterVolumePercent громкость: та живёт на графе
@@ -729,7 +750,8 @@ ZaliMixin(ZaliInterface, class {
             if (this.nativeCaptureAvailable?.('mic')) {
                 try {
                     const { audioinput } = await this.listNativeMediaDevices();
-                    mics = audioinput.map(d => ({ deviceId: String(d.id || ''), label: d.label || '' }));
+                    mics = audioinput.map(d => ({ deviceId: String(d.id || ''), label: d.label || '', bluetooth: d.bluetooth === true }));
+                    this._bluetoothMicIds = new Set(mics.filter(d => d.bluetooth).map(d => d.deviceId));
                 } catch (error) {
                     this.voiceTrace?.('native-device-list-failed', { error: error?.message || String(error) }, 'WARN');
                 }
@@ -738,7 +760,7 @@ ZaliMixin(ZaliInterface, class {
             if (micSelect) {
                 const current = this.audioPrefs.micDeviceId;
                 micSelect.innerHTML = ['<option value="">Системный микрофон по умолчанию</option>']
-                    .concat(mics.map((d, i) => `<option value="${this.esc(d.deviceId)}">${this.esc(d.label || `Микрофон ${i + 1}`)}</option>`))
+                    .concat(mics.map((d, i) => `<option value="${this.esc(d.deviceId)}"${d.bluetooth ? ' data-hint="ухудшит звук в наушниках"' : ''}>${this.esc(d.label || `Микрофон ${i + 1}`)}</option>`))
                     .join('');
                 micSelect.value = mics.some(d => d.deviceId === current) ? current : '';
             }
@@ -1215,6 +1237,13 @@ ZaliMixin(ZaliInterface, class {
         btn.classList.toggle('is-listening', on);
         btn.disabled = starting;
         btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+
+    // Выбор человека в настройках. Микрофон Bluetooth-гарнитуры оболочка сама не берёт
+    // (noteBluetoothMic) — только если его выбрали здесь.
+    pickAudioInputDevice(deviceId) {
+        this.audioPrefs.bluetoothMic = !!this._bluetoothMicIds?.has(String(deviceId || ''));
+        return this.setAudioInputDevice(deviceId);
     }
 
     // Смена микрофона или перезахват с новыми ограничениями обработки: слушающий себя

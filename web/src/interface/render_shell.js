@@ -22,29 +22,28 @@ ZaliMixin(ZaliInterface, class {
         // «Непрочитанные» — фильтр экрана выбора на телефоне (renderChatFilter).
         // Сбрасывается сам, когда непрочитанных не осталось: иначе список
         // оставался бы пустым без видимой причины.
-        const unreadCount = all.filter(contact => (this.S.unread[contact] || 0) > 0).length;
+        // Группы и каналы — такие же чаты: участвуют и в фильтре, и в общем порядке (spaces.js).
+        const spaces = this.spaceServers();
+        const unreadCount = all.filter(contact => (this.S.unread[contact] || 0) > 0).length
+            + spaces.filter(server => this.spaceUnread(server) > 0).length;
         if (this.S.chatListFilter === 'unread' && unreadCount === 0) this.S.chatListFilter = 'all';
         const onlyUnread = this.S.chatListFilter === 'unread';
-        this.renderChatFilter(all.length ? unreadCount : null);
+        this.renderChatFilter(all.length || spaces.length ? unreadCount : null);
         // Закреплённые — над всеми, между собой по времени закрепления
         // (свежезакреплённый выше); остальные — по последнему сообщению.
         const pinnedAt = this.pinnedChats();
-        const list = all
+        const contactRows = all
             .filter(contact => (!q || contact.toLowerCase().includes(q)) && (!onlyUnread || (this.S.unread[contact] || 0) > 0))
             .map((contact, index) => ({
                 name: contact,
                 pinnedAt: pinnedAt[contact] || 0,
                 lastMessageAt: this.conversationLastMessageAt(contact),
                 index,
-            }))
-            .sort((a, b) => b.pinnedAt - a.pinnedAt || b.lastMessageAt - a.lastMessageAt || this.compareContactNames(a.name, b.name) || a.index - b.index)
-            .map(item => item.name);
+            }));
+        const list = [...this.spaceRowItems(q, onlyUnread).map((item, index) => ({ ...item, index: index - spaces.length })), ...contactRows]
+            .sort((a, b) => b.pinnedAt - a.pinnedAt || b.lastMessageAt - a.lastMessageAt || this.compareContactNames(a.name, b.name) || a.index - b.index);
 
-        // Группы и каналы — над диалогами, под тем же поиском (spaces.js). В фильтре
-        // «Непрочитанные» остаются только те, где есть непрочитанное.
-        const spaceRows = this.spaceRowsHTML(q, onlyUnread);
-
-        if (list.length === 0 && spaceRows.length === 0) {
+        if (list.length === 0) {
             // contacts-empty-art — иллюстрация «найти → добавить → написать»
             // (оформление «Фокус»); при пустом поиске она не к месту.
             const filtered = q || onlyUnread;
@@ -52,7 +51,9 @@ ZaliMixin(ZaliInterface, class {
             return;
         }
 
-        const rows = list.map(contact => {
+        const rows = list.map(item => {
+            if (item.html) return item.html();
+            const contact = item.name;
             this.initChat(contact);
             const msgs = this.S.chats[contact];
             const last = msgs[msgs.length-1];
@@ -69,12 +70,7 @@ ZaliMixin(ZaliInterface, class {
             // Last-message time for the row's right column (hidden on desktop via
             // CSS, shown on the mobile Telegram-style list). Today → time,
             // otherwise a short date — same helpers the message list uses.
-            let timeLabel = '';
-            if (last && last.timestamp) {
-                // fmtDate() answers «Сегодня» exactly when the row wants a time.
-                const day = this.fmtDate(last.timestamp);
-                timeLabel = day === 'Сегодня' ? this.fmtTime(last.timestamp) : day;
-            }
+            const timeLabel = this.chatRowTimeLabel(last?.timestamp);
             // «Играет в …» занимает место превью, пока нет непрочитанного: счётчик и
             // текст новых сообщений важнее. Значок игры в имени остаётся всегда.
             const game = this.gameActivityFor(contact);
@@ -90,9 +86,7 @@ ZaliMixin(ZaliInterface, class {
                 : '';
             // has-unread — чтобы строку с новым можно было выделить целиком
             // (имя, превью), а не только бейджем в углу.
-            const pinBadge = pinned
-                ? `<span class="contact-pin-badge" title="Закреплён" aria-label="Закреплён">${this.uiIcon('pin')}</span>`
-                : '';
+            const pinBadge = pinned ? this.contactPinBadgeHTML() : '';
             return `<div class="contact ${active}${cnt > 0 ? ' has-unread' : ''}${pinned ? ' is-pinned' : ''}" data-name="${this.esc(contact)}">
                 ${this.presenceAvatarSlotHTML(contact, `<div class="ava">${this.renderAvatarHTML(contact, 'avatar-img', contact)}</div>`)}
                 <div class="contact-info">
@@ -102,13 +96,29 @@ ZaliMixin(ZaliInterface, class {
                 <div class="contact-actions">
                     ${timeLabel ? `<span class="contact-time">${this.esc(timeLabel)}</span>` : ''}
                     ${badge}
-                    ${muted ? `<span class="contact-mute-indicator" title="Уведомления отключены" aria-label="Уведомления отключены">${this.uiIcon('bell-off')}</span>` : ''}
+                    ${muted ? this.contactMuteIndicatorHTML() : ''}
                     <button class="contact-more" type="button" data-contact-more="${this.esc(contact)}" title="Действия с контактом" aria-label="${this.esc(`Действия с контактом ${contact}`)}" aria-haspopup="menu">${this.uiIcon('more')}</button>
                     <button class="contact-remove" type="button" data-remove-contact="${this.esc(contact)}" title="Удалить контакт">×</button>
                 </div>
             </div>`;
         });
-        this.commitListRows(el, 'contacts', [...spaceRows, ...rows]);
+        this.commitListRows(el, 'contacts', rows);
+    }
+
+    /** Время последнего сообщения в строке списка: сегодня — часы, раньше — дата. */
+    chatRowTimeLabel(timestamp) {
+        if (!timestamp) return '';
+        // fmtDate() answers «Сегодня» exactly when the row wants a time.
+        const day = this.fmtDate(timestamp);
+        return day === 'Сегодня' ? this.fmtTime(timestamp) : day;
+    }
+
+    contactPinBadgeHTML() {
+        return `<span class="contact-pin-badge" title="Закреплён" aria-label="Закреплён">${this.uiIcon('pin')}</span>`;
+    }
+
+    contactMuteIndicatorHTML() {
+        return `<span class="contact-mute-indicator" title="Уведомления отключены" aria-label="Уведомления отключены">${this.uiIcon('bell-off')}</span>`;
     }
 
     /**
@@ -175,7 +185,7 @@ ZaliMixin(ZaliInterface, class {
             }
             if (e.target.closest('[data-server-bar="picker"]')) {
                 e.stopPropagation();
-                this.openMobileServerPicker();
+                this.outsideInteraction(() => this.openMobileServerPicker());
                 return;
             }
             const menu = e.target.closest('[data-server-menu]');
@@ -379,11 +389,11 @@ ZaliMixin(ZaliInterface, class {
     }
 
     // Ключ строки списка — то, по чему строки одной и той же записи узнаются
-    // между кадрами: data-message-id пузыря или data-name контакта в первом теге.
+    // между кадрами: data-message-id пузыря, data-name контакта или data-space-id группы в первом теге.
     listRowKey(row) {
         const head = /^\s*<[a-z][^>]*>/i.exec(String(row || ''));
         if (!head) return '';
-        const m = /\sdata-(message-id|name)="([^"]*)"/.exec(head[0]);
+        const m = /\sdata-(message-id|name|space-id)="([^"]*)"/.exec(head[0]);
         return m ? `${m[1]}:${m[2]}` : '';
     }
 
@@ -683,6 +693,13 @@ ZaliMixin(ZaliInterface, class {
         this.updateSendButtonState();
         this.updateServerSelection();
         if (this.S.activeServer && this.S.activeChannel) {
+            // Канал открыт — его счётчик снят, как в setActiveChannel. На телефоне лента серверов
+            // открывает только список каналов: там чат ещё не на экране.
+            if (!stayOnMobileList) {
+                const key = `${this.S.activeServer}:${this.S.activeChannel}`;
+                this.markConversationRead(true, key);
+                if (this.clearChannelUnread(key)) this.syncTaskbarBadge();
+            }
             this.requestMessagesScroll('bottom');
             this.loadServerMessages(this.S.activeServer, this.S.activeChannel, { silent: true });
         }

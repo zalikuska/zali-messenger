@@ -189,30 +189,64 @@ pub(crate) async fn broadcast_avatar_event(
 /// перезапуска приложения. Тело не содержит данных канала: права на просмотр
 /// различаются по ролям, а клиент всё равно получит свой срез обычным GET.
 pub(crate) async fn broadcast_server_structure(state: &Arc<AppState>, server_id: &str) {
-    let members: Vec<String> = match sqlx::query_scalar(
-        "SELECT username FROM server_members WHERE server_id = ?
+    let members = server_audience(state, server_id).await;
+    send_server_structure(state, server_id, &members).await;
+}
+
+/// Участники сервера и его владелец. Перед удалением сервера список снимают заранее:
+/// после удаления спрашивать уже не у кого.
+pub(crate) async fn server_audience(state: &Arc<AppState>, server_id: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT username FROM server_members WHERE server_id = ?1
          UNION
-         SELECT owner FROM servers WHERE id = ?",
+         SELECT owner FROM servers WHERE id = ?1",
     )
-    .bind(server_id)
     .bind(server_id)
     .fetch_all(&state.db)
     .await
-    {
-        Ok(members) => members,
-        Err(e) => {
-            warn!("Не удалось прочитать участников сервера {} для события структуры: {}", server_id, e);
-            return;
-        }
-    };
+    .unwrap_or_else(|e| {
+        warn!("Не удалось прочитать участников сервера {} для события структуры: {}", server_id, e);
+        Vec::new()
+    })
+}
+
+/// До скольких участников перемену состава узнают все. Дальше — только те, кто управляет:
+/// каждое событие — это перечитывание списка серверов, и в большом канале каждый новый
+/// подписчик заставлял бы делать это всех остальных.
+const MEMBERSHIP_BROADCAST_MAX: usize = 50;
+
+/// Кто-то вошёл, вышел, исключён или сменил роль. Сам он (`affected`) узнаёт всегда, даже
+/// если уже не участник: иначе исключённый видел бы группу до перезапуска.
+pub(crate) async fn broadcast_server_membership(state: &Arc<AppState>, server_id: &str, affected: &str) {
+    let mut audience = server_audience(state, server_id).await;
+    if audience.len() > MEMBERSHIP_BROADCAST_MAX {
+        audience = sqlx::query_scalar(
+            "SELECT owner FROM servers WHERE id = ?1
+             UNION
+             SELECT m.username FROM server_members m
+             LEFT JOIN server_roles r ON r.server_id = m.server_id AND r.role_id = m.role
+             WHERE m.server_id = ?1 AND (m.role IN ('owner', 'admin') OR r.can_manage = 1)",
+        )
+        .bind(server_id)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+    }
+    if !audience.iter().any(|name| name == affected) {
+        audience.push(affected.to_string());
+    }
+    send_server_structure(state, server_id, &audience).await;
+}
+
+pub(crate) async fn send_server_structure(state: &Arc<AppState>, server_id: &str, members: &[String]) {
     let payload = serde_json::json!({
         "type": "server_structure_changed",
         "serverId": server_id,
     })
     .to_string();
     for name in members {
-        if state.user_connections.contains_key(&name) {
-            send_payload_to_user(state, &name, payload.clone(), "server_structure").await;
+        if state.user_connections.contains_key(name) {
+            send_payload_to_user(state, name, payload.clone(), "server_structure").await;
         }
     }
 }

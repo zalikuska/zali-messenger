@@ -1,6 +1,6 @@
 ---
 name: macos-client
-description: Основной macOS Swift-клиент (apps/macos/) и экспериментальный macOS Rust-шелл (тот же крейт, что Windows). Использовать при правках IPC-моста WKWebView, JSON-сериализации в JS, окна AppKit, Keychain/ключей.
+description: Основной macOS Swift-клиент (apps/macos/) и экспериментальный macOS Rust-шелл (тот же крейт, что Windows). Использовать при правках IPC-моста WKWebView, JSON-сериализации в JS, окна AppKit, хранения ключа.
 ---
 
 # macOS client

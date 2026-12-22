@@ -103,7 +103,7 @@ const BRIDGE_PROTOCOL_JSON: &str = include_str!("../../../web/bridge_protocol.js
 // `version`, which must stay strict SemVer for Cargo itself and no longer tracks
 // this value 1:1. Bump this — and the mirror in scripts/build_app.sh's
 // APP_VERSION — on every release published via POST /api/version.
-const APP_DISPLAY_VERSION: &str = "0.2b124";
+const APP_DISPLAY_VERSION: &str = "0.2b125";
 
 include!(concat!(env!("OUT_DIR"), "/bridge_protocol.rs"));
 
@@ -3190,6 +3190,7 @@ pub fn handle_ipc_message(
                 "text": text,
                 "attachments": vec![Value::Null; attachment_count],
                 "serverId": server_id,
+                "title": payload.get("title").and_then(Value::as_str),
                 "channelId": channel_id,
             });
             show_message_notification(&rendered, &current_username);

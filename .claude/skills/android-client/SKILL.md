@@ -1,6 +1,6 @@
 ---
 name: android-client
-description: Android-шелл (apps/android/) — NativeBridge.kt/ZaliCoreBridge.kt, четвёртая независимая реализация нативного слоя. Использовать при правках моста Android, разрешений камеры/микрофона, выбора файла (аватар/вложение не загружается по тапу), FCM-пушей, allowBackup.
+description: Android-шелл (apps/android/) — NativeBridge.kt/ZaliCoreBridge.kt, четвёртая независимая реализация нативного слоя. Использовать при правках моста Android, разрешений камеры/микрофона, выбора файла и загрузки вложений, FCM-пушей, манифеста.
 ---
 
 # Android client (`apps/android/`)
@@ -215,7 +215,16 @@ description: Android-шелл (apps/android/) — NativeBridge.kt/ZaliCoreBridge
   переднего плана типа `location`: его разрешено запустить только из видимого приложения (кнопка
   «Делиться»), и тогда хватает разрешения «во время использования» — **`ACCESS_BACKGROUND_LOCATION`
   не добавлять** (лишняя проверка Google Play и риск Play Protect). Без «Делиться» слежение стоит,
-  пока активити не на экране (`setAppVisible`). `LocationListener`: до API 30 `onProviderEnabled`/
+  пока активити не на экране (`setAppVisible`).
+  **Расход батареи** (замер 2026-12-21: 6 ч включённого GPS и 75 замеров — поиск без спутников):
+  постоянные 5 с только на открытой карте; иначе решает `GeoPowerPolicy.kt` — чистая логика без
+  Android (гоняется компилятором Kotlin отдельно): движение — GPS 30/15 с, нет сигнала 45 с — GPS
+  выключен, повтор через 2/4/8 мин; стоит 3 мин — GPS выключен, будит `TYPE_SIGNIFICANT_MOTION` и
+  сеть раз в 4 мин, она же даёт «пульс» (< 5 мин `GEO_STALE_MS`). Сеть молчит 30 мин
+  (без датчика 10) — один контрольный замер GPS: у эмулятора сетевого провайдера нет вовсе, и без
+  этого переезд не замечался. Настоящий Doze не проверен: эмулятор процессор не усыпляет. `minDistance` в экономном режиме
+  обязан быть 0 — иначе покоя не распознать. Веб в фоне (`isPhoneInBackground`) не рисует карту и
+  не опрашивает присутствие; `document.hidden` там всегда false. `LocationListener`: до API 30 `onProviderEnabled`/
   `onProviderDisabled`/`onStatusChanged` абстрактные — переопределять все, иначе AbstractMethodError.
   Проверено на эмуляторе: `adb emu geo fix <lon> <lat>` + CDP вебвью (`adb forward tcp:9333
   localabstract:webview_devtools_remote_<pid>`), хук `window.receiveNativeGeo`.

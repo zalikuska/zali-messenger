@@ -1771,9 +1771,17 @@ pub(crate) async fn deliver_server_message(state: &Arc<AppState>, msg: &Message,
             channel_id,
             targets.len()
         );
-        let notification =
+        let mut notification =
             crate::PushNotification::channel_message(&push_sender, &server.id, &channel_id, &message_id)
                 .with_sent_at(sent_at);
+        if let Some(space) = crate::spaces::load_space(&state.db, &server.id).await {
+            let kind = match space.comment_channel_id.as_deref() {
+                _ if space.kind == "group" => "group",
+                Some(comments) if comments == channel_id => "comment",
+                _ => "post",
+            };
+            notification = notification.for_space(&server.name, kind, &push_sender);
+        }
         // До 8 адресатов одновременно: по одному каждый пуш ждал полный HTTP-круг до
         // пуш-сервиса, и в большом канале последний участник узнавал о сообщении
         // через секунды после первого.

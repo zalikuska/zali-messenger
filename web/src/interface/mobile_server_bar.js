@@ -55,11 +55,39 @@ ZaliMixin(ZaliInterface, class {
     /**
      * Кольцо выбора у едущей аватарки проявляется/гаснет вместе с переходом, а
      * не скачком в последнем кадре: у аватарки шапки кольца нет.
+     *
+     * Кольцо на время перехода — отдельный слой того же размера, и анимируется его
+     * прозрачность. box-shadow в ключевых кадрах аватарки снимал с композитора и её
+     * transform: разворот и сворот перерисовывались в главном потоке каждый кадр.
+     * Рядом с аватаркой, а не внутри: у неё overflow: hidden.
      */
-    mobileServerBarRing(ava) {
-        const ring = getComputedStyle(ava).boxShadow;
-        const none = '0 0 0 2px rgba(0,0,0,0), 0 0 0 4px rgba(0,0,0,0)';
-        return { ring: ring && ring !== 'none' ? ring : none, none };
+    animateMobileServerBarRing(run, ava, scaleFrames, opacity, options) {
+        const cs = getComputedStyle(ava);
+        const shadow = cs.boxShadow;
+        if (!shadow || shadow === 'none') return;
+        const ring = document.createElement('span');
+        ring.className = 'm-server-ring';
+        ring.setAttribute('aria-hidden', 'true');
+        Object.assign(ring.style, {
+            left: `${ava.offsetLeft}px`,
+            top: `${ava.offsetTop}px`,
+            width: `${ava.offsetWidth}px`,
+            height: `${ava.offsetHeight}px`,
+            borderRadius: cs.borderRadius,
+            boxShadow: shadow,
+        });
+        ava.parentNode.insertBefore(ring, ava);
+        ava.style.transition = 'none';
+        ava.style.boxShadow = 'none';
+        run.animations.push(ring.animate(
+            scaleFrames.map((transform, i) => ({ transform, opacity: opacity[i] })), options));
+        run.cleanups.push(() => {
+            ring.remove();
+            // Кольцо возвращается сразу: с переходом box-shadow оно проявилось бы второй раз.
+            ava.style.boxShadow = '';
+            void getComputedStyle(ava).boxShadow;
+            ava.style.transition = '';
+        });
     }
 
     /** Начало перехода: оба слоя видны и лежат друг на друге, касания — мимо. */
@@ -123,11 +151,9 @@ ZaliMixin(ZaliInterface, class {
         const scale = from.width / (ava.getBoundingClientRect().width || from.width);
         // Конец перехода — по аватарке (ровно ms), а не по ленте: когда отскок
         // не нужен, лента «доезжает» мгновенно и оборвала бы проявление.
-        const { ring, none } = this.mobileServerBarRing(ava);
-        const lead = ava.animate(
-            [{ transform: `scale(${scale})`, boxShadow: none }, { transform: 'none', boxShadow: ring }],
-            { duration: ms, easing },
-        );
+        const zoom = [`scale(${scale})`, 'scale(1)'];
+        this.animateMobileServerBarRing(run, ava, zoom, [0, 1], { duration: ms, easing });
+        const lead = ava.animate(zoom.map(transform => ({ transform })), { duration: ms, easing });
         lead.onfinish = run.finish;
         run.animations.push(lead);
         rail.querySelectorAll('.server-rail-item:not(.active), .server-rail-sep').forEach(el => {
@@ -195,11 +221,9 @@ ZaliMixin(ZaliInterface, class {
         run.cleanups.push(() => { cardAva.style.visibility = ''; });
         // Лента уходит из вида — следующее её открытие начнётся с допустимого положения.
         run.cleanups.push(() => st.placeAt(st.clamp(st.x)));
-        const { ring, none } = this.mobileServerBarRing(ava);
-        const lead = ava.animate(
-            [{ transform: 'none', boxShadow: ring }, { transform: `scale(${to.width / (now.width || to.width)})`, boxShadow: none }],
-            { duration: ms, easing, fill: 'forwards' },
-        );
+        const zoom = ['scale(1)', `scale(${to.width / (now.width || to.width)})`];
+        this.animateMobileServerBarRing(run, ava, zoom, [1, 0], { duration: ms, easing, fill: 'forwards' });
+        const lead = ava.animate(zoom.map(transform => ({ transform })), { duration: ms, easing, fill: 'forwards' });
         lead.onfinish = run.finish;
         run.animations.push(lead);
         rail.querySelectorAll('.server-rail-item, .server-rail-sep').forEach(el => {

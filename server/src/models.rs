@@ -227,6 +227,9 @@ pub(crate) struct ServerResponse {
     pub(crate) can_move_members: bool,
     #[serde(rename = "memberCount")]
     pub(crate) member_count: i64,
+    /// Группа без сообщений стоит в списке чатов по времени создания.
+    #[serde(rename = "createdAt")]
+    pub(crate) created_at: DateTime<Utc>,
     /// Сколько участников сейчас с живым соединением. Считается только для
     /// каталога публичных серверов (плитка «N в сети»); в остальных ответах
     /// поля нет — старые клиенты его не ждут.

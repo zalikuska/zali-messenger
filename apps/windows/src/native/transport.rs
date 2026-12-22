@@ -295,7 +295,15 @@ pub(crate) fn show_message_notification(rendered: &Value, current_username: &str
             .get("channelId")
             .and_then(Value::as_str)
             .is_some_and(|value| !value.trim().is_empty());
-    let title = if has_channel {
+    // Группа или канал: готовый заголовок (их название) приходит из веба (spaces.js).
+    let ready_title = rendered
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let title = if let Some(title) = ready_title {
+        title.to_string()
+    } else if has_channel {
         format!("{} в канале", sender)
     } else {
         sender.to_string()

@@ -55,6 +55,8 @@ pub(crate) mod privacy;
 pub(crate) mod privacy_win;
 // Горячие клавиши звонка и плашки поверх окон вне захвата (op set_hotkeys / overlay).
 pub(crate) mod hotkey_codes;
+// Замена микрофона Bluetooth-гарнитуры: правила — везде (тесты), сами устройства — devices.rs.
+pub(crate) mod mic_choice;
 #[cfg(target_os = "windows")]
 mod desktop_ui;
 pub(crate) mod remote_control;

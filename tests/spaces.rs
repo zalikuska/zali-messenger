@@ -7,9 +7,34 @@
 mod common;
 
 use common::{register_user, spawn_app, RegisteredUser, TestApp};
+use futures_util::StreamExt;
 use reqwest::Method;
 use serde_json::{json, Value};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as WsMessage};
 use zali_messenger_core::net::pack_message_bytes;
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect_ws(app: &TestApp, user: &RegisteredUser) -> Ws {
+    let mut request = app.ws_url("/ws").into_client_request().unwrap();
+    request.headers_mut().insert("Authorization", user.auth_header().parse().unwrap());
+    tokio_tungstenite::connect_async(request).await.expect("ws connect").0
+}
+
+/// Пришло ли по сокету `server_structure_changed` об этом сервере (остальные кадры пропускаются).
+async fn structure_changed(ws: &mut Ws, server_id: &str) -> bool {
+    let wait = async {
+        while let Some(Ok(frame)) = ws.next().await {
+            let WsMessage::Text(text) = frame else { continue };
+            let event: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            if event["type"] == "server_structure_changed" && event["serverId"] == server_id {
+                return true;
+            }
+        }
+        false
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3), wait).await.unwrap_or(false)
+}
 
 const PASSWORD: &str = "correct horse battery staple";
 
@@ -251,4 +276,51 @@ async fn channel_posts_never_reveal_their_author() {
     assert_eq!(status, 403);
     let (status, _) = send(&app, &owner, Method::GET, &format!("/api/conversations/hash-chain?scope=server:{server_id}:{posts}"), None).await;
     assert_eq!(status, 200);
+}
+
+/// Состав и сама группа меняются на глазах у всех, кого это касается: раньше событие уходило
+/// только при правке каналов, и исключённый видел группу до перезапуска приложения.
+#[tokio::test]
+async fn membership_rename_and_deletion_reach_everyone_involved() {
+    let app = spawn_app().await;
+    let anna = register_user(&app, "anna", PASSWORD).await;
+    let boris = register_user(&app, "boris", PASSWORD).await;
+    let (_, group) = create(&app, &anna, json!({ "kind": "group", "name": "Семья", "public": true, "handle": "live_group" })).await;
+    let id = group["id"].as_str().unwrap().to_string();
+    let path = format!("/api/servers/{id}");
+    let mut anna_ws = connect_ws(&app, &anna).await;
+    let mut boris_ws = connect_ws(&app, &boris).await;
+
+    assert_eq!(join(&app, &boris, "live_group").await, 200);
+    assert!(structure_changed(&mut anna_ws, &id).await, "вход виден остальным");
+    assert!(structure_changed(&mut boris_ws, &id).await, "и другим устройствам вошедшего");
+
+    let member = format!("{path}/members/boris");
+    assert_eq!(send(&app, &anna, Method::PATCH, &member, Some(json!({ "role": "admin" }))).await.0, 200);
+    assert!(structure_changed(&mut boris_ws, &id).await, "новая роль");
+
+    assert_eq!(send(&app, &anna, Method::PUT, &path, Some(json!({ "name": "Родня" }))).await.0, 200);
+    assert!(structure_changed(&mut boris_ws, &id).await, "переименование");
+
+    assert_eq!(send(&app, &anna, Method::DELETE, &member, None).await.0, 200);
+    assert!(structure_changed(&mut boris_ws, &id).await, "исключённый узнаёт сразу");
+    assert!(my_servers(&app, &boris).await.is_empty());
+
+    assert_eq!(join(&app, &boris, "live_group").await, 200);
+    assert!(structure_changed(&mut boris_ws, &id).await);
+    assert_eq!(send(&app, &anna, Method::DELETE, &path, None).await.0, 204);
+    assert!(structure_changed(&mut boris_ws, &id).await, "удаление группы");
+}
+
+#[tokio::test]
+async fn deleting_a_space_frees_its_public_address() {
+    let app = spawn_app().await;
+    let anna = register_user(&app, "anna", PASSWORD).await;
+    let body = json!({ "kind": "channel", "name": "Новости", "public": true, "handle": "once_more" });
+    let (status, channel) = create(&app, &anna, body.clone()).await;
+    assert_eq!(status, 201, "{channel}");
+    let path = format!("/api/servers/{}", channel["id"].as_str().unwrap());
+    assert_eq!(send(&app, &anna, Method::DELETE, &path, None).await.0, 204);
+    let (status, again) = create(&app, &anna, body).await;
+    assert_eq!(status, 201, "адрес свободен после удаления: {again}");
 }

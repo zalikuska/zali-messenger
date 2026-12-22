@@ -35,7 +35,7 @@ query/explain/path` перед каждым Read/Grep по исходникам 
 | Пара | Канонический источник | Замечание |
 |---|---|---|
 | Web UI ↔ все нативные шеллы | `web/src/` (`ZaliInterface`, порядок — `web/src/manifest.json`) | После правки — **всегда** `python3 scripts/bundle_web.py`, иначе не попадёт в macOS/Windows/Android |
-| macOS Swift (`apps/macos/`) ↔ Windows/Rust (`apps/windows/src/native.rs`) | — | Один нативный слой (IPC-бридж, ключи, реконнект WS, HTTP, голосовой транспорт), но **не 1:1** — платформенные различия (Keychain vs `keyring`) |
+| macOS Swift (`apps/macos/`) ↔ Windows/Rust (`apps/windows/src/native.rs`) | — | Один нативный слой (IPC-бридж, ключи, реконнект WS, HTTP, голосовой транспорт), но **не 1:1** — платформенные различия (файл в Application Support на macOS vs `keyring` на Windows) |
 | Локальный `server/src/` ↔ серверный репозиторий `zali-server` | серверный репо | Правки нужно пушить и деплоить (команды — приватный скилл `zali-ops-deploy`, чеклист — `ops/RELEASE.md`). **Сервер выкатывается раньше клиента**, см. скилл `release-management` |
 | `sdk/Rust/` (сервер+Windows) ↔ `sdk/Swift/` (macOS) | — | Зеркальные реализации формата `.zali` — менять формат/крипто в обоих |
 | Android (`NativeBridge.kt`+`ZaliCoreBridge.kt`) | — | Четвёртая независимая реализация нативного слоя, её **систематически забывают**. При правке `core/` — пересобрать ядро: `ANDROID_NDK_HOME=... ./apps/android/build_android_core.sh` (Gradle этого не делает и не предупреждает) |
@@ -65,8 +65,8 @@ query/explain/path` перед каждым Read/Grep по исходникам 
 
 ## Production Server
 
-> **Статус на 2026-11-27: прод доступен, сервер и клиенты (macOS/Windows/Android) — `0.2b85`.**
-> Windows-сборка — кросс-сборка с Mac, на живой Windows не прогонялась.
+> Что запущено на проде и какие сборки лежат — `python3 scripts/deploy.py status`.
+> Windows-сборка — кросс-сборка с Mac.
 
 - API: `https://msgs.zalikus.org`; сайт: `https://msg.zalikus.org`; standalone веб-клиент: `https://msg.zalikus.org/web/`
   (ссылки `msg.zalikus.org/server/<код>` и `/profile/<имя>` nginx перенаправляет в `/web/…`).

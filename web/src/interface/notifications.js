@@ -75,6 +75,13 @@ ZaliMixin(ZaliInterface, class {
         return typeof document.hasFocus !== 'function' || document.hasFocus();
     }
 
+    /** Телефон свёрнут или экран погас: опросы и отрисовка только жгут батарею. Одного
+     *  `document.hidden` мало — вебвью без onPause «видим» всегда, а процесс в фоне живёт,
+     *  пока человек делится геопозицией или идёт звонок. */
+    isPhoneInBackground() {
+        return this.isHandheldDevice() && !this.isAppAttended();
+    }
+
     isHandheldDevice() {
         if (this.nativeBridge?.()?.transport === 'android') return true;
         if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
@@ -89,6 +96,12 @@ ZaliMixin(ZaliInterface, class {
         // Вернулись из системных настроек или окна «выбрать ещё» — доступ к фото мог
         // измениться (media_sheet.js).
         if (this.isAppAttended()) this.refreshMediaSheet?.();
+        // Пока телефон был в фоне, опросы стояли и карта не рисовалась — догоняем.
+        if (this.isAppAttended() && this.isHandheldDevice()) {
+            this.renderGeoView?.();
+            void this.refreshPresence?.();
+            void this.refreshMeDeviceActivity?.();
+        }
         this.reportClientPresence?.();
         // Вернулись в приложение — сокет сигналинга звонков в вебвью мог умереть, пока оно
         // было в фоне. `visibilitychange` на Android не приходит (WebView без onPause
@@ -151,8 +164,7 @@ ZaliMixin(ZaliInterface, class {
         if (this.S.navMode === 'servers') {
             const key = this.currentServerChatKey();
             if (key && this.isServerChatVisible(key) && Number(this.S.channelUnread?.[key] || 0) > 0) {
-                this.S.channelUnread[key] = 0;
-                changed = true;
+                changed = this.clearChannelUnread(key);
             }
         } else {
             const peer = this.S.current;
@@ -726,7 +738,7 @@ ZaliMixin(ZaliInterface, class {
             const AudioCtx = window.AudioContext || window.webkitAudioContext;
             if (!AudioCtx) return;
             try {
-                this.sound.ctx = this.sound.ctx || new AudioCtx();
+                this.sound.ctx = this.sound.ctx || this.createSoundContext(AudioCtx);
                 this.sound.ctx.resume?.().catch(() => {});
                 this.sound.unlocked = true;
                 this.scheduleSoundPrewarm?.();
@@ -740,11 +752,18 @@ ZaliMixin(ZaliInterface, class {
         document.addEventListener('touchstart', unlock, true);
     }
 
+    // Контекст звуков живёт до перезапуска, а его частота без параметра — частота устройства
+    // вывода в момент создания. Bluetooth-гарнитура в телефонном режиме дала бы 16 кГц навсегда:
+    // уведомления и звук приложения в демонстрации остались бы глухими и после звонка.
+    createSoundContext(AudioCtx) {
+        try { return new AudioCtx({ sampleRate: 48000 }); } catch (e) { return new AudioCtx(); }
+    }
+
     ensureSoundContext() {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         if (!AudioCtx) return null;
         if (!this.sound.ctx || this.sound.ctx.state === 'closed') {
-            this.sound.ctx = new AudioCtx();
+            this.sound.ctx = this.createSoundContext(AudioCtx);
             this.sound.bus = null;
         }
         if (this.sound.ctx.state === 'suspended') {
@@ -929,6 +948,11 @@ ZaliMixin(ZaliInterface, class {
     markConversationRead(isChannel, keyOrPeer) {
         const key = String(keyOrPeer || '').trim();
         if (!key) return;
+        // Комментарии всех постов лежат в одном канале: прочитана только открытая ветка (spaces.js).
+        if (isChannel && this.spaceByCommentKey?.(key)) {
+            this.markSpaceThreadRead(key);
+            return;
+        }
         const list = isChannel ? this.S.serverChats?.[key] : this.S.chats?.[key];
         if (!Array.isArray(list)) return;
         // Часы устройства врут: не считаем своё неотправленное эхо (время локальное) и «будущее».
@@ -950,7 +974,7 @@ ZaliMixin(ZaliInterface, class {
     // no notification and no unread badge, which was the root cause of notifications
     // being rare and arriving with a huge delay: most messages land via catch-up
     // after a WS drop, not via the live push that used to be the only notify trigger.
-    notifyBackgroundMessage({ sender, text, attachmentCount = 0, serverId = null, channelId = null, peer = null, messageId = '', timestamp = null, catchUp = false }) {
+    notifyBackgroundMessage({ sender, text, attachmentCount = 0, serverId = null, channelId = null, peer = null, messageId = '', timestamp = null, catchUp = false, postId = '' }) {
         const from = String(sender || '').trim();
         // Без учёта регистра: логин в сообщении и в сессии пишут по-разному (Android хранит
         // последнего вошедшего в нижнем регистре), и своё сообщение считалось чужим.
@@ -972,6 +996,8 @@ ZaliMixin(ZaliInterface, class {
         if (catchUp) {
             const sentAt = this.messageTimestampValue(timestamp);
             if (sentAt > 0 && sentAt <= this.readMarkFor(this.readMarkKey({ isChannel, peer: muteKey, key: muteKey }))) return;
+            // Комментарий: ветки читаются по отдельности, у каждого поста своя отметка.
+            if (postId && sentAt > 0 && sentAt <= this.readMarkFor(`${muteKey}#${postId}`)) return;
         }
         if (isChannel) {
             this.S.channelUnread = this.S.channelUnread || {};
@@ -1025,9 +1051,18 @@ ZaliMixin(ZaliInterface, class {
         const conversation = isChannelMessage ? `${serverId}:${channelId}` : `dm:${from}`;
         const unreadNow = isChannelMessage ? (this.S.channelUnread || {})[conversation] : (this.S.unread || {})[from];
         const count = Math.max(1, Number(unreadNow) || 0);
+        // Группа или канал: заголовок — название, автор — в тексте (spaces.js). Оболочки
+        // показывают `title`, если он есть, иначе собирают заголовок по-своему.
+        const space = isChannelMessage ? this.spaceNotification(serverId, channelId, from, text, attachmentCount) : null;
+        const title = space?.title || '';
+        if (space) {
+            text = space.text;
+            attachmentCount = 0;
+        }
         this.postNativeMessage({
             type: NativeMessageTypes.SHOW_NOTIFICATION,
             sender: from,
+            title,
             text,
             attachmentCount,
             serverId: serverId || null,
@@ -1054,6 +1089,7 @@ ZaliMixin(ZaliInterface, class {
             silent,
             force,
             count,
+            title,
         });
     }
 
@@ -1082,7 +1118,7 @@ ZaliMixin(ZaliInterface, class {
     // in service-worker.js by re-showing silently. Tagged per conversation with
     // renotify, so a long-backgrounded tab alerts on each message without piling up
     // one entry per message in the OS notification centre.
-    showBrowserNotification({ sender, text, attachmentCount = 0, serverId = null, channelId = null, messageId = '', silent = false, force = false, count = 1 }) {
+    showBrowserNotification({ sender, text, attachmentCount = 0, serverId = null, channelId = null, messageId = '', silent = false, force = false, count = 1, title: spaceTitle = '' }) {
         if (this.hasNativeBridge()) return;
         if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
         if (this.isAppAttended()) return;
@@ -1090,7 +1126,7 @@ ZaliMixin(ZaliInterface, class {
         const from = String(sender || '').trim();
         if (!from) return;
         const isChannel = !!(serverId && channelId);
-        const title = isChannel ? `${from} в канале` : from;
+        const title = spaceTitle || (isChannel ? `${from} в канале` : from);
         const preview = this.notificationBodyFor(text, attachmentCount);
         const options = {
             body: count > 1 ? `Новых сообщений: ${count} · ${preview}` : preview,

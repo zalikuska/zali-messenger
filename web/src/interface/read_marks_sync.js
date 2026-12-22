@@ -114,6 +114,16 @@ ZaliMixin(ZaliInterface, class {
         let changed = false;
         let serversChanged = false;
         for (const key of keys) {
+            // Отметка ветки комментариев (`<сервер>:<канал>#<пост>`): счётчик — у канала целиком.
+            const hash = key.indexOf('#');
+            if (hash > 0) {
+                const channelKey = key.slice(0, hash);
+                if (Number(this.S.channelUnread?.[channelKey] || 0) > 0 && this.clearChannelUnread(channelKey)) {
+                    changed = true;
+                    serversChanged = true;
+                }
+                continue;
+            }
             const mark = this.readMarkFor(key);
             const isDm = key.startsWith('dm:');
             const bucket = isDm ? this.S.unread : this.S.channelUnread;

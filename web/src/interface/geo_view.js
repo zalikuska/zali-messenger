@@ -38,7 +38,8 @@ ZaliMixin(ZaliInterface, class {
         }
         this.collapseActiveCallView?.();
         this.mobileHubPushReset?.();
-        document.getElementById('viewMap')?.classList.add('active');
+        // Открытая однажды карта дальше стоит за краем готовой, как Хаб и ZaliCoin (style.css: .is-warm).
+        document.getElementById('viewMap')?.classList.add('active', 'is-warm');
         this.syncRingingCallPlacement?.();
         const tbChat = document.getElementById('tbChat');
         if (tbChat) tbChat.textContent = 'Карта';
@@ -47,10 +48,17 @@ ZaliMixin(ZaliInterface, class {
         this.syncMobileChrome?.();
         this.renderVoiceCallStrip?.();
         this.syncSidebarPanel?.();
-        this.geoEnsureMap();
-        this.renderGeoView();
-        void this.geoRefresh();
-        this.geoSyncWatch();
+        // Карта ещё не создана: MapLibre — мегабайт разбора и запуск WebGL, 300–500 мс главного
+        // потока. В обработчике касания это съедало весь въезд экрана.
+        const start = () => {
+            if (!this.geoViewActive()) return;
+            this.geoEnsureMap();
+            this.renderGeoView();
+            void this.geoRefresh();
+            this.geoSyncWatch();
+        };
+        if (this.geo?.map) start();
+        else this.afterMobileTransition(start);
     }
 
     /** Другой экран открывается — карта уходит (зовут openChatView/openHubView/… в mobile.js). */
@@ -202,8 +210,8 @@ ZaliMixin(ZaliInterface, class {
             case 'zoom-out': geo.map?.zoomBy(-1); break;
             case 'locate': this.geoLocateMe(); break;
             case 'new': this.openGeoCircleDialog(); break;
-            case 'sheet-menu': this.geoSetSheet(this.geoSheetState() === 'closed' ? 'peek' : 'closed'); break;
-            case 'sheet': if (Date.now() - (this._geoSheetSwiped || 0) > 400) this.geoToggleSheet(); break;
+            case 'sheet-menu': this.outsideInteraction(() => this.geoSetSheet(this.geoSheetState() === 'closed' ? 'peek' : 'closed')); break;
+            case 'sheet': if (Date.now() - (this._geoSheetSwiped || 0) > 400) this.outsideInteraction(() => this.geoToggleSheet()); break;
             case 'collapse': this.geoTogglePanelCollapsed(); break;
             case 'toggle':
                 geo.expanded = geo.expanded === circleId ? '' : circleId;
@@ -314,9 +322,48 @@ ZaliMixin(ZaliInterface, class {
     geoSetSheet(state) {
         const panel = document.getElementById('geoPanel');
         if (!panel) return;
+        const prev = this.geoSheetState();
+        const animate = prev !== state && prev !== 'closed'
+            && this.isMobileLayout?.() && !panel.classList.contains('is-in-sidebar')
+            && !document.hidden && !this.motionReduced?.() && typeof panel.animate === 'function';
+        const from = animate ? panel.getBoundingClientRect().top : 0;
+        this._geoSheetSettle?.();
         panel.classList.toggle('is-open', state === 'open');
         panel.classList.toggle('is-closed', state === 'closed');
         panel.querySelector('[data-geo-act="sheet"]')?.setAttribute('aria-expanded', String(state === 'open'));
+        if (animate) this.geoAnimateSheet(panel, from, state);
+    }
+
+    /**
+     * Лист прижат к низу, и содержимое в нём идёт сверху, поэтому рост высоты неотличим от
+     * сдвига листа полной высоты: раскладка — один раз, едет transform в композиторе.
+     * Переход max-height пересчитывал раскладку листа каждый кадр, пока под ним рисуется
+     * карта. При сворачивании лист до конца движения держит полную высоту (.is-folding),
+     * иначе снизу открылась бы дыра.
+     */
+    geoAnimateSheet(panel, from, state) {
+        // Место листа без transform: у закрытого класс is-closed уже сдвинул его за край.
+        const top = () => panel.offsetParent.getBoundingClientRect().top + panel.offsetTop;
+        const closing = state === 'closed';
+        const rest = closing ? 0 : top();
+        if (!closing && Math.abs(rest - from) < 1) return;
+        // Класс — до первого чтения места: он же снимает CSS-переход transform, спорящий с нашим.
+        const folding = state !== 'open';
+        if (folding) panel.classList.add('is-folding');
+        const base = folding ? top() : rest;
+        const to = closing ? '100%' : `${rest - base}px`;
+        const anim = panel.animate(
+            [{ transform: `translateY(${from - base}px)` }, { transform: `translateY(${to})` }],
+            { duration: 260, easing: 'cubic-bezier(.2,.8,.2,1)' },
+        );
+        const settle = () => {
+            if (this._geoSheetSettle !== settle) return;
+            this._geoSheetSettle = null;
+            anim.cancel();
+            panel.classList.remove('is-folding');
+        };
+        this._geoSheetSettle = settle;
+        anim.onfinish = settle;
     }
 
     geoToggleSheet() {
@@ -352,7 +399,9 @@ ZaliMixin(ZaliInterface, class {
 
     renderGeoView({ peopleOnly = false } = {}) {
         if (!this.geo) return;
-        if (!this.geoViewActive()) return;
+        // Вкладка «Карта» остаётся открытой и в свёрнутом приложении — рисовать (и качать
+        // тайлы) там незачем; на возврате рисует onNativeAppFocusChange.
+        if (!this.geoViewActive() || this.isPhoneInBackground?.()) return;
         const geo = this.geo;
         // Первая своя точка и нет сохранённого вида — встать на неё.
         if (geo.myPos && geo.map && ((!geo.hadSavedView && !geo.userMoved && !geo.centeredOnce) || geo.locateWanted)) {

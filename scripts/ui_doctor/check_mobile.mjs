@@ -109,10 +109,11 @@ for (const view of ['openHubView', 'openZaliCoinView', 'openSettingsView']) {
 // подписи двоились. Теперь анимируются сами зарегистрированные переменные.
 check('--tx/--tw/--tg зарегистрированы (@property)',
     ['--tx', '--tw', '--tg'].every((v) => new RegExp(`@property ${v} \\{`).test(css)));
-check('капсула анимирует переменные, а не transform/scale',
-    /\.mobile-dock-thumb\s*\{[^}]*transition:\s*--tx[^;]*,\s*--tw[^;]*,\s*--tg/.test(css)
+// С 0.2b125 обе едут через transform (композитор) с одной кривой и длительностью.
+check('капсула и копия подписей едут одной кривой по transform',
+    /\.mobile-dock-thumb\s*\{[^}]*transition:\s*transform (\.\d+s cubic-bezier\([^)]*\))[\s\S]*?\.mobile-dock-ink\s*\{[^}]*transition:\s*transform \1/.test(css)
     && !/\.mobile-dock-thumb\s*\{[^}]*\n\s*scale:/.test(css));
-check('копия подписей стоит по тем же --tx/--tg', /\.mobile-dock-ink\s*\{[^}]*left:\s*calc\(var\(--ink-x[^)]*\)\s*-\s*var\(--tx[^)]*\)\s*\+\s*var\(--tg/.test(css));
+check('копия подписей сдвинута против капсулы на -tx', /\.mobile-dock-ink\s*\{[^}]*transform:\s*translate3d\(calc\(-1 \* var\(--tx/.test(css));
 // Граница по скрытому пункту (offsetLeft = 0) выпускала капсулу за док.
 check('граница капсулы — по видимым пунктам', /filter\(\(b\) => b\.offsetWidth > 0\)/.test(method(mobile, 'setupMobileDockDrag')));
 check('разделы едут за капсулой (веб-док)', /mobilePagerStart\?\.\(/.test(mobile) && /mobilePagerMove\?\.\(/.test(mobile) && /mobilePagerEnd\?\.\(/.test(mobile));

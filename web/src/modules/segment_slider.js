@@ -128,10 +128,14 @@
         const same = Math.abs(fromRect.left - to.left) < .5 && Math.abs(fromRect.top - to.top) < .5
             && Math.abs(fromRect.width - to.width) < .5;
         if (same || reducedMotion()) { dropThumb(track, thumb); return; }
-        const anim = thumb.animate([
-            { transform: `translate3d(${fromRect.left}px, ${fromRect.top}px, 0)`, width: `${fromRect.width}px`, height: `${fromRect.height}px` },
-            { transform: `translate3d(${to.left}px, ${to.top}px, 0)`, width: `${to.width}px`, height: `${to.height}px` },
-        ], { duration: DURATION, easing: EASING });
+        // Размер — в кадрах, только если он и правда меняется: с width/height весь переезд,
+        // вместе с transform, считался в главном потоке, а кнопки почти всегда равной ширины.
+        const resized = Math.abs(fromRect.width - to.width) >= .5 || Math.abs(fromRect.height - to.height) >= .5;
+        const frame = (r) => ({
+            transform: `translate3d(${r.left}px, ${r.top}px, 0)`,
+            ...(resized ? { width: `${r.width}px`, height: `${r.height}px` } : {}),
+        });
+        const anim = thumb.animate([frame(fromRect), frame(to)], { duration: DURATION, easing: EASING });
         thumb.__zsegAnim = anim;
         anim.onfinish = () => { if (thumb.__zsegAnim === anim) dropThumb(track, thumb); };
     }

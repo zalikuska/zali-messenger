@@ -315,6 +315,9 @@
             const w = this.root.clientWidth;
             const h = this.root.clientHeight;
             this.rect = null;
+            // Экран спрятан (display:none) — размера нет. Пережимать холст WebGL в ноль и обратно значило
+            // рисовать всю карту заново при каждом открытии вкладки (V2036: 16–25 потерянных кадров из 60).
+            if (!w || !h) return;
             if (w === this.width && h === this.height) return;
             this.width = w;
             this.height = h;

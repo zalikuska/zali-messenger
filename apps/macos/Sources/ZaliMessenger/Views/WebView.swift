@@ -2656,7 +2656,8 @@ struct WebView {
                         channelId: channelId,
                         silent: silent,
                         conversation: conversation,
-                        unreadCount: unreadCount
+                        unreadCount: unreadCount,
+                        title: dict["title"] as? String
                     )
                     // Входящий звонок (notifyIncomingCall в voice_call.js): иконка в доке
                     // прыгает, пока приложение не активируют, — звонок не теряется за

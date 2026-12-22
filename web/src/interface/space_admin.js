@@ -135,7 +135,9 @@ ZaliMixin(ZaliInterface, class {
         if (!state || !server || !modal) return;
         const w = this.spaceAdminWords(server);
         const scrollTop = modal.querySelector('.sa-body')?.scrollTop || 0;
-        const focusField = document.activeElement?.getAttribute?.('data-sa-field') || '';
+        const focused = document.activeElement;
+        const focusField = focused?.getAttribute?.('data-sa-field') || '';
+        const caret = focusField && typeof focused.selectionStart === 'number' ? [focused.selectionStart, focused.selectionEnd] : null;
         const tabs = this.spaceAdminSections(server).map(([id, label]) => `
             <button type="button" class="sa-tab${state.section === id ? ' is-active' : ''}" data-sa="tab" data-sa-id="${this.esc(id)}" role="tab" aria-selected="${state.section === id ? 'true' : 'false'}">
                 <span>${this.esc(label)}</span>${id === 'members' && state.members.length ? `<em class="sm-count">${state.members.length}</em>` : ''}
@@ -156,7 +158,10 @@ ZaliMixin(ZaliInterface, class {
             </div>`;
         const body = modal.querySelector('.sa-body');
         if (body) body.scrollTop = scrollTop;
-        if (focusField) modal.querySelector(`[data-sa-field="${focusField}"]`)?.focus({ preventScroll: true });
+        const field = focusField ? modal.querySelector(`[data-sa-field="${focusField}"]`) : null;
+        field?.focus({ preventScroll: true });
+        // Состав мог смениться, пока человек печатает: курсор остаётся на месте.
+        if (field && caret) try { field.setSelectionRange(caret[0], caret[1]); } catch (e) { /* поле без выделения */ }
         this.updateSpaceAdminSaveBar();
     }
 
@@ -177,7 +182,8 @@ ZaliMixin(ZaliInterface, class {
             .map(hex => `<button type="button" class="sm-swatch${state.draft.color === hex ? ' is-active' : ''}" data-sa="color" data-sa-id="${this.esc(hex)}" style="--sw:${this.esc(hex)}" aria-label="Цвет ${this.esc(hex)}"></button>`).join('');
         const address = handle
             ? `<button type="button" class="sa-handle" data-sa="copy-link"><span>@${this.esc(handle)}</span><small>${state.copied ? 'Ссылка скопирована' : 'Нажмите, чтобы скопировать ссылку'}</small></button>`
-            : `<p class="sm-note">${w.channel ? 'Закрытый канал' : 'Закрытая группа'}: войти можно только по приглашению. Пригласить — из меню ⋯ в списке чатов.</p>`;
+            : `<p class="sm-note">${w.channel ? 'Закрытый канал' : 'Закрытая группа'}: войти можно только по приглашению.</p>
+                <button type="button" class="btn-flat sa-invite" data-sa="invite">Пригласить</button>`;
         return `
             <section class="sm-group">
                 <h3 class="sm-group-title">Оформление</h3>
@@ -343,6 +349,7 @@ ZaliMixin(ZaliInterface, class {
             } catch (e) { /* буфер недоступен — ссылка остаётся у пригласителя */ }
             return;
         }
+        if (action === 'invite') return this.inviteToServer(server.id);
         if (action === 'save') return this.spaceAdminSave();
         if (action === 'avatar-remove') return this.spaceAdminRemoveAvatar();
         if (action === 'promote') return this.spaceAdminSetRole(id, 'admin');
@@ -376,7 +383,7 @@ ZaliMixin(ZaliInterface, class {
                     color: state.draft.color,
                 }),
             });
-            if (!res.ok) throw new Error(await res.text() || 'Не удалось сохранить');
+            if (!res.ok) throw new Error(await this.responseErrorText(res, 'Не удалось сохранить'));
             await this.loadServers({ silent: true });
             this.scheduleServerAssetRefresh();
         } catch (e) {
@@ -407,7 +414,7 @@ ZaliMixin(ZaliInterface, class {
         if (!server) return;
         try {
             const res = await this.apiFetch(this.apiRoutes.servers.assets(server.id, 'avatar'), { method: 'DELETE' });
-            if (!res.ok && res.status !== 204) throw new Error(await res.text() || 'Не удалось убрать картинку');
+            if (!res.ok && res.status !== 204) throw new Error(await this.responseErrorText(res, 'Не удалось убрать картинку'));
             this.clearServerAssetCache(server.id, 'avatar');
             await this.loadServers({ silent: true });
             this.scheduleServerAssetRefresh();
@@ -437,7 +444,7 @@ ZaliMixin(ZaliInterface, class {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ username, role }),
             });
-            if (!res.ok) throw new Error(await res.text() || 'Не удалось изменить роль');
+            if (!res.ok) throw new Error(await this.responseErrorText(res, 'Не удалось изменить роль'));
             await this.spaceAdminReloadMembers();
         } catch (e) {
             this.spaceAdminFail(e, 'Не удалось изменить роль');
@@ -457,7 +464,7 @@ ZaliMixin(ZaliInterface, class {
         if (!ok) return;
         try {
             const res = await this.apiFetch(this.apiRoutes.servers.member(state.serverId, username), { method: 'DELETE' });
-            if (!res.ok && res.status !== 204) throw new Error(await res.text() || 'Не удалось убрать');
+            if (!res.ok && res.status !== 204) throw new Error(await this.responseErrorText(res, 'Не удалось убрать'));
             await this.spaceAdminReloadMembers();
         } catch (e) {
             this.spaceAdminFail(e, 'Не удалось убрать');
@@ -472,13 +479,16 @@ ZaliMixin(ZaliInterface, class {
             confirmLabel: 'Удалить',
         });
         if (!ok) return;
+        this._leavingSpaceId = server.id;
         try {
             const res = await this.apiFetch(this.apiRoutes.servers.byId(server.id), { method: 'DELETE' });
-            if (!res.ok && res.status !== 204) throw new Error(await res.text() || 'Не удалось удалить');
+            if (!res.ok && res.status !== 204) throw new Error(await this.responseErrorText(res, 'Не удалось удалить'));
             this.closeSpaceAdmin();
             await this.loadServers({ silent: true });
         } catch (e) {
             this.spaceAdminFail(e, 'Не удалось удалить');
+        } finally {
+            this._leavingSpaceId = '';
         }
     }
 
@@ -491,10 +501,8 @@ ZaliMixin(ZaliInterface, class {
         });
         if (!ok) return;
         try {
-            const res = await this.apiFetch(this.apiRoutes.servers.membership(server.id), { method: 'DELETE' });
-            if (!res.ok && res.status !== 204) throw new Error(await res.text() || 'Не удалось выйти');
+            await this.leaveServerMembership(server);
             this.closeSpaceAdmin();
-            await this.loadServers({ silent: true });
         } catch (e) {
             this.spaceAdminFail(e, 'Не удалось выйти');
         }

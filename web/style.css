@@ -788,7 +788,7 @@ body[data-ui-v2="off"] #mobileHubBtn {
     pointer-events: none;
     will-change: transform;
     transform: translate3d(4px, 0, 0);
-    transition: transform .58s cubic-bezier(.22, .61, .36, 1), width .28s var(--ease-out), box-shadow .28s var(--ease-out);
+    transition: transform .58s cubic-bezier(.22, .61, .36, 1), box-shadow .28s var(--ease-out);
 }
 
 body[data-ui-v2="on"] .hub-segment-nav {
@@ -828,7 +828,7 @@ body[data-ui-v2="on"] .mode-switch {
     stroke-width: 1.9;
     stroke-linecap: round;
     stroke-linejoin: round;
-    transition: transform .22s cubic-bezier(.2, 1.2, .24, 1), stroke-width .22s var(--ease-out);
+    transition: transform .22s cubic-bezier(.2, 1.2, .24, 1);
 }
 
 .hub-segment-btn:hover {
@@ -1466,24 +1466,47 @@ body.is-mobile-layout .view.active {
    display:none каждый тап по доку заново считал стили/раскладку экрана и растеризовал его
    на GPU одной задачей 30–60 мс (Adreno 610), то есть пропуск 2–4 кадров в начале
    перехода при свободном главном потоке (трасса 2026-12-19). .main обрезает по краю
-   (overflow:hidden), а inert (mobile_pager.js) убирает экран из фокуса и скринридера. */
-body.is-mobile-layout :is(#viewHub, #viewZaliCoin):not(.active):not(.is-under) {
+   (overflow:hidden), а aria-hidden (mobile_pager.js) убирает экран из скринридера. */
+body.is-mobile-layout:not([data-warm-screens="off"]) :is(#viewHub, #viewZaliCoin, #viewMap.is-warm):not(.active):not(.is-under) {
     display: grid;
     transform: translate3d(0, 115%, 0);
-    pointer-events: none;
+}
+/* Слой постоянный — иначе он снимается на паркинге и заводится (и рисуется) заново на каждом открытии. opacity —
+   ради view-enter: проявление на ходу заводило слой прозрачности и снимало его в конце, и экран дважды
+   рисовался целиком (V2036, 2026-12-22: 10 кусков на вход → 0). */
+body.is-mobile-layout:not([data-warm-screens="off"]) :is(#viewHub, #viewZaliCoin, #viewMap.is-warm) {
+    will-change: transform, opacity;
+}
+/* То же — для того, что движется в правке Хаба и у листа карты: слой, заведённый на время анимации, рисовал
+   экран под собой заново на старте и в конце (выход из правки: 3,3 потерянных кадра → 1,0; лист вниз: 1,5 → 0). */
+body.is-mobile-layout #hubGrid .hub-tile-art,
+body.is-mobile-layout .gm-panel {
+    will-change: transform;
+}
+body.is-mobile-layout #hubGrid :is(.hub-tile-text, .hub-tile-value),
+body.is-mobile-layout .hub-tools {
+    will-change: opacity;
+}
+/* Настройка — про телефон: на компьютере экраны и так гаснут, держать нечего. */
+body:not(.is-mobile-layout) .warm-screens-toggle {
+    display: none;
+}
+/* Тот же тип раскладки, что у открытой карты: смена grid ↔ block строит её заново вместе со слоями — четыре
+   полноэкранных куска растра в кадре перехода. .view — ради веса: он обязан перебить общее правило выше. */
+body.is-mobile-layout:not([data-warm-screens="off"]) #viewMap.view.is-warm:not(.active) {
+    display: block;
 }
 
 /* Чат на телефоне тоже не гасится display:none, пока открыт другой экран (Хаб, ZaliCoin, настройки):
    с display:none каждый возврат на «Чаты» заново пристёгивал к раскладке все пузыри ленты
    (1902 «Added to layout» на 6 возвратов против 147 с этим правилом) и давал задачу ~60 мс в
-   первом кадре перехода. Раскладка остаётся готовой, но экран не рисуется (visibility:hidden,
-   значит и не растеризуется), стоит за правым краем и не ловит касания. */
+   первом кадре перехода. Раскладка остаётся готовой, экран стоит за правым краем — там же, где и
+   при открытом списке. visibility и pointer-events здесь не ставить: оба наследуются, и каждая смена
+   .active пересчитывала стили всех пузырей ленты; за краем касаний и так нет. */
 body.is-mobile-layout #viewChat:not(.active) {
     display: flex;
     flex-direction: column;
     transform: translate3d(100%, 0, 0) !important;
-    visibility: hidden;
-    pointer-events: none;
 }
 
 #viewChat {
@@ -4152,9 +4175,9 @@ html[data-appearance="light"] .theme-violet { --swatch: #803af0; }
     align-items: flex-start;
     justify-content: center;
     padding: 0;
+    /* Без размытия: .server-modal непрозрачна и закрывает слой целиком — размывались
+       пиксели, которых не видно, на каждом кадре появления окна. */
     background: rgba(var(--scrim-rgb),calc(.78 * var(--scrim-k)));
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
     overflow-y: auto;
 }
 
@@ -5910,6 +5933,14 @@ span.msg-sender:hover {
 #msgs > .msg.msg-defer {
     content-visibility: hidden;
     contain-intrinsic-block-size: var(--msg-defer-h, 90px);
+}
+/* Телефон, повторное открытие: строка стоит на своём месте с точной высотой прошлого показа, а
+   содержимое получает на подъезде (viewport.js: rememberedLazyRows). */
+#msgs > .msg.msg-lazy {
+    content-visibility: hidden;
+    box-sizing: border-box;
+    flex: none;
+    height: var(--msg-defer-h);
 }
 
 .reaction-menu {
@@ -7941,19 +7972,6 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
     }
 }
 
-@keyframes avatar-pulse {
-    0% {
-        box-shadow:
-            0 0 0 1px rgba(var(--accent-rgb),calc(.10 * var(--glow-k))),
-            0 0 0 0 rgba(var(--accent-rgb),calc(.18 * var(--glow-k)));
-    }
-    100% {
-        box-shadow:
-            0 0 0 1px rgba(var(--accent-rgb),calc(.18 * var(--glow-k))),
-            0 0 0 4px rgba(var(--accent-rgb),calc(.08 * var(--glow-k)));
-    }
-}
-
 @keyframes badge-pop {
     0% {
         opacity: 0;
@@ -8035,15 +8053,12 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
 @keyframes auth-pop {
     0% {
         transform: translateY(22px) scale(.96);
-        filter: blur(2px);
     }
     70% {
         transform: translateY(-2px) scale(1.01);
-        filter: blur(0);
     }
     100% {
         transform: translateY(0) scale(1);
-        filter: blur(0);
     }
 }
 
@@ -8245,12 +8260,11 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
            for why this isn't calc(var(--mnav)) driven. */
         transform: translateX(0);
         transition: transform .24s cubic-bezier(.2,.8,.2,1);
-        /* Promoted only while a gesture is actually driving the transform.
-           A permanent will-change keeps a full-screen composited layer alive
-           for the whole session — two of them, with .sidebar below — which on
-           a phone is GPU memory spent on something that moves for a quarter of
-           a second at a time. The running .24s transition promotes the element
-           by itself. */
+        /* Свой слой — постоянно, а не на время движения. Слой, который появляется с
+           переходом и снимается после него, стоит двух полных перерисовок экрана:
+           Paint 25–40 мс + растр ровно в конце каждого открытия и закрытия чата
+           (профиль V2036, 2026-12-21). Один полноэкранный слой памяти дешевле. */
+        will-change: transform;
     }
 
     .mobile-backdrop {
@@ -9770,30 +9784,33 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
 /* Заполнение: полоска коротко раздувается и вспыхивает, потом оседает.
    backwards, а не both: до своей очереди в каскаде полоска остаётся пустой,
    а после анимации возвращается к обычным стилям — и наведение снова работает. */
+/* Рост и вспышка — двумя анимациями: вместе с цветом и тенью transform ушёл бы из композитора. */
 .zc-charge.is-pop::before {
-    animation: zc-charge-pop .62s cubic-bezier(.3, 1.4, .4, 1) backwards;
+    animation: zc-charge-pop .62s cubic-bezier(.3, 1.4, .4, 1) backwards, zc-charge-flash .62s cubic-bezier(.3, 1.4, .4, 1) backwards;
     animation-delay: var(--zc-pop-delay, 0ms);
 }
 
 .zc-charges-meter.is-pop i {
-    animation: zc-charge-pop .62s cubic-bezier(.3, 1.4, .4, 1) backwards;
+    animation: zc-charge-pop .62s cubic-bezier(.3, 1.4, .4, 1) backwards, zc-charge-flash .62s cubic-bezier(.3, 1.4, .4, 1) backwards;
     animation-delay: var(--zc-pop-delay, 0ms);
 }
 
 @keyframes zc-charge-pop {
+    0% { transform: scale(1, 1); }
+    38% { transform: scale(1.06, 2.5); }
+    100% { transform: scale(1, 1); }
+}
+@keyframes zc-charge-flash {
     0% {
         background: rgba(var(--ink-rgb),.09);
-        transform: scale(1, 1);
         box-shadow: 0 0 0 rgba(var(--accent-rgb),calc(0 * var(--glow-k)));
     }
     38% {
         background: var(--lime);
-        transform: scale(1.06, 2.5);
         box-shadow: 0 0 10px rgba(var(--accent-rgb),calc(.45 * var(--glow-k)));
     }
     100% {
         background: rgba(var(--accent-rgb), .85);
-        transform: scale(1, 1);
         box-shadow: 0 0 0 rgba(var(--accent-rgb),calc(0 * var(--glow-k)));
     }
 }
@@ -9810,16 +9827,12 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
 }
 
 .zc-charges-count.is-bump {
-    animation: zc-count-bump .5s var(--ease-out) backwards;
+    animation: zc-count-bump .5s var(--ease-out) backwards, zc-count-flash .5s var(--ease-out) backwards;
     animation-delay: var(--zc-pop-delay, 0ms);
 }
 
-@keyframes zc-count-bump {
-    40% {
-        transform: scale(1.2);
-        color: var(--accent-fg);
-    }
-}
+@keyframes zc-count-bump { 40% { transform: scale(1.2); } }
+@keyframes zc-count-flash { 40% { color: var(--accent-fg); } }
 
 /* Подсказка «кому ушло» — над полоской, в стиле всплывающих меню. Крайние
    прижимаются к краю, чтобы не вылезать за карточку. */
@@ -10514,9 +10527,6 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
     .attach-btn:active,
     .coin-transfer-btn:active { transform: scale(.88); }
 
-    /* App-bars settle in when a screen becomes visible. */
-    .sidebar-head,
-    #viewChat .chat-hdr { transition: padding-top .2s var(--m-spring); }
 }
 
 
@@ -12617,7 +12627,10 @@ body[data-design-mode="focus"] .msg.out.group-end .bubble { border-top-right-rad
 
 /* В личном диалоге собеседник один, и его имя над каждой группой — повтор
    шапки; аватар у последнего пузыря группы и так говорит, чья реплика. */
-body[data-nav-mode="dm"] #msgs .msg:not(.notice) .msg-sender {
+/* Признак — на самой ленте (message_list.js), а не data-nav-mode на body: тот меняется касанием
+   вкладки, и чат, стоящий за краем экрана, целиком перерисовывался на каждое «Чаты ↔ Сервера». */
+#msgs[data-view="dm"] .msg:not(.notice) .msg-sender,
+#msgs[data-view="posts"] .msg:not(.notice) .msg-sender {
     display: none;
 }
 
@@ -13320,6 +13333,34 @@ body[data-design-mode="focus"] #viewZaliCoin {
    Постоянная маска — обычный композитный слой без перерисовки (замер на V2036 2026-12-19:
    провалов >33 мс на 12 тапов 3–8 вместо 8–11, >50 мс — 2–4 вместо 5–10). */
 
+/* Телефон, светлая тема: то же растворение двумя полосками цвета фона. .main там однотонный (var(--bg) !important),
+   и картинка совпадает попиксельно (V2036: разница ≤ 3 из 255), а маска — отдельный слой во весь экран и лишний
+   проход на кадр: вкладки 1,3% потерь с ней и 0,5% без неё (2026-12-22). В тёмной теме под Хабом свечение, полоски
+   видны (до 18 из 255) — там маска. Ширина — как у --edge-fade-* на .hub-view выше. */
+html[data-appearance="light"] body.is-mobile-layout :is(#viewHub, #viewZaliCoin) > .hub-view {
+    -webkit-mask-image: none;
+    mask-image: none;
+}
+html[data-appearance="light"] body.is-mobile-layout :is(#viewHub, #viewZaliCoin)::before,
+html[data-appearance="light"] body.is-mobile-layout :is(#viewHub, #viewZaliCoin)::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    z-index: 1;
+    pointer-events: none;
+}
+html[data-appearance="light"] body.is-mobile-layout :is(#viewHub, #viewZaliCoin)::before {
+    top: 0;
+    height: calc(var(--m-safe-top) + 12px);
+    background: linear-gradient(to bottom, var(--bg), transparent);
+}
+html[data-appearance="light"] body.is-mobile-layout :is(#viewHub, #viewZaliCoin)::after {
+    bottom: 0;
+    height: calc(var(--m-safe-bottom) + 28px);
+    background: linear-gradient(to top, var(--bg), transparent);
+}
+
 body[data-design-mode="focus"] .hub-view {
     gap: 12px;
 }
@@ -13570,11 +13611,6 @@ body[data-design-mode="focus"] .auth-card {
 @keyframes focus-live-dot {
     0%, 100% { opacity: 1; }
     50% { opacity: .3; }
-}
-
-@keyframes focus-ring-wave {
-    0% { box-shadow: 0 0 0 0 rgba(var(--accent-rgb),calc(.55 * var(--glow-k))); }
-    100% { box-shadow: 0 0 0 16px rgba(var(--accent-rgb),calc(0 * var(--glow-k))); }
 }
 
 /* ── Карточка звонка: исходящий, входящий, «Присоединиться» ───────────── */
@@ -23628,13 +23664,18 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
 /* Обновление пришло по сокету, пока приложение открыто: ярлык на секунду «вспыхивает»
    кольцом своего цвета и чуть подпрыгивает (updates.js, pulseTitlebarUpdate). */
 .tb-brand.is-update.is-arrived {
-    animation: tbUpdateArrive 1.6s var(--ease-out) 1;
+    animation: tbUpdateArrive 1.6s var(--ease-out) 1, tbUpdateRing 1.6s var(--ease-out) 1;
 }
 @keyframes tbUpdateArrive {
-    0%   { transform: translateY(-6px) scale(.94); opacity: 0; box-shadow: 0 0 0 0 currentColor; }
-    25%  { transform: translateY(0) scale(1.06); opacity: 1; box-shadow: 0 0 0 0 currentColor; }
-    45%  { transform: scale(1); box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 45%, transparent); }
-    100% { transform: scale(1); box-shadow: 0 0 0 14px color-mix(in srgb, currentColor 0%, transparent); }
+    0%   { transform: translateY(-6px) scale(.94); opacity: 0; }
+    25%  { transform: translateY(0) scale(1.06); opacity: 1; }
+    45%, 100% { transform: scale(1); opacity: 1; }
+}
+/* Кольцо — отдельно: box-shadow рисуется в главном потоке и увёл бы за собой прыжок. */
+@keyframes tbUpdateRing {
+    0%, 25% { box-shadow: 0 0 0 0 currentColor; }
+    45%  { box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 45%, transparent); }
+    100% { box-shadow: 0 0 0 14px color-mix(in srgb, currentColor 0%, transparent); }
 }
 @media (prefers-reduced-motion: reduce) {
     .tb-brand.is-update.is-arrived { animation: none; }
@@ -23750,9 +23791,6 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
     body.mobile-nav-animating {
         --m-glass: none;
     }
-    body.mobile-nav-animating #viewChat {
-        will-change: transform;
-    }
 
     /* ── Прокрутка: вертикаль — компоновщику, горизонталь — жестам ──────────
        Жесты слушают касания пассивно (mobile.js) и не могут отменить прокрутку
@@ -23773,6 +23811,32 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
     html body .contacts .contact {
         content-visibility: auto;
         contain-intrinsic-size: auto 66px;
+    }
+    /* Первые экраны списка — всегда нарисованы: список, уехавший за край вместе с .sidebar, терял рисунок
+       строк (они «за экраном») и на каждом возврате на вкладку рисовался заново, 4–12 кусков. */
+    html body .contacts > :nth-child(-n+24) {
+        content-visibility: visible;
+    }
+
+    /* Подсветка нажатия — сразу, без плавной перекраски. Слой списка — вся его высота, и каждый кадр
+       перехода background рисовал его на GPU заново: 18–33 куска на одно касание строки против 2
+       (V2036, 2026-12-22). Так начинались и открытие чата, и каждая прокрутка списка. */
+    html body .contacts .contact,
+    html body .contacts .sidebar-channel {
+        transition: none;
+    }
+    /* Кнопка дока: движение — на композиторе, цвет — сразу (его всё равно закрывает капсула).
+       Плавный цвет перерисовывал слой дока вместе с его тенью каждый кадр переключения. */
+    html body .mobile-dock .mobile-dock-btn {
+        transition: transform .22s cubic-bezier(.2,1.1,.3,1);
+        /* Свой слой — постоянно (195×125, ~100 КБ на кнопку): слой, который заводится на время нажатия,
+           заставляет перерисовать весь док с тенью дважды — при появлении и при исчезновении. */
+        will-change: transform;
+    }
+    /* То же для списка: на каждом переходе .sidebar и #contacts получали новые слои и рисовались с нуля
+       (4 + 4–12 кусков), хотя картинка в них не менялась. */
+    html body .sidebar {
+        will-change: transform;
     }
 
     /* ── ЧАТ ──────────────────────────────────────────────────────────────── */
@@ -24436,6 +24500,12 @@ html body[data-design-mode] #viewChat .discord-media-shell.discord-media-shell-i
     gap: 16px;
     max-width: 1120px;
     margin: 0 auto;
+}
+
+/* Донатор (подписчик канала): боковой колонки нет — форма одна, на всю ширину окна. */
+.tr-overlay.is-donor .tr-layout {
+    grid-template-columns: minmax(0, 1fr);
+    max-width: none;
 }
 
 .tr-main,
@@ -25592,7 +25662,11 @@ body[data-decor-art="off"] .tr-hero-art {
         padding: 2px 0 8px;
     }
 
-    html body[data-design-mode][data-nav-mode="servers"] .m-server-bar > * {
+    /* Правая часть селектора — всегда класс, не `*`: у правила «атрибут body … > *» нет признака,
+       по которому движок нашёл бы затронутые узлы, и смена data-nav-mode («Чаты» ↔ «Сервера»)
+       пересчитывала стили ВСЕЙ страницы — 72–78 мс на касание (профиль V2036, 2026-12-21).
+       Проверка — perf_doctor/check_css_invalidation.mjs. */
+    html body[data-design-mode][data-nav-mode="servers"] .m-server-bar > :is(.server-rail, .m-server-card) {
         grid-area: slot;
         min-width: 0;
     }
@@ -25648,6 +25722,12 @@ body[data-decor-art="off"] .tr-hero-art {
     html body[data-design-mode] .m-server-card-back svg {
         width: 22px;
         height: 22px;
+    }
+
+    /* Кольцо выбора на время перехода (animateMobileServerBarRing). */
+    .m-server-ring {
+        position: absolute;
+        pointer-events: none;
     }
 
     /* Снимок старых каналов поверх новых на время замены. */
@@ -26782,17 +26862,27 @@ html[data-appearance="light"] .auth-art .aa-hole { fill: rgba(var(--ink-rgb),.7)
     opacity: .6;
 }
 
-.sb-bar.is-loading .sb-url {
-    background-image: linear-gradient(90deg, rgba(var(--accent-rgb), .0), rgba(var(--accent-rgb), .55), rgba(var(--accent-rgb), .0));
-    background-size: 40% 2px;
-    background-repeat: no-repeat;
-    background-position: 0 100%;
+/* Бегущая черта загрузки — своим слоем и transform: background-position перерисовывал
+   адресную строку на каждом кадре всё время, пока грузится страница. */
+.sb-bar.is-loading .sb-url-form {
+    position: relative;
+}
+.sb-bar.is-loading .sb-url-form::after {
+    content: "";
+    position: absolute;
+    bottom: 0;
+    left: 14px;
+    width: calc((100% - 28px) * .4);
+    height: 2px;
+    background: linear-gradient(90deg, rgba(var(--accent-rgb), .0), rgba(var(--accent-rgb), .55), rgba(var(--accent-rgb), .0));
+    pointer-events: none;
     animation: sbLoading 1.1s linear infinite;
 }
 
 @keyframes sbLoading {
-    from { background-position: -40% 100%; }
-    to { background-position: 140% 100%; }
+    0% { transform: translateX(0); opacity: 0; }
+    18%, 82% { opacity: 1; }
+    100% { transform: translateX(150%); opacity: 0; }
 }
 
 .sb-profile {
@@ -28886,10 +28976,6 @@ html[data-appearance="light"] #hubViolationBody {
    (.is-report-anim); при перетаскивании и прокрутке — без задержки. */
 @keyframes rp-shift-in { from { transform: translateX(calc(-1 * var(--rp-gutter, 52px))); } }
 @keyframes rp-shift-out { from { transform: translateX(var(--rp-gutter, 52px)); } }
-@keyframes rp-unfold {
-    from { clip-path: inset(50% 0 50% 0 round 0 14px 14px 0); opacity: 0; }
-    to { clip-path: inset(0 0 0 0 round 0 14px 14px 0); opacity: 1; }
-}
 @keyframes rp-fade-in { from { opacity: 0; } }
 /* Через свойство scale: место кольца на рельсе задано свойством translate (оно
    применяется раньше scale и не масштабируется). */
@@ -28926,8 +29012,10 @@ html[data-appearance="light"] #hubViolationBody {
     animation: rb-rise .2s var(--ease-out) backwards;
 }
 
-.rp-band {
-    animation: rp-unfold .24s var(--ease-out) backwards;
+/* Раскрытие полосы и доезд высоты — reportGlideBox (transform), не CSS. */
+.rp-band,
+.rp-rail {
+    transform-origin: 0 0;
 }
 
 .rp-rail {
@@ -28961,13 +29049,8 @@ html[data-appearance="light"] #hubViolationBody {
     pointer-events: none;
 }
 
-#viewChat.is-report-anim .rp-band {
-    transition: transform .18s var(--ease-out), height .18s var(--ease-out),
-        border-color .15s var(--ease-out), background-color .15s var(--ease-out);
-}
-
-#viewChat.is-report-anim :is(.rp-rail, .rp-grip, .rp-anchor) {
-    transition: transform .18s var(--ease-out), translate .18s var(--ease-out), height .18s var(--ease-out);
+#viewChat.is-report-anim :is(.rp-grip, .rp-anchor) {
+    transition: transform .18s var(--ease-out), translate .18s var(--ease-out);
 }
 
 .report-bar {
@@ -29461,8 +29544,8 @@ html[data-appearance="light"] #hubViolationBody {
 }
 .wt-step.is-entering .wt-b--out { animation-name: wt-bubble-out; }
 
-@keyframes wt-step-in { from { opacity: 0; transform: translateX(28px); filter: blur(1px); } }
-@keyframes wt-step-in-back { from { opacity: 0; transform: translateX(-28px); filter: blur(1px); } }
+@keyframes wt-step-in { from { opacity: 0; transform: translateX(28px); } }
+@keyframes wt-step-in-back { from { opacity: 0; transform: translateX(-28px); } }
 @keyframes wt-step-out { to { opacity: 0; transform: translateX(-24px); } }
 @keyframes wt-step-out-back { to { opacity: 0; transform: translateX(24px); } }
 @keyframes wt-rise { from { opacity: 0; transform: translateY(10px); } }
@@ -31721,6 +31804,13 @@ body[data-design-mode="focus"] .raffle-modal {
     border: 1.5px solid rgba(var(--accent-fg-rgb), .9);
     opacity: 0;
 }
+/* Волна расходится от круга: рамка сразу конечного размера (76 × 3.2), растёт transform. */
+.dl-wave {
+    width: 243px;
+    height: 243px;
+    margin: -121.5px 0 0 -121.5px;
+    border-width: 2px;
+}
 .dl-badge {
     width: 76px;
     height: 76px;
@@ -33362,10 +33452,29 @@ html body[data-design-mode]:not([data-msg-side="one"]) #viewChat .msg.out:not(.s
     margin-left: -6px;
     border-radius: 50%;
     overflow: hidden;
-    background: color-mix(in srgb, currentColor 16%, transparent);
+    /* Непрозрачный фон: соседние кружки перекрываются. */
+    background: color-mix(in srgb, var(--text) 22%, var(--bg));
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--text) 8%, var(--bg));
+}
+/* Аватарка группы и канала заполняет отведённый круг: сама .server-avatar всегда 40px, и на телефоне
+   в списке она висела квадратом внутри серого круга, а у поста не помещалась. */
+.msg-ava .server-avatar,
+.space-row .ava .server-avatar {
+    width: 100%;
+    height: 100%;
+    border-radius: inherit;
 }
 .space-comments-ava:first-child {
     margin-left: 0;
+}
+.space-comments-ava .avatar-fallback {
+    width: 100%;
+    height: 100%;
+    display: grid;
+    place-items: center;
+    color: var(--text);
+    font-size: 11px;
+    font-weight: 700;
 }
 .space-comments-ava .avatar-img {
     width: 100%;
@@ -33389,6 +33498,10 @@ html body[data-design-mode]:not([data-msg-side="one"]) #viewChat .msg.out:not(.s
     height: 8px;
     border-radius: 50%;
     background: var(--accent, #cbff00);
+}
+/* Черта «N комментариев» под постом в ветке: отделяет пост канала от ответов людей. */
+.space-thread-sep {
+    margin-top: 14px;
 }
 .space-thread-back {
     align-self: flex-start;
@@ -33439,6 +33552,18 @@ html body[data-design-mode]:not([data-msg-side="one"]) #viewChat .msg.out:not(.s
 }
 
 /* Профиль группы/канала в колонке справа (spaces.js: renderSpaceProfileBody): участники строками с аватаркой. */
+.ps-row-link {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+.ps-row-link:hover .ps-value {
+    color: var(--accent-fg);
+}
 .ps-member-ava {
     flex: none;
     width: 36px;
@@ -33479,6 +33604,7 @@ html body[data-design-mode]:not([data-msg-side="one"]) #viewChat .msg.out:not(.s
 .sa-avatar-big > *, .sa-avatar > * { width: 100%; height: 100%; object-fit: cover; }
 .sa-avatar-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .sa-file { display: inline-flex; align-items: center; cursor: pointer; }
+.sa-invite { justify-self: start; }
 .sa-savebar { display: flex; justify-content: flex-end; }
 .sa-handle {
     display: grid; gap: 2px; padding: 12px 16px; border: 0; border-radius: 14px;
@@ -34786,11 +34912,17 @@ body[data-geo-sidebar] .sidebar-settings {
         max-height: calc(min(34%, 280px) + var(--gm-dock-room));
         padding-bottom: var(--gm-dock-room);
         border-radius: 24px 24px 0 0;
-        transition: max-height .26s var(--ease-out, ease-out), transform .26s var(--ease-out, ease-out), visibility .26s;
+        /* Высота меняется без перехода: движение листа — transform (geoAnimateSheet). */
+        transition: transform .26s var(--ease-out, ease-out), visibility .26s;
     }
 
-    .gm-panel.is-open {
+    .gm-panel.is-open,
+    .gm-panel.is-folding {
         max-height: calc(100% - 64px);
+    }
+
+    .gm-panel.is-folding {
+        transition: visibility .26s;
     }
 
     /* Закрыт совсем — открывается кнопкой меню в полоске справа (.gm-ctrl-menu). */

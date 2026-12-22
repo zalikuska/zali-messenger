@@ -31,11 +31,13 @@ final class GeoLocationService: NSObject, CLLocationManagerDelegate {
         let manager = self.manager ?? {
             let m = CLLocationManager()
             m.delegate = self
-            m.desiredAccuracy = kCLLocationAccuracyBest
             m.distanceFilter = 5
             self.manager = m
             return m
         }()
+        // Энергия уходит на точность, а не на фильтр расстояния: лучшая нужна только на
+        // открытой вкладке «Карта» (`prompt`), для передачи кругам хватает сотни метров.
+        manager.desiredAccuracy = prompt ? kCLLocationAccuracyBest : kCLLocationAccuracyHundredMeters
         switch manager.authorizationStatus {
         case .notDetermined:
             // Ответ придёт в locationManagerDidChangeAuthorization — там и начнём.

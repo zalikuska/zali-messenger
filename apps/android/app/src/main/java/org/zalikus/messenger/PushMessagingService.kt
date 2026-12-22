@@ -85,11 +85,26 @@ class PushMessagingService : FirebaseMessagingService() {
             })
         }
 
+        // Группа или канал: заголовок — название, автор — в тексте. У поста автора нет вовсе:
+        // имя из архива сюда не берём, иначе пуш раскрыл бы, кто его написал.
+        val spaceTitle = data["spaceTitle"].orEmpty()
+        val isPost = data["spaceKind"] == "post"
+        val shownSender = if (isPost) sender else payload?.sender?.ifEmpty { null } ?: sender
+        val attachmentCount = payload?.attachments?.size ?: 0
+        val text = payload?.text.orEmpty()
+        val shownText = when {
+            spaceTitle.isEmpty() -> text
+            text.isBlank() && attachmentCount == 0 -> data["body"].orEmpty()
+            isPost -> MessageNotifier.bodyFor(MessageNotifier.plainPost(text), attachmentCount)
+            else -> "$shownSender: ${MessageNotifier.bodyFor(text, attachmentCount)}"
+        }
+
         MessageNotifier.show(
             context = applicationContext,
-            sender = payload?.sender?.ifEmpty { null } ?: sender,
-            text = payload?.text.orEmpty(),
-            attachmentCount = payload?.attachments?.size ?: 0,
+            sender = shownSender,
+            text = shownText,
+            attachmentCount = if (spaceTitle.isEmpty()) attachmentCount else 0,
+            title = spaceTitle,
             serverId = serverId,
             channelId = channelId,
             messageId = messageId,

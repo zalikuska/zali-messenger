@@ -100,8 +100,9 @@ ZaliMixin(ZaliInterface, class {
                 // 4. Расходится: волны от края круга, сам круг раскрывается и растворяется.
                 waves.forEach((ring, i) => {
                     run(ring, [
-                        { transform: 'scale(1)', opacity: 0.75, borderWidth: '2px' },
-                        { transform: 'scale(3.2)', opacity: 0, borderWidth: '0.5px' },
+                        // Круг сразу конечного размера (.dl-wave): линия не толстеет без анимации рамки.
+                        { transform: 'scale(.3125)', opacity: 0.75 },
+                        { transform: 'scale(1)', opacity: 0 },
                     ], { duration: 760, delay: 1180 + i * 120, easing: EASE_OUT, fill: 'forwards' });
                 });
                 run(badge, [

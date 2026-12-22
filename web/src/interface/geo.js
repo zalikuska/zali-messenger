@@ -25,6 +25,10 @@ const GEO_BLOB_VERSION = 1;
 const GEO_SEND_MIN_MS = 5000;
 const GEO_SEND_MIN_METERS = 15;
 const GEO_SEND_HEARTBEAT_MS = 60000;
+// Телефон в фоне: каждая отправка будит радиомодуль, поэтому реже и с порогом не меньше
+// погрешности замера (дрожание сетевой точки — не движение).
+const GEO_SEND_BG_MIN_MS = 25000;
+const GEO_SEND_BG_MIN_METERS = 30;
 /** Сколько ждать повторного запроса входящих ключей у одного отправителя. */
 const GEO_KEY_REFRESH_MS = 60000;
 const GEO_TILE_CACHE = 320;
@@ -463,9 +467,13 @@ ZaliMixin(ZaliInterface, class {
         const now = Date.now();
         if (!force && last) {
             const since = now - last.at;
-            if (since < GEO_SEND_MIN_MS) return;
+            const away = !!this.isPhoneInBackground?.();
+            if (since < (away ? GEO_SEND_BG_MIN_MS : GEO_SEND_MIN_MS)) return;
             const moved = window.ZaliGeoMap ? window.ZaliGeoMap.distance(last, pos) : Infinity;
-            if (moved < GEO_SEND_MIN_METERS && since < GEO_SEND_HEARTBEAT_MS) return;
+            const threshold = away
+                ? Math.max(GEO_SEND_BG_MIN_METERS, Math.min(pos.acc || 0, 100))
+                : GEO_SEND_MIN_METERS;
+            if (moved < threshold && since < GEO_SEND_HEARTBEAT_MS) return;
         }
         geo.sending = true;
         try {

@@ -55,6 +55,8 @@ ZaliMixin(ZaliInterface, class {
             sender,
             text: String(parsed.text || '').slice(0, ZaliInterface.REPLY_QUOTE_MAX_CHARS),
             attachmentCount: Number(parsed.attachmentCount || 0) || 0,
+            // Комментарий канала: пост, под которым он стоит (spaces.js).
+            ...(parsed.root ? { root: String(parsed.root).trim() } : {}),
         };
     }
 
@@ -88,7 +90,7 @@ ZaliMixin(ZaliInterface, class {
         // original is not in this client's history at all.
         const target = quote.id ? ` data-reply-target="${this.esc(quote.id)}"` : '';
         return `<div class="msg-quote"${target} role="button" tabindex="0">
-            <span class="msg-quote-author">${this.esc(quote.sender)}</span>
+            <span class="msg-quote-author">${this.esc(this.messageSenderLabel(quote.sender))}</span>
             <span class="msg-quote-text">${this.esc(this.replyQuotePreview(quote))}</span>
         </div>`;
     }
@@ -217,7 +219,7 @@ ZaliMixin(ZaliInterface, class {
             wrap.innerHTML = '';
             return;
         }
-        const title = edit ? 'Редактирование' : `Ответ ${this.esc(reply.sender)}`;
+        const title = edit ? 'Редактирование' : `Ответ ${this.esc(this.messageSenderLabel(reply.sender))}`;
         const preview = edit
             ? this.replyQuotePreview({ text: edit.originalText })
             : this.replyQuotePreview(reply);

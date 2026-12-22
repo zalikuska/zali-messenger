@@ -237,7 +237,9 @@ ZaliMixin(ZaliInterface, class {
         if (type === 'server_structure_changed') {
             clearTimeout(this._serverStructureTimer);
             this._serverStructureTimer = setTimeout(() => {
-                void this.loadServers({ silent: true }).catch(() => {});
+                void this.loadServers({ silent: true })
+                    .then(() => this.refreshSpacePanels(String(payload.serverId || '')))
+                    .catch(() => {});
             }, 250);
             return true;
         }
@@ -575,7 +577,7 @@ ZaliMixin(ZaliInterface, class {
                     // Удалено, пока страница истории была в пути (deleted_sync.js).
                     if (msgId && this.isTombstonedMessage?.(msgId)) continue;
                     const clientId = String(msg.clientId || msg.client_id || '').trim();
-                    if (clientId && this.finalizePendingMessage(clientId, msgId, { render: false, timestamp: msg.timestamp })) {
+                    if (clientId && this.finalizePendingMessage(clientId, msgId, { render: false, timestamp: msg.timestamp, peerHint: peer })) {
                         this.dropPendingOutbox(clientId);
                         this.adoptAttachmentPayloads(arr, { msgId, clientId, attachments: normalizedAttachments });
                         // clientId есть у любого своего сообщения после загрузки истории, так что
@@ -1122,9 +1124,11 @@ ZaliMixin(ZaliInterface, class {
         const shouldRender = found.serverKey
             ? found.serverKey === this.currentServerChatKey()
             : found.peer === this.S.current;
-        if (shouldRender) {
+        if (shouldRender || this.spaceFeedShowsCommentsOf?.(found.serverKey)) {
             this.scheduleRenderMessages();
         }
+        // Удалили последнее сообщение — превью и порядок строк в списке чатов меняются.
+        if (found.serverKey) this.renderContacts();
         return true;
     }
 

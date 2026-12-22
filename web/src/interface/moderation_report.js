@@ -87,6 +87,30 @@ ZaliMixin(ZaliInterface, class {
         this.reportFlash(st.view, 'is-report-anim', 240);
     }
 
+    /**
+     * Полоса зоны и рельс доезжают до новой высоты масштабом (transform), а не переходом
+     * height: тот пересчитывал раскладку ленты каждый кадр. Доезд — только на дискретной
+     * правке (.is-report-anim, см. reportAnimate); новая полоса раскрывается от середины.
+     */
+    reportGlideBox(st, el, x, y, h, { unfold = false } = {}) {
+        const prev = el.__rpBox;
+        if (prev && Math.abs(prev.y - y) < 0.5 && Math.abs(prev.h - h) < 0.5) return;
+        el.__rpBox = { y, h };
+        el.__rpAnim?.cancel();
+        el.__rpAnim = null;
+        if (!h || this.motionReduced?.() || typeof el.animate !== 'function') return;
+        const at = (top, k) => `translate(${x}px, ${top}px) scaleY(${k})`;
+        const easing = 'cubic-bezier(.2,.8,.2,1)';
+        if (!prev) {
+            if (unfold) {
+                el.__rpAnim = el.animate([{ transform: at(y + h / 2, 0), opacity: 0 }, { transform: at(y, 1), opacity: 1 }],
+                    { duration: 240, easing });
+            }
+        } else if (!st.drag && st.view.classList.contains('is-report-anim')) {
+            el.__rpAnim = el.animate([{ transform: at(prev.y, prev.h / h) }, { transform: at(y, 1) }], { duration: 180, easing });
+        }
+    }
+
     startReportMode(messageId) {
         const id = String(messageId || '').trim();
         const list = this.reportCurrentList();
@@ -732,11 +756,13 @@ ZaliMixin(ZaliInterface, class {
             const els = this.reportZoneEls(st, zone.key, zone.kind);
             els.zone.hidden = !g;
             els.band.hidden = !g;
-            if (!g) return;
+            if (!g) { els.band.__rpBox = null; return; }
             const active = st.active === zone.kind;
             els.zone.classList.toggle('is-active', active);
             els.band.classList.toggle('is-active', active);
-            els.band.style.cssText = `left:${left}px;width:${right - left}px;transform:translateY(${g.top}px);height:${Math.max(12, g.bottom - g.top)}px`;
+            const bandH = Math.max(12, g.bottom - g.top);
+            els.band.style.cssText = `left:${left}px;width:${right - left}px;transform:translateY(${g.top}px);height:${bandH}px`;
+            this.reportGlideBox(st, els.band, 0, g.top, bandH, { unfold: true });
             els.band.dataset.cut = `${g.cutTop ? 'top' : ''}${g.cutBottom ? 'bottom' : ''}`;
             els.band.dataset.join = `${g.joinTop ? 'top' : ''}${g.joinBottom ? 'bottom' : ''}`;
             // Рельс между ручками, ручки — на линиях границ зоны.
@@ -744,7 +770,9 @@ ZaliMixin(ZaliInterface, class {
             const top = els.zone.querySelector('[data-edge="top"]');
             const bottom = els.zone.querySelector('[data-edge="bottom"]');
             rail.style.transform = `translate(${railX - 2}px, ${x.gripTop}px)`;
-            rail.style.height = `${Math.max(0, x.gripBottom - x.gripTop)}px`;
+            const railH = Math.max(0, x.gripBottom - x.gripTop);
+            rail.style.height = `${railH}px`;
+            this.reportGlideBox(st, rail, railX - 2, x.gripTop, railH);
             top.hidden = g.cutTop || jointed.has(`${zone.key}:top`);
             bottom.hidden = g.cutBottom || jointed.has(`${zone.key}:bottom`);
             top.style.transform = `translate(${railX - 22}px, ${x.gripTop - 22}px)`;

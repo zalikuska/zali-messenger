@@ -61,6 +61,7 @@ import kotlin.random.Random
 class NativeBridge(private val context: Context, private val webView: WebView) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val deliverySeq = java.util.concurrent.atomic.AtomicInteger()
 
     /**
      * Секрет моста на жизнь этого вебвью. `addJavascriptInterface` отдаёт
@@ -681,6 +682,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
                 messageId = dict.optString("messageId", "").trim(),
                 silent = dict.optBoolean("silent", false),
                 alertAgain = dict.optBoolean("force", false),
+                title = dict.optString("title", "").trim(),
             )
         }
     }
@@ -1012,16 +1014,15 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
             }
             "get" -> store.io.execute {
                 val dataUrl = store.get(storage, key)
-                val js = if (dataUrl != null) {
+                val json = if (dataUrl != null) {
                     // data URL проверен isSafeDataUrl: встаёт между кавычками как есть, без
                     // второго прохода экранирования по мегабайтам.
-                    val head = JSONObject().put("requestId", requestId).put("ok", true)
-                    "window.loader && window.loader.bus.send('zali_interface:native_response', Object.assign($head, {dataUrl: \"$dataUrl\"}));"
+                    val head = JSONObject().put("requestId", requestId).put("ok", true).toString()
+                    head.dropLast(1) + ",\"dataUrl\":\"" + dataUrl + "\"}"
                 } else {
-                    val payload = JSONObject().put("requestId", requestId).put("ok", false).put("error", "Нет байтов вложения")
-                    "window.loader && window.loader.bus.send('zali_interface:native_response', $payload);"
+                    JSONObject().put("requestId", requestId).put("ok", false).put("error", "Нет байтов вложения").toString()
                 }
-                mainHandler.post { webView.evaluateJavascript(js, null) }
+                deliverJson("window.loader && window.loader.bus.send('zali_interface:native_response', ", json, ");")
             }
             else -> if (requestId.isNotEmpty()) sendNativeResponse(requestId, false, error = "Неизвестная операция")
         }
@@ -1035,8 +1036,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
             if (data != null) put("data", data)
             if (error != null) put("error", error)
         }
-        val js = "window.loader && window.loader.bus.send('zali_interface:native_response', $payload);"
-        mainHandler.post { webView.evaluateJavascript(js, null) }
+        deliverJson("window.loader && window.loader.bus.send('zali_interface:native_response', ", payload.toString(), ");")
     }
 
     // MARK: - Message sending (ZaliCoreBridge pack + multipart upload)
@@ -2412,12 +2412,13 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
         messageId: String,
         silent: Boolean = false,
         alertAgain: Boolean = false,
+        title: String = "",
     ) {
         if (!hasNotificationPermission()) {
             requestNotificationPermissionIfNeeded()
             return
         }
-        MessageNotifier.show(context, sender, text, attachmentCount, serverId, channelId, messageId, silent, alertAgain)
+        MessageNotifier.show(context, sender, text, attachmentCount, serverId, channelId, messageId, silent, alertAgain, title = title)
     }
 
     private fun emitTenorResolution(requestId: String, sourceUrl: String, mediaUrl: String?, mimeType: String?, kind: String?) {
@@ -2862,9 +2863,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
             put("messages", messages)
             if (partial) put("partial", true)
         }
-        mainHandler.post {
-            webView.evaluateJavascript("window.loadServerHistory && window.loadServerHistory($payload);", null)
-        }
+        deliverJson("window.loadServerHistory && window.loadServerHistory(", payload.toString(), ");")
     }
 
     /** Окно переписки канала: страница самых новых (`newest_first`), в ответе — по возрастанию времени.
@@ -3021,7 +3020,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
                     }
                     delta.delivered(rendered.mapNotNull { it.optString("id", "").trim().ifEmpty { null } })
                     if (isChannel) emitServerHistory(serverId!!, channelId!!, JSONArray(rendered))
-                    else mainHandler.post { webView.evaluateJavascript("window.loadHistory && window.loadHistory(${JSONArray(rendered)});", null) }
+                    else deliverJson("window.loadHistory && window.loadHistory(", JSONArray(rendered).toString(), ");")
                     respond(true, records.size)
                 }
             }
@@ -3198,7 +3197,40 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
     private fun emitDmHistory(messages: JSONArray, continuation: Boolean, partial: Boolean = false) {
         val prefix = (if (continuation) "window.__zaliHistoryContinuation = true; " else "") +
             (if (partial) "window.__zaliHistoryPartial = true; " else "")
-        mainHandler.post { webView.evaluateJavascript("${prefix}window.loadHistory && window.loadHistory($messages);", null) }
+        deliverJson("${prefix}window.loadHistory && window.loadHistory(", messages.toString(), ");")
+    }
+
+    /**
+     * Данные в страницу: `before` + json + `after`, не останавливая экран.
+     *
+     * Главный поток рисует кадры, а раньше на нём шли и сериализация (JSONArray внутри шаблона в
+     * `mainHandler.post { … }`), и передача мегабайт base64 одной строкой: 598 и 194 мс замершего экрана на
+     * одну переписку с фото (трассы V2036, 2026-12-22). Поэтому json приходит сюда готовой строкой, а
+     * крупный уходит кусками — между ними Looper успевает отдать кадр (сообщения vsync идут вне очереди).
+     * Порядок доставок сохраняется: последний скрипт встаёт в ту же очередь после своих кусков.
+     */
+    private fun deliverJson(before: String, json: String, after: String) {
+        if (json.length <= DELIVERY_CHUNK_CHARS) {
+            val js = before + json + after
+            mainHandler.post { webView.evaluateJavascript(js, null) }
+            return
+        }
+        val slot = "p" + deliverySeq.incrementAndGet()
+        var parts = 0
+        var from = 0
+        while (from < json.length) {
+            var to = minOf(from + DELIVERY_CHUNK_CHARS, json.length)
+            // Не резать суррогатную пару: половинка не переживёт перекодировку на пути в страницу.
+            if (to < json.length && Character.isHighSurrogate(json[to - 1])) to -= 1
+            val js = "((window.__zaliParts = window.__zaliParts || {}).$slot = window.__zaliParts.$slot || []).push(${JSONObject.quote(json.substring(from, to))});"
+            mainHandler.post { webView.evaluateJavascript(js, null) }
+            parts += 1
+            from = to
+        }
+        // Страница перезагрузилась посреди передачи — кусков не хватает; новая попросит историю сама.
+        val js = "(() => { const all = window.__zaliParts || {}; const parts = all.$slot; delete all.$slot; " +
+            "if (!parts || parts.length !== $parts) return; const data = JSON.parse(parts.join('')); ${before}data$after })();"
+        mainHandler.post { webView.evaluateJavascript(js, null) }
     }
 
     /** Sequentially downloads + decrypts every record (mirrors macOS's `for record in
@@ -3623,9 +3655,7 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
             }
             // evaluateJavascript must be called on the main thread — this method now
             // runs on cryptoExecutor.
-            mainHandler.post {
-                webView.evaluateJavascript("window.receiveMessage && window.receiveMessage($messagePayload);", null)
-            }
+            deliverJson("window.receiveMessage && window.receiveMessage(", messagePayload.toString(), ");")
         } finally {
             archiveFile.delete()
             tempDir.deleteRecursively()
@@ -3874,6 +3904,9 @@ class NativeBridge(private val context: Context, private val webView: WebView) {
 
     companion object {
         private const val LAST_USERNAME_KEY = "last_username"
+
+        /** Кусок deliverJson: 256 Ки символов главный поток передаёт за несколько мс. */
+        private const val DELIVERY_CHUNK_CHARS = 256 * 1024
 
         /** Сколько ждать ответа на пробу сокета после смены сети (kickConnections). */
         private const val WS_KICK_PROBE_TIMEOUT_MS = 5_000L

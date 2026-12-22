@@ -56,7 +56,9 @@ ZaliMixin(ZaliInterface, class {
         const me = this.myName();
         const peers = Array.from(new Set([...(this.S.contacts || []), this.S.current].filter(Boolean)))
             .filter(name => name && name !== me);
-        if (!peers.length) {
+        // Группы и каналы, куда можно писать (в чужом канале посты пишут админы — spaces.js).
+        const spaces = this.spaceServers().filter(server => this.canPostToChannel(server, { id: server.space.postChannelId }));
+        if (!peers.length && !spaces.length) {
             this.addLogEntry({ type: 'WARN', msg: 'Некому переслать: список контактов пуст', ts: new Date().toLocaleTimeString() });
             return;
         }
@@ -74,6 +76,15 @@ ZaliMixin(ZaliInterface, class {
                 </div>
             </div>`;
         const list = overlay.querySelector('.forward-dialog-list');
+        for (const server of spaces) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'btn-flat forward-dialog-item';
+            btn.setAttribute('role', 'option');
+            btn.dataset.space = server.id;
+            btn.innerHTML = `<span class="space-kind-glyph" aria-hidden="true">${this.uiIcon(server.space.kind === 'channel' ? 'megaphone' : 'users')}</span>${this.esc(server.name || 'Без названия')}`;
+            list.appendChild(btn);
+        }
         for (const name of peers) {
             const btn = document.createElement('button');
             btn.type = 'button';
@@ -93,12 +104,13 @@ ZaliMixin(ZaliInterface, class {
         };
         overlay.addEventListener('click', (e) => {
             if (e.target === overlay || e.target.closest('[data-forward-cancel]')) { close(); return; }
-            const item = e.target.closest('[data-peer]');
+            const item = e.target.closest('[data-peer], [data-space]');
             if (!item) return;
-            const peer = item.dataset.peer;
+            const { peer, space } = item.dataset;
             close();
             // switchChat сбрасывает черновик и цитату — кладём пересылаемое уже после него.
-            this.switchChat(peer);
+            if (space) this.openSpace(space);
+            else this.switchChat(peer);
             this.S.editDraft = null;
             this.S.replyDraft = null;
             this.renderComposerContext?.();

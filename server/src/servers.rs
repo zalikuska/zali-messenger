@@ -140,6 +140,7 @@ pub(crate) async fn build_server_response(
         can_manage,
         can_move_members,
         member_count,
+        created_at: server.created_at,
         online_count: None,
         channels,
         space,
@@ -382,6 +383,7 @@ pub(crate) async fn build_server_responses_batch(
             can_manage,
             can_move_members,
             member_count: member_counts.get(&server_id).copied().unwrap_or(0),
+            created_at: server.created_at,
             online_count: None,
             channels,
             space: spaces.remove(&server_id),
@@ -1135,6 +1137,7 @@ pub(crate) async fn update_server(
         }
     }
 
+    crate::realtime::broadcast_server_structure(&state, &server_id).await;
     match get_server_accessibility(&state.db, &server_id).await {
         Ok(Some(updated)) => match build_server_response(&state.db, updated, &auth_user).await {
             Ok(server) => Json(server).into_response(),
@@ -1264,6 +1267,7 @@ pub(crate) async fn update_server_member(
     }
 
     crate::revalidate_server_voice(&state, &server_id).await;
+    crate::realtime::broadcast_server_membership(&state, &server_id, target).await;
     match load_server_members(&state.db, &server_id).await {
         Ok(members) => Json(serde_json::json!({ "members": members })).into_response(),
         Err(e) => {
@@ -1332,6 +1336,7 @@ pub(crate) async fn delete_server_member(
     }
 
     crate::revalidate_server_voice(&state, &server_id).await;
+    crate::realtime::broadcast_server_membership(&state, &server_id, target).await;
     match load_server_members(&state.db, &server_id).await {
         Ok(members) => Json(serde_json::json!({ "members": members })).into_response(),
         Err(e) => {
@@ -1391,6 +1396,7 @@ pub(crate) async fn leave_server(
     }
 
     crate::revalidate_server_voice(&state, &server_id).await;
+    crate::realtime::broadcast_server_membership(&state, &server_id, &auth_user).await;
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -1411,6 +1417,8 @@ pub(crate) async fn delete_server(
     if server.owner != auth_user {
         return StatusCode::FORBIDDEN.into_response();
     }
+    // После удаления участников спросить уже не у кого.
+    let audience = crate::realtime::server_audience(&state, &server_id).await;
 
     let filenames = match sqlx::query_scalar::<_, String>(
         "SELECT filename
@@ -1529,6 +1537,16 @@ pub(crate) async fn delete_server(
         error!("Ошибка удаления каналов сервера {}: {}", server_id, e);
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
+    // Вместе с группой или каналом освобождается и публичный адрес (уникальный индекс spaces.handle).
+    if let Err(e) = sqlx::query("DELETE FROM spaces WHERE server_id = ?")
+        .bind(&server_id)
+        .execute(&mut *tx)
+        .await
+    {
+        let _ = tx.rollback().await;
+        error!("Ошибка удаления группы {}: {}", server_id, e);
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     if let Err(e) = sqlx::query("DELETE FROM servers WHERE id = ?")
         .bind(&server_id)
         .execute(&mut *tx)
@@ -1545,6 +1563,7 @@ pub(crate) async fn delete_server(
     }
 
     crate::revalidate_server_voice(&state, &server_id).await;
+    crate::realtime::send_server_structure(&state, &server_id, &audience).await;
     // Delete files only after DB transaction committed successfully
     for filename in &filenames {
         let path = state.uploads_dir.join(filename);
@@ -1812,6 +1831,7 @@ pub(crate) async fn join_server_invite(
     }
 
     invite_attempt_release(&state, &auth_user, attempt);
+    crate::realtime::broadcast_server_membership(&state, &invite.server_id, &auth_user).await;
     Json(serde_json::json!({ "serverId": invite.server_id, "joined": true })).into_response()
 }
 
@@ -1881,5 +1901,8 @@ pub(crate) async fn join_server_link(
     }
 
     invite_attempt_release(&state, &auth_user, attempt);
+    if !already_in {
+        crate::realtime::broadcast_server_membership(&state, &server.id, &auth_user).await;
+    }
     Json(serde_json::json!({ "serverId": server.id, "joined": true })).into_response()
 }

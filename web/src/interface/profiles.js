@@ -126,7 +126,8 @@ ZaliMixin(ZaliInterface, class {
      */
     async openProfile(username, { editing = false, tab = '' } = {}) {
         const name = String(username || '').trim();
-        if (!name) return;
+        // «@channel» — подпись постов канала, такого человека нет (spaces.js).
+        if (!name || name === ZaliInterface.SPACE_ANON_SENDER) return;
         // Прежний оверлей выключен — вместо него колонка справа от чата.
         if (!this.profilesEnabled()) {
             void this.openProfileSide(name, { edit: editing });

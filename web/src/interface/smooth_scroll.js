@@ -35,10 +35,15 @@ ZaliMixin(ZaliInterface, class {
         if (window.__zaliSmoothWheelForce === true) return true;
         if (this.prefersReducedMotion()) return false;
         if (this.isHandheldDevice?.()) return false;
+        return this.isWebKitEngine();
+    }
+
+    /** Настоящий WebKit (macOS/iOS), а не Chromium с «AppleWebKit» в строке агента. */
+    isWebKitEngine() {
+        if (typeof navigator === 'undefined') return false;
         const ua = String(navigator.userAgent || '');
-        const webkit = /AppleWebKit/i.test(ua) && !/(Chrome|Chromium|CriOS|Edg|OPR|Android)/i.test(ua)
+        return /AppleWebKit/i.test(ua) && !/(Chrome|Chromium|Edg\/|OPR|Android)/i.test(ua)
             && typeof navigator.userAgentData === 'undefined';
-        return webkit;
     }
 
     prefersReducedMotion() {
@@ -151,9 +156,14 @@ ZaliMixin(ZaliInterface, class {
      * Капля размытия в движении на смене экранов: отдельная анимация filter поверх
      * transform той же длительности, пик в начале пути, где скорость наибольшая.
      * Возвращает Animation или null.
+     *
+     * Только WebKit. Chromium анимацию blur() компоновщику не отдаёт («фильтр сдвигает пиксели»),
+     * а вместе с ней на главный поток уходит и transform того же элемента: весь переход шёл
+     * перерисовкой и размытием полного экрана на каждом кадре — четверть кадров открытия чата
+     * терялась (профиль V2036, 2026-12-21).
      */
     motionBlurAnimate(el, { duration = 320, peak = 1, easing = 'linear' } = {}) {
-        if (!el || typeof el.animate !== 'function' || this.prefersReducedMotion()) return null;
+        if (!el || typeof el.animate !== 'function' || !this.isWebKitEngine() || this.prefersReducedMotion()) return null;
         try {
             return el.animate([
                 { filter: 'blur(0px)' },
