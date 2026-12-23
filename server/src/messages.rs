@@ -2409,17 +2409,9 @@ mod tests {
 
     use super::*;
     use crate::{build_app_state, Config};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     async fn test_state() -> Arc<AppState> {
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "zali-push-targets-test-{}-{}",
-            std::process::id(),
-            n
-        ));
+        let dir = crate::test_dirs::test_dir("push-targets");
         build_app_state(dir, Config::from_env()).await
     }
 

@@ -31,7 +31,7 @@ fn b64() -> base64::engine::general_purpose::GeneralPurpose {
 fn use_test_official_key() {
     std::env::set_var("ZALI_ADDON_OFFICIAL_PUBKEY", TEST_OFFICIAL_PUBLIC);
     // Приватная часть — чтобы сервер мог подписать одобренную заявку сам.
-    let path = std::env::temp_dir().join(format!("zali-store-official-{}.pem", std::process::id()));
+    let path = common::test_dir("store-official").with_extension("pem");
     std::fs::write(&path, TEST_OFFICIAL_PEM).unwrap();
     std::env::set_var("ZALI_ADDON_OFFICIAL_KEY_FILE", &path);
 }

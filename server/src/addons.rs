@@ -2115,13 +2115,9 @@ pub(crate) async fn total_addon_treasuries(pool: &sqlx::SqlitePool) -> Result<i6
 mod tests {
     use super::*;
     use crate::{build_app_state, Config};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     async fn test_state() -> Arc<AppState> {
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("zali-addons-test-{}-{}", std::process::id(), n));
+        let dir = crate::test_dirs::test_dir("addons");
         build_app_state(dir, Config::from_env()).await
     }
 
@@ -2174,7 +2170,7 @@ mod tests {
 
     #[test]
     fn self_signatures_round_trip_and_reject_tampering() {
-        let dir = std::env::temp_dir().join(format!("zali-signer-test-{}", std::process::id()));
+        let dir = crate::test_dirs::test_dir("signer");
         let signer = AddonSigner::load_or_create(&dir);
         let message = signature_message("self", "org.t.addon", "1.0.0", "alice", &"a".repeat(64), 1_700_000_000_000);
         let signature = signer.sign(&message).unwrap();

@@ -457,7 +457,7 @@ async fn dense_tiles_come_from_their_own_upstream() {
 
 #[tokio::test]
 async fn the_sweep_removes_what_expired() {
-    let data_dir = std::env::temp_dir().join(format!("zali-server-test-geo-sweep-{}", std::process::id()));
+    let data_dir = common::test_dir("geo-sweep");
     let state = zali_server::build_app_state(data_dir.clone(), zali_server::Config::from_env()).await;
     let router = zali_server::build_router(Arc::clone(&state));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -111,6 +111,7 @@
     "interface/voice_signal.js",
     "interface/voice_ui.js",
     "interface/voice_waves.js",
+    "interface/voice_tint.js",
     "interface/voice_mix.js",
     "interface/screen_thumb.js",
     "interface/remote_control.js",

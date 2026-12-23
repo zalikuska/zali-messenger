@@ -372,13 +372,7 @@ async fn registration_rejects_a_username_differing_only_by_case() {
 
 /// Boots a server (creating the real schema), returns its data dir and a pool.
 async fn spawn_with_pool() -> (std::path::PathBuf, sqlx::SqlitePool) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static N: AtomicU64 = AtomicU64::new(0);
-    let data_dir = std::env::temp_dir().join(format!(
-        "zali-migration-test-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
+    let data_dir = common::test_dir("migration");
     let _app = common::spawn_app_with_data_dir(data_dir.clone()).await;
     let pool = open_pool(&data_dir).await;
     (data_dir, pool)

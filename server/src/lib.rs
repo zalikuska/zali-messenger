@@ -27,6 +27,8 @@ use uuid::Uuid;
 
 // Журнал: формат, файлы server/access/errors, приглушение повторов.
 mod logging;
+#[cfg(test)]
+mod test_dirs;
 mod voice;
 // Видео звонков через сервер (selective forwarding unit) — см. sfu.rs.
 mod sfu;

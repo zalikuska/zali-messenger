@@ -5,9 +5,11 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static COUNTER: AtomicU64 = AtomicU64::new(0);
+#[path = "../../server/src/test_dirs.rs"]
+mod test_dirs;
+#[allow(unused_imports)]
+pub use test_dirs::test_dir;
 
 pub struct TestApp {
     pub addr: SocketAddr,
@@ -38,9 +40,7 @@ impl TestApp {
 /// throwaway data directory, and returns a client pointed at it. Each call
 /// is fully isolated from every other — safe to run in parallel.
 pub async fn spawn_app() -> TestApp {
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let data_dir: PathBuf =
-        std::env::temp_dir().join(format!("zali-server-test-{}-{}", std::process::id(), n));
+    let data_dir = test_dir("server");
     spawn_app_with_data_dir(data_dir).await
 }
 
@@ -56,18 +56,14 @@ pub async fn spawn_app_with_data_dir(data_dir: PathBuf) -> TestApp {
 /// Сервер с включённым гостевым режимом (анонимный запрос = `Zalikus`).
 #[allow(dead_code)]
 pub async fn spawn_app_with_guest_mode() -> TestApp {
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let data_dir: PathBuf =
-        std::env::temp_dir().join(format!("zali-server-test-{}-{}", std::process::id(), n));
+    let data_dir = test_dir("server");
     spawn_app_with_config(data_dir, zali_server::Config::from_env().with_guest_mode(true)).await
 }
 
 /// Сервер с заданным RELEASE_ADMIN_TOKEN — для операторских эндпоинтов.
 #[allow(dead_code)]
 pub async fn spawn_app_with_admin_token(token: &str) -> TestApp {
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let data_dir: PathBuf =
-        std::env::temp_dir().join(format!("zali-server-test-{}-{}", std::process::id(), n));
+    let data_dir = test_dir("server");
     spawn_app_with_config(data_dir, zali_server::Config::from_env().with_release_admin_token(token)).await
 }
 
@@ -75,9 +71,7 @@ pub async fn spawn_app_with_admin_token(token: &str) -> TestApp {
 /// (tests/moderation.rs), лимиты OpenRouter — как задаст тест.
 #[allow(dead_code)]
 pub async fn spawn_app_with_moderation(base_url: &str, per_minute: u32, per_day: u32, admin_token: &str) -> TestApp {
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let data_dir: PathBuf =
-        std::env::temp_dir().join(format!("zali-server-test-{}-{}", std::process::id(), n));
+    let data_dir = test_dir("server");
     let config = zali_server::Config::from_env()
         .with_release_admin_token(admin_token)
         .with_moderation(base_url, "test-openrouter-key", per_minute, per_day);
@@ -89,9 +83,7 @@ pub async fn spawn_app_with_moderation(base_url: &str, per_minute: u32, per_day:
 /// debug-сборки: MAIL_TRANSPORT из окружения разработчика тест не меняет.
 #[allow(dead_code)]
 pub async fn spawn_app_with_mail_outbox() -> TestApp {
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let data_dir: PathBuf =
-        std::env::temp_dir().join(format!("zali-server-test-{}-{}", std::process::id(), n));
+    let data_dir = test_dir("server");
     let mail = zali_server::MailSettings::file_outbox(data_dir.join("mail-outbox"));
     spawn_app_with_config(data_dir, zali_server::Config::from_env().with_mail(mail)).await
 }
@@ -99,9 +91,7 @@ pub async fn spawn_app_with_mail_outbox() -> TestApp {
 /// Сервер с выключенной почтой — как релиз без MAIL_TRANSPORT.
 #[allow(dead_code)]
 pub async fn spawn_app_without_mail() -> TestApp {
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let data_dir: PathBuf =
-        std::env::temp_dir().join(format!("zali-server-test-{}-{}", std::process::id(), n));
+    let data_dir = test_dir("server");
     let mail = zali_server::MailSettings::disabled();
     spawn_app_with_config(data_dir, zali_server::Config::from_env().with_mail(mail)).await
 }
@@ -109,9 +99,7 @@ pub async fn spawn_app_without_mail() -> TestApp {
 /// Сервер с ключом SteamGridDB и «API» — локальная заглушка (обложки игр, game_art.rs).
 #[allow(dead_code)]
 pub async fn spawn_app_with_steamgriddb(base_url: &str, key: &str) -> TestApp {
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let data_dir: PathBuf =
-        std::env::temp_dir().join(format!("zali-server-test-{}-{}", std::process::id(), n));
+    let data_dir = test_dir("server");
     spawn_app_with_config(data_dir, zali_server::Config::from_env().with_steamgriddb(base_url, key)).await
 }
 
@@ -124,9 +112,7 @@ pub async fn spawn_app_with_tiles(upstream: Option<String>, cache_bytes: u64) ->
 /// То же с полными настройками подложки (в том числе плотной `upstream_2x`).
 #[allow(dead_code)]
 pub async fn spawn_app_with_tile_settings(tiles: zali_server::TileSettings) -> TestApp {
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let data_dir: PathBuf =
-        std::env::temp_dir().join(format!("zali-server-test-{}-{}", std::process::id(), n));
+    let data_dir = test_dir("server");
     spawn_app_with_config(data_dir, zali_server::Config::from_env().with_tiles(tiles)).await
 }
 

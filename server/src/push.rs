@@ -1104,8 +1104,6 @@ mod tests {
     use super::*;
     use crate::{build_app_state, Config};
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
     /// FCM отклоняет сообщение целиком, если в `data` есть зарезервированный ключ.
     #[test]
     fn fcm_data_never_uses_reserved_keys() {
@@ -1138,12 +1136,7 @@ mod tests {
     }
 
     async fn test_state() -> Arc<AppState> {
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "zali-push-presence-test-{}-{}",
-            std::process::id(),
-            n
-        ));
+        let dir = crate::test_dirs::test_dir("push-presence");
         build_app_state(dir, Config::from_env()).await
     }
 

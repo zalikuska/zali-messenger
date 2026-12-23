@@ -35418,3 +35418,20 @@ body[data-geo-sidebar] .sidebar-settings {
 .media-album-row:first-child > .media-album-tile:last-child { border-top-right-radius: var(--m-bubble-r, 14px); }
 .media-album-row:last-child > .media-album-tile:first-child { border-bottom-left-radius: var(--m-bubble-r, 14px); }
 .media-album-row:last-child > .media-album-tile:last-child { border-bottom-right-radius: var(--m-bubble-r, 14px); }
+
+/* ── Плитка участника в цвете ободка аватара (interface/voice_tint.js) ──────
+   Заливку, --tile-ink и --tile-wave пишет JS на саму плитку. */
+html body[data-design-mode] .voice-tile.tinted:not(.has-video) .voice-tile-name,
+html body[data-design-mode] .voice-tile.tinted:not(.has-video) .voice-tile-mic,
+html body[data-design-mode] .voice-tile.tinted.cam-hint .voice-tile-avatar {
+    color: var(--tile-ink);
+}
+
+/* Лаймовая волна и кольца вызова на светлой или лаймовой плитке не видны. */
+html body .voice-tile.tinted .voice-wave {
+    color: var(--tile-wave, rgb(var(--accent-rgb)));
+}
+
+html body .voice-room-card[data-voice-status="calling"] .voice-tile.tinted:not(.mine) .voice-tile-person::after {
+    border-color: var(--tile-wave, rgb(var(--accent-rgb)));
+}

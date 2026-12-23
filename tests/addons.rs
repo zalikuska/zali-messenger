@@ -28,7 +28,7 @@ const TEST_OFFICIAL_PUBLIC: &str = "BGpgxE+C9f7JQ2liyeagoD7xD4sq6+Hf4EnhgoVkxwSL
 fn use_test_official_key() {
     std::env::set_var("ZALI_ADDON_OFFICIAL_PUBKEY", TEST_OFFICIAL_PUBLIC);
     // Приватная часть — чтобы сервер мог подписывать одобренные заявки.
-    let path = std::env::temp_dir().join(format!("zali-addons-official-{}.pem", std::process::id()));
+    let path = common::test_dir("addons-official").with_extension("pem");
     std::fs::write(&path, TEST_OFFICIAL_PEM).unwrap();
     std::env::set_var("ZALI_ADDON_OFFICIAL_KEY_FILE", &path);
 }

@@ -2432,13 +2432,9 @@ async fn leave_voice_room_from_device(
 mod decline_token_tests {
     use super::*;
     use crate::{build_app_state, Config};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     async fn state_with_ringing_call(token: &str) -> (Arc<AppState>, String) {
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("zali-decline-token-test-{}-{}", std::process::id(), n));
+        let dir = crate::test_dirs::test_dir("decline-token");
         let state = build_app_state(dir, Config::from_env()).await;
         let room_id = "voice:dm:alice:bob:t".to_string();
         let mut room = VoiceRoom::new("dm".to_string(), None, None);

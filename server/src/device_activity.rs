@@ -439,18 +439,10 @@ mod tests {
     use crate::{
         build_app_state, register_connection_presence, update_connection_presence, update_connection_view, Config,
     };
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
     async fn test_state() -> Arc<AppState> {
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "zali-device-activity-test-{}-{}",
-            std::process::id(),
-            n
-        ));
+        let dir = crate::test_dirs::test_dir("device-activity");
         build_app_state(dir, Config::from_env()).await
     }
 

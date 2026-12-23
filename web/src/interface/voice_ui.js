@@ -1715,6 +1715,7 @@ ZaliMixin(ZaliInterface, class {
             byPeer.set(tile.dataset.peer || '', tile);
         }
         this._voiceTileNodes = byPeer;
+        this.applyVoiceTileTints();
         // Сначала — какое видео должно стоять в какой плитке, потом — минимальная
         // правка: уже стоящее на месте видео не трогаем (вынуть и вставить
         // <video> = мигающий кадр), лишнее убираем.

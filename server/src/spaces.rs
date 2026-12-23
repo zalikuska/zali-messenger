@@ -441,7 +441,7 @@ mod tests {
     /// В группе не больше `GROUP_MAX_MEMBERS` участников; канал и обычный сервер предела не имеют.
     #[tokio::test]
     async fn a_group_is_full_at_the_limit_and_a_channel_never_is() {
-        let dir = std::env::temp_dir().join(format!("zali-spaces-test-{}", std::process::id()));
+        let dir = crate::test_dirs::test_dir("spaces");
         let state = build_app_state(dir, Config::from_env()).await;
         for (id, kind) in [("grp", "group"), ("chn", "channel")] {
             sqlx::query("INSERT INTO spaces (server_id, kind, post_channel_id) VALUES (?, ?, 'p')")

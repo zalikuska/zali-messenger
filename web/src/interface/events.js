@@ -2434,6 +2434,7 @@ ZaliMixin(ZaliInterface, class {
                 }
                 this.syncMobileChrome();
                 this.repinMessagesAfterViewportChange();
+                this.applyVoiceTileTints?.();
             });
         }, { passive: true });
         document.addEventListener('keydown', (e) => {

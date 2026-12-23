@@ -871,14 +871,7 @@ async fn a_link_row_saved_before_color_existed_still_loads() {
     // someone had saved). Needs a real data dir to seed the row directly
     // against, rather than the HTTP API (which always writes the current
     // shape) — same pattern as tests/conversation_keys.rs's spawn_with_pool.
-    let data_dir = std::env::temp_dir().join(format!(
-        "zali-legacy-link-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let data_dir = common::test_dir("legacy-link");
     let app = common::spawn_app_with_data_dir(data_dir.clone()).await;
     let user = register_user(&app, "legacylink01", "correct horse battery staple").await;
 
