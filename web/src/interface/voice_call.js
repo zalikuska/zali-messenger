@@ -19,12 +19,12 @@ ZaliMixin(ZaliInterface, class {
             this.voiceTrace('start-dm-call-ignored-busy-setup', { target }, 'WARN');
             return;
         }
-        // Calling the person whose call is ringing over our channel means taking that
-        // call. Placing a second one instead would leave the channel, decline theirs
+        // Calling the person whose call is ringing over our current one means taking
+        // that call. Placing a second one instead would leave it, decline theirs
         // (endCurrentVoiceSession) and ring them back — the same conversation, one
         // pointless «отклонён» and a second wait later.
         const ringing = this.voice.incomingInvite;
-        if (ringing?.overChannel && String(ringing.from || '').trim().toLowerCase() === target.toLowerCase()) {
+        if (ringing?.waiting && String(ringing.from || '').trim().toLowerCase() === target.toLowerCase()) {
             this.voiceDiag('start-dm-call-answers-ringing', { target, roomId: ringing.roomId, video: !!video });
             // Флаг камеры едет с собой: без него нажатие «Видеозвонок» молча отвечало
             // бы аудиозвонком, и кнопка выглядела бы сломанной.
@@ -213,25 +213,26 @@ ZaliMixin(ZaliInterface, class {
         this.voice.callSetupInFlight = true;
         this.voice.callSetupStartedAt = Date.now();
         try {
-            if (invite.overChannel) {
-                // Answering a call that rang over a voice channel takes us out of the
-                // channel first — one account is in one room at a time, on the server
-                // and here. The invite is detached BEFORE the teardown: it belongs to
-                // the call being answered, and resetVoiceState would otherwise either
-                // wipe it or turn it back into a ringing call (see resetVoiceState).
+            if (invite.waiting) {
+                // Answering a call that rang over another one (a DM call or a voice
+                // channel) ends that one first — one account is in one room at a time,
+                // on the server and here. The invite is detached BEFORE the teardown:
+                // it belongs to the call being answered, and resetVoiceState would
+                // otherwise either wipe it or turn it back into a ringing call.
                 this.voice.incomingInvite = null;
-                // Пока выходим из канала, звонящий может успеть отменить вызов. Без этой
-                // отметки отмена уже не находила приглашения (оно отцеплено), и ответ
+                // Пока выходим из разговора, звонящий может успеть отменить вызов. Без
+                // этой отметки отмена уже не находила приглашения (оно отцеплено), и ответ
                 // уходил в удалённую комнату — клиент «подключался» до сторожевого таймера.
                 this.voice.acceptingInvite = invite;
-                this.voiceDiag('accept-over-channel', { roomId: invite.roomId, from: invite.from, channelRoomId: this.voice.roomId || '' });
+                this.voiceDiag('accept-waiting', { roomId: invite.roomId, from: invite.from, currentRoomId: this.voice.roomId || '', status: this.voice.status || '' });
                 try {
-                    await this.leaveVoiceRoom({ announce: true, outcome: 'completed' });
+                    // Своё «вызываю» отменяется, установленный звонок завершается.
+                    await this.endCurrentVoiceSession({ reason: 'answer-waiting' });
                 } finally {
                     if (this.voice.acceptingInvite === invite) this.voice.acceptingInvite = null;
                 }
                 if (invite.endedWhileAccepting) {
-                    this.voiceDiag('accept-over-channel-aborted', { roomId: invite.roomId, reason: invite.endedWhileAccepting });
+                    this.voiceDiag('accept-waiting-aborted', { roomId: invite.roomId, reason: invite.endedWhileAccepting });
                     this.recordVoiceCallHistory({ outcome: invite.endedWhileAccepting, endedAt: Date.now(), call: this.inviteCallTrack(invite) });
                     this.renderVoicePanel();
                     return;
@@ -321,21 +322,22 @@ ZaliMixin(ZaliInterface, class {
             roomId: invite.roomId,
             inviter: invite.from,
         });
-        if (invite.overChannel) {
-            // Declining a call that rang over a voice channel leaves you in the
-            // channel: resetVoiceState here would have hung up the channel too.
-            this.dismissInviteOverChannel({ outcome: 'rejected', reason: 'declined' });
+        if (invite.waiting) {
+            // Declining a call that rang over another one leaves you in that one:
+            // resetVoiceState here would have hung it up too.
+            this.dismissWaitingInvite({ outcome: 'rejected', reason: 'declined' });
             return;
         }
         this.recordVoiceCallHistory({ outcome: 'rejected', endedAt: Date.now() });
         this.resetVoiceState({ preserveInvite: false });
     }
 
-    // A DM invite that rings while this client is in a voice channel (see the
-    // voice_call_invite branch of handleVoiceEvent). It is kept beside the channel
-    // session instead of inside it, so none of roomId/status/callTrack describe it.
+    // A DM invite that rings while this client is already in a call — a DM one or a
+    // voice channel (see the voice_call_invite branch of handleVoiceEvent). It is kept
+    // beside that session instead of inside it, so none of roomId/status/callTrack
+    // describe it.
     // Вызов, на который отвечаем прямо сейчас (acceptIncomingCall ещё выходит из
-    // канала), закончился на той стороне: запоминаем исход, ответ не отправится.
+    // разговора), закончился на той стороне: запоминаем исход, ответ не отправится.
     markAcceptingInviteEnded(roomId, outcome) {
         const invite = this.voice.acceptingInvite;
         if (!invite || String(invite.roomId || '').trim() !== String(roomId || '').trim()) return false;
@@ -343,20 +345,20 @@ ZaliMixin(ZaliInterface, class {
         return true;
     }
 
-    hasInviteOverChannel(roomId = '') {
+    hasWaitingInvite(roomId = '') {
         const invite = this.voice.incomingInvite;
-        if (!invite?.overChannel) return false;
+        if (!invite?.waiting) return false;
         const id = String(roomId || '').trim();
         return !id || String(invite.roomId || '').trim() === id;
     }
 
     // Whether anything is ringing right now — the ringtone and the incoming-call UI
-    // key off this, not off status alone: a call ringing over a channel leaves
-    // status at the channel's 'connected'.
+    // key off this, not off status alone: a call ringing over another one leaves
+    // status at that one's 'connected'.
     hasRingingIncomingInvite() {
         const invite = this.voice.incomingInvite;
         if (!invite?.roomId || !invite?.from) return false;
-        return !!invite.overChannel || this.voice.status === 'incoming';
+        return !!invite.waiting || this.voice.status === 'incoming';
     }
 
     inviteCallTrack(invite) {
@@ -373,14 +375,14 @@ ZaliMixin(ZaliInterface, class {
         };
     }
 
-    // Stops a call ringing over the channel without touching the channel. `outcome`
+    // Stops a waiting call without touching the one being talked on. `outcome`
     // writes the call-history row this device owns (declined here, missed, caller
     // cancelled); an invite answered or declined on another device passes none.
-    dismissInviteOverChannel({ outcome = '', reason = '' } = {}) {
+    dismissWaitingInvite({ outcome = '', reason = '' } = {}) {
         const invite = this.voice.incomingInvite;
-        if (!invite?.overChannel) return false;
+        if (!invite?.waiting) return false;
         this.voice.incomingInvite = null;
-        this.voiceDiag('invite-over-channel-dismissed', { roomId: invite.roomId, from: invite.from, reason, outcome });
+        this.voiceDiag('waiting-invite-dismissed', { roomId: invite.roomId, from: invite.from, reason, outcome });
         if (outcome) {
             this.recordVoiceCallHistory({ outcome, endedAt: Date.now(), call: this.inviteCallTrack(invite) });
         }
@@ -389,8 +391,8 @@ ZaliMixin(ZaliInterface, class {
     }
 
     // The ordinary ringing state: this call is now THE voice session. Used for a
-    // fresh invite on an idle client, and for one that was ringing over a channel
-    // the user has since left some other way — it should keep ringing, not vanish
+    // fresh invite on an idle client, and for one that was ringing over a call that
+    // has since ended some other way — it should keep ringing, not vanish
     // while the caller still waits.
     ringInviteAsIncomingCall(invite) {
         const roomId = String(invite?.roomId || '').trim();

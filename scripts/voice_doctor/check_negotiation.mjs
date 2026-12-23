@@ -1074,7 +1074,7 @@ await channelScenario('ring over channel, leave channel', async ({ server, alice
     await bob.api.leaveVoiceRoom({ announce: true });
     await server.settle(2000);
     record('leaving the channel while it rings keeps the call ringing',
-        bob.api.voice.status === 'incoming' && bob.api.voice.incomingInvite?.from === 'alice' && !bob.api.voice.incomingInvite?.overChannel,
+        bob.api.voice.status === 'incoming' && bob.api.voice.incomingInvite?.from === 'alice' && !bob.api.voice.incomingInvite?.waiting,
         `status=${bob.api.voice.status} invite=${JSON.stringify(bob.api.voice.incomingInvite)}`);
     const accepting = bob.api.acceptIncomingCall();
     await server.settle();
@@ -1108,6 +1108,126 @@ await channelScenario('call out of a channel', async ({ server, alice, bob }) =>
     record('and connects with audio both ways', alice.hasTwoWayAudio('bob') && bob.hasTwoWayAudio('alice'),
         describe({ a: bob, b: alice, server, deadlocked: '' }));
 });
+
+// The same for a DM call (2026-12-23): a third person calling someone who is
+// talking was rejected by the callee's client before it ever rang.
+async function dmCallWithOutsider() {
+    const clock = new VirtualClock();
+    const server = new SimServer({ clock });
+    const alice = new VoicePeer('alice', server, { clock });
+    const bob = new VoicePeer('bob', server, { clock });
+    const carol = new VoicePeer('carol', server, { clock });
+    const dave = new VoicePeer('dave', server, { clock });
+    for (const p of [alice, bob, carol, dave]) server.register(p);
+    await carol.api.startDirectCall('bob');
+    await server.settle(2000);
+    const accepting = bob.api.acceptIncomingCall();
+    await server.settle();
+    await accepting;
+    return { server, alice, bob, carol, dave };
+}
+
+async function dmScenario(label, body) {
+    try {
+        await withDeadline((async () => {
+            const ctx = await dmCallWithOutsider();
+            await body(ctx);
+        })(), label);
+    } catch (error) {
+        if (!(error instanceof Deadlocked)) throw error;
+        record(label, false, `DEADLOCKED: ${error.message}`);
+    }
+}
+
+const rejectsFrom = (server, who) => server.log.filter(r => r.from === who && r.type === 'voice_call_reject').length;
+const talking = (a, b) => a.hasTwoWayAudio(b.name) && b.hasTwoWayAudio(a.name);
+
+await dmScenario('ring over DM call, decline', async ({ server, alice, bob, carol }) => {
+    const room = bob.api.voice.roomId;
+    await alice.api.startDirectCall('bob');
+    await server.settle(2000);
+    record('a call to someone on a DM call is not auto-rejected',
+        rejectsFrom(server, 'bob') === 0 && alice.api.voice.status === 'calling' && bob.api.hasRingingIncomingInvite(),
+        `rejects=${rejectsFrom(server, 'bob')} alice.status=${alice.api.voice.status} ringing=${bob.api.hasRingingIncomingInvite()}`);
+    record('and the current call keeps talking while it rings',
+        bob.api.voice.roomId === room && bob.api.voice.status === 'connected' && talking(bob, carol),
+        `room=${bob.api.voice.roomId} status=${bob.api.voice.status}`);
+    await bob.api.rejectIncomingCall();
+    await server.settle();
+    record('declining leaves the current call untouched',
+        bob.api.voice.roomId === room && talking(bob, carol) && alice.api.voice.status === 'idle'
+            && sentBy(server, 'bob', 'voice_leave') < 0,
+        `room=${bob.api.voice.roomId} alice.status=${alice.api.voice.status}`);
+});
+
+await dmScenario('ring over DM call, accept', async ({ server, alice, bob, carol }) => {
+    await alice.api.startDirectCall('bob');
+    await server.settle(2000);
+    const accepting = bob.api.acceptIncomingCall();
+    await server.settle();
+    await accepting;
+    await server.settle(2000);
+    record('answering ends the current call and connects the new one', talking(bob, alice) && carol.api.voice.status === 'idle'
+            && !bob.entryFor('carol'),
+        `alice<->bob=${talking(bob, alice)} carol.status=${carol.api.voice.status} bob->carol=${!!bob.entryFor('carol')}`);
+});
+
+await dmScenario('ring over DM call, the other side hangs up', async ({ server, alice, bob, carol }) => {
+    await alice.api.startDirectCall('bob');
+    await server.settle(2000);
+    await carol.api.endCurrentVoiceSession({ reason: 'hangup' });
+    await server.settle(2000);
+    record('the waiting call keeps ringing after the current one ends',
+        bob.api.voice.status === 'incoming' && bob.api.voice.incomingInvite?.from === 'alice' && !bob.api.voice.incomingInvite?.waiting,
+        `status=${bob.api.voice.status} invite=${JSON.stringify(bob.api.voice.incomingInvite)}`);
+    const accepting = bob.api.acceptIncomingCall();
+    await server.settle();
+    await accepting;
+    record('and can be answered', talking(bob, alice));
+});
+
+await dmScenario('ring over DM call, caller gives up', async ({ server, alice, bob, carol }) => {
+    await alice.api.startDirectCall('bob');
+    await server.settle(2000);
+    await alice.api.endCurrentVoiceSession({ reason: 'hangup' });
+    await server.settle();
+    record('a waiting caller giving up stops the ringing and nothing else',
+        !bob.api.hasRingingIncomingInvite() && talking(bob, carol),
+        `ringing=${bob.api.hasRingingIncomingInvite()} status=${bob.api.voice.status}`);
+});
+
+await dmScenario('a third caller while one is waiting', async ({ server, alice, bob, carol, dave }) => {
+    await alice.api.startDirectCall('bob');
+    await server.settle(2000);
+    await dave.api.startDirectCall('bob');
+    await server.settle(2000);
+    record('the third caller is left ringing, not rejected',
+        rejectsFrom(server, 'bob') === 0 && dave.api.voice.status === 'calling'
+            && bob.api.voice.incomingInvite?.from === 'alice' && talking(bob, carol),
+        `rejects=${rejectsFrom(server, 'bob')} dave.status=${dave.api.voice.status} waiting=${bob.api.voice.incomingInvite?.from}`);
+});
+
+{
+    const clock = new VirtualClock();
+    const server = new SimServer({ clock });
+    const alice = new VoicePeer('alice', server, { clock });
+    const bob = new VoicePeer('bob', server, { clock });
+    const carol = new VoicePeer('carol', server, { clock });
+    for (const p of [alice, bob, carol]) server.register(p);
+    await bob.api.startDirectCall('carol');
+    await server.settle(2000);
+    await alice.api.startDirectCall('bob');
+    await server.settle(2000);
+    record('a call to someone who is dialling out rings too',
+        rejectsFrom(server, 'bob') === 0 && bob.api.hasRingingIncomingInvite() && bob.api.voice.status === 'calling',
+        `rejects=${rejectsFrom(server, 'bob')} status=${bob.api.voice.status}`);
+    const accepting = bob.api.acceptIncomingCall();
+    await server.settle();
+    await accepting;
+    record('and answering it cancels the outgoing one',
+        sentBy(server, 'bob', 'voice_call_cancel') >= 0 && talking(bob, alice) && !carol.api.hasRingingIncomingInvite(),
+        `cancel=${sentBy(server, 'bob', 'voice_call_cancel')} carol.ringing=${carol.api.hasRingingIncomingInvite()}`);
+}
 
 console.log('\n== randomized scenarios ==');
 {

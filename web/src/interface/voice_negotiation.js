@@ -580,7 +580,7 @@ ZaliMixin(ZaliInterface, class {
             && this.voice.roomType === 'dm'
             && (status === 'connected' || status === 'connecting')
             && !this.voice.outgoingInvite
-            && !this.voice.incomingInvite
+            && (!this.voice.incomingInvite || this.voice.incomingInvite.waiting)
             && others.length === 0;
         if (!alone) {
             this.voice.dmAloneSince = null;
@@ -896,7 +896,7 @@ ZaliMixin(ZaliInterface, class {
         // Starting another call or joining another channel while a call rings over
         // this one is a decision not to take it: decline it properly, or the caller
         // keeps ringing into a room nobody will ever answer.
-        if (incoming?.overChannel) {
+        if (incoming?.waiting) {
             await this.rejectIncomingCall();
         }
         if (status === 'incoming' && incoming?.roomId && incoming?.from) {

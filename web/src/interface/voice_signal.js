@@ -507,11 +507,11 @@ ZaliMixin(ZaliInterface, class {
         this.voiceTrace('event-other-device', { eventType, roomId, targetDevice: payload.targetDevice || '' });
         const answered = eventType === 'voice_call_accepted' || eventType === 'voice_call_connected';
         if (!answered || !roomId) return;
-        if (this.hasInviteOverChannel(roomId)) {
-            // Answered on another device while it rang over this device's channel:
-            // only the ringing belongs to that call, the channel here carries on.
+        if (this.hasWaitingInvite(roomId)) {
+            // Answered on another device while it rang over this device's call:
+            // only the ringing belongs to that call, the call here carries on.
             this.addLogEntry({ type: 'INFO', msg: 'Звонок принят на другом устройстве', ts: new Date().toLocaleTimeString() });
-            this.dismissInviteOverChannel({ reason: 'answered-elsewhere' });
+            this.dismissWaitingInvite({ reason: 'answered-elsewhere' });
             return;
         }
         if (String(this.voice.incomingInvite?.roomId || '').trim() !== roomId) return;
@@ -571,12 +571,10 @@ ZaliMixin(ZaliInterface, class {
                 this.sendVoiceEvent({ type: 'voice_call_reject', roomId, target: from });
                 return;
             }
-            // Busy guard: an invite used to overwrite voice state unconditionally —
-            // an incoming call from a third user mid-call clobbered callTrack /
-            // incomingInvite and flipped the UI to "входящий звонок", killing the
-            // active call's state (the RTCPeerConnections kept running headless).
-            // Auto-reject instead; the server allows the target of a ringing room
-            // to reject it, so the caller gets a normal voice_call_rejected.
+            // An invite must never overwrite voice state unconditionally: a call from
+            // a third user mid-call used to clobber callTrack / incomingInvite and
+            // flip the UI to «входящий звонок», killing the active call's state (the
+            // RTCPeerConnections kept running headless). See the branches below.
             //
             // Критическое обновление закрыло приложение (update_screen.js): звонок
             // некому принять, а звонил бы он под экраном блокировки — отклоняем сразу.
@@ -629,41 +627,39 @@ ZaliMixin(ZaliInterface, class {
                 }
                 this.voice.outgoingInvite = null;
                 // Fall through: the incoming invite below becomes the live call.
-            } else if (activeRoomId && activeRoomId !== roomId && this.voice.roomType === 'channel'
-                && this.isInActiveCall()
-                && (!this.voice.incomingInvite || String(this.voice.incomingInvite.roomId || '').trim() === roomId)) {
-                // Sitting in a voice channel is not "busy". It used to be: the invite was
-                // auto-rejected 60–100 ms after it arrived, before it ever rang, and the
-                // caller saw «Вызов отклонён» the instant they pressed «Позвонить». In
-                // production (2026-09-15) that was every DM call between two people who
-                // hang out in the same voice channel — one of them always still was.
+            } else if (this.hasRingingIncomingInvite()
+                && String(this.voice.incomingInvite.roomId || '').trim() !== roomId
+                && String(this.voice.incomingInvite.from || '').trim().toLowerCase() !== from.toLowerCase()) {
+                // Someone already rings here and there is one slot for it. The third
+                // caller is left ringing, not rejected: «Отклонён» is an answer the
+                // person never gave. It ends as a missed call, and the caller's call
+                // record brings that into the chat.
+                this.voiceDiag('incoming-invite-while-ringing', { roomId, from, ringing: this.voice.incomingInvite.from || '' }, 'WARN');
+                this.addLogEntry({ type: 'INFO', msg: `${from} тоже звонит, пока не отвечен другой звонок`, ts: new Date().toLocaleTimeString() });
+                return;
+            } else if (activeRoomId && activeRoomId !== roomId && this.isInActiveCall()
+                && this.voice.status !== 'incoming') {
+                // Being in a call is not a refusal. Such an invite used to be rejected
+                // on the spot, so a call to someone talking was declined 60–100 ms
+                // after it arrived, before it ever rang (for voice channels this was
+                // fixed on 2026-09-15, for DM calls on 2026-12-23).
                 //
-                // So it rings on top of the channel instead, and lives NEXT to the channel
-                // session rather than in it: roomId/status/callTrack stay the channel's,
-                // the channel keeps talking. Answering leaves the channel and takes the
-                // call (acceptIncomingCall), declining leaves you where you were
+                // So it rings on top of the current call and lives NEXT to that
+                // session rather than in it: roomId/status/callTrack stay where they
+                // are, the conversation keeps going. Answering ends it and takes the
+                // new call (acceptIncomingCall), declining leaves it as it is
                 // (rejectIncomingCall), and a caller who gives up only stops the ringing.
                 this.voice.incomingInvite = {
                     roomId,
                     from,
                     roomType: 'dm',
-                    overChannel: true,
-                    receivedAt: Number(this.voice.incomingInvite?.receivedAt) || Date.now(),
+                    waiting: true,
+                    // The caller re-sends an unconfirmed invite: same call, same start.
+                    receivedAt: (this.voice.incomingInvite?.roomId === roomId && this.voice.incomingInvite.receivedAt) || Date.now(),
                 };
-                this.voiceDiag('incoming-invite-over-channel', { roomId, from, channelRoomId: activeRoomId });
+                this.voiceDiag('incoming-invite-waiting', { roomId, from, activeRoomId, roomType: this.voice.roomType || '', status: this.voice.status });
+                this.notifyIncomingCall({ roomId, from });
                 this.renderVoicePanel();
-                return;
-            } else if (activeRoomId && activeRoomId !== roomId && this.isInActiveCall()) {
-                // Always-on: this auto-reject is invisible on the callee's screen, and the
-                // caller only sees «отклонён» — without this line the client log said
-                // nothing at all about why a call died in 100 ms.
-                this.voiceDiag('incoming-invite-busy', { roomId, from, activeRoomId, roomType: this.voice.roomType || '', status: this.voice.status }, 'WARN');
-                this.sendVoiceEvent({
-                    type: 'voice_call_reject',
-                    roomId,
-                    inviter: from,
-                });
-                this.addLogEntry({ type: 'INFO', msg: `Входящий звонок от ${from} отклонён: уже идёт другой звонок`, ts: new Date().toLocaleTimeString() });
                 return;
             }
             this.ringInviteAsIncomingCall({ roomId, from });
@@ -703,10 +699,10 @@ ZaliMixin(ZaliInterface, class {
         }
 
         if (eventType === 'voice_call_rejected') {
-            // Declined on another device of this account while it rang over our channel:
-            // stop ringing, stay in the channel. The declining device records it.
-            if (this.hasInviteOverChannel(payload.roomId)) {
-                this.dismissInviteOverChannel({ reason: 'rejected-elsewhere' });
+            // Declined on another device of this account while it rang over our call:
+            // stop ringing, stay in that call. The declining device records it.
+            if (this.hasWaitingInvite(payload.roomId)) {
+                this.dismissWaitingInvite({ reason: 'rejected-elsewhere' });
                 return;
             }
             if (this.voice.outgoingInvite?.roomId === String(payload.roomId || '').trim()) {
@@ -726,10 +722,10 @@ ZaliMixin(ZaliInterface, class {
 
         if (eventType === 'voice_call_cancelled') {
             if (this.markAcceptingInviteEnded(payload.roomId, 'cancelled')) return;
-            // The caller gave up while it rang over our channel: the channel was never
+            // The caller gave up while it rang over our call: that call was never
             // touched, so only the ringing stops.
-            if (this.hasInviteOverChannel(payload.roomId)) {
-                this.dismissInviteOverChannel({ outcome: 'cancelled', reason: 'cancelled' });
+            if (this.hasWaitingInvite(payload.roomId)) {
+                this.dismissWaitingInvite({ outcome: 'cancelled', reason: 'cancelled' });
                 return;
             }
             if (this.voice.incomingInvite?.roomId === String(payload.roomId || '').trim()) {
@@ -743,8 +739,8 @@ ZaliMixin(ZaliInterface, class {
         if (eventType === 'voice_call_missed') {
             const roomId = String(payload.roomId || '').trim();
             if (this.markAcceptingInviteEnded(roomId, 'missed')) return;
-            if (this.hasInviteOverChannel(roomId)) {
-                this.dismissInviteOverChannel({ outcome: 'missed', reason: 'missed' });
+            if (this.hasWaitingInvite(roomId)) {
+                this.dismissWaitingInvite({ outcome: 'missed', reason: 'missed' });
                 return;
             }
             if (this.voice.incomingInvite?.roomId === roomId || this.voice.outgoingInvite?.roomId === roomId) {

@@ -6643,6 +6643,7 @@ dependencies = [
  "js-sys",
  "pbkdf2",
  "rand 0.8.6",
+ "realfft",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6654,7 +6655,7 @@ dependencies = [
 
 [[package]]
 name = "zali_messenger_win"
-version = "0.2.129"
+version = "0.2.130"
 dependencies = [
  "base64 0.22.1",
  "block",

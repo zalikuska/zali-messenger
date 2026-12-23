@@ -22,6 +22,8 @@ jni = { version = "0.21", optional = true }
 # Обработка голоса нативного захвата (src/audio_processing.rs), только macOS/Windows.
 sonora = { version = "0.3", optional = true }
 # Шумодав DeepFilterNet3 — форк github.com/zalikuska/dfn3_rs (NEON для aarch64, см. его NOTICE).
+# БПФ для вычитания эха (src/audio_processing/echo_filter.rs); уже в дереве через dfn3_rs.
+realfft = { version = "3.5", optional = true }
 dfn3_rs = { git = "https://github.com/zalikuska/dfn3_rs", rev = "fb626d6d980913f167259b4273949a9d9fb6f275", optional = true }
 # Нативная отправка экрана на SFU (src/sfu_publisher.rs): клиент WebRTC мимо WebView.
 # Криптография — чистый Rust: одна и та же сборка для macOS, Windows и Android.
@@ -47,9 +49,13 @@ required-features = ["apm"]
 wasm = ["wasm-bindgen", "serde-wasm-bindgen", "console_error_panic_hook"]
 android = ["jni"]
 # Эхо/шум/громкость для нативного захвата микрофона (macOS, Windows). Не для wasm/Android.
-apm = ["sonora", "dfn3_rs"]
+apm = ["sonora", "dfn3_rs", "realfft"]
 # Издатель экрана на SFU. Не для wasm.
 sfu = ["str0m", "socket2"]
+
+# Сам крейт — тоже: фильтр эха без оптимизаций в 10 раз медленнее.
+[profile.test]
+opt-level = 3
 
 # Тесты качества APM гоняют десятки секунд звука через AEC3 — без оптимизаций
 # зависимостей они идут минутами. На сборки потребителей (Windows) это не влияет:
@@ -57,6 +63,10 @@ sfu = ["str0m", "socket2"]
 [profile.dev.package.sonora]
 opt-level = 3
 [profile.dev.package.dfn3_rs]
+opt-level = 3
+[profile.dev.package.realfft]
+opt-level = 3
+[profile.dev.package.rustfft]
 opt-level = 3
 
 [[example]]

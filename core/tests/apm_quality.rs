@@ -1658,3 +1658,72 @@ fn stereo_echo_is_cancelled_channel_by_channel() {
     println!("разные каналы: фильтр вычитает {stereo:.1} дБ, по смеси в моно — {mono:.1} дБ");
     assert!(stereo >= mono + 4.0, "стерео {stereo:.1} дБ, моно {mono:.1} дБ");
 }
+
+/// Разговор по 4 с: говорю я | говорит собеседник | говорим оба, и так три раза. Колонки
+/// громкие и хрипят. `music` — уровень музыки в тех же колонках.
+/// Возвращает (доля слышных собеседнику кадров его собственного голоса, доля пропавших кадров
+/// моей речи, пока говорим оба), %.
+fn talk_in_turns(music: Option<f32>) -> (f64, f64) {
+    let fx = fixtures();
+    let turn = 4 * SR;
+    let len = 9 * turn;
+    // Последняя треть секунды — пауза между репликами.
+    let turns = |x: &[f32], silent: usize, level: f32| -> Vec<f32> {
+        let rms = (energy(x) / x.len() as f64).sqrt() as f32;
+        (0..len).map(|i| if i / turn % 3 == silent || i % turn > turn - SR / 3 { 0.0 } else { x[i % fx.len] * level / rms }).collect()
+    };
+    let (near, far) = (turns(&fx.near, 1, 0.03), turns(&fx.far, 0, 0.1));
+    let mut rng = Rng(5);
+    let mut hiss = 0.0f32;
+    let playing: Vec<f32> = far
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let t = i as f32 / SR as f32;
+            let root = [110.0, 98.0, 130.8][(t / 2.0) as usize % 3];
+            let chord: f32 = [1.0, 1.5, 2.0, 2.52].iter().map(|k| (t * root * k * std::f32::consts::TAU).sin()).sum();
+            hiss += 0.05 * (rng.next() - hiss);
+            let beat = rng.next() * (-(t * 2.0).fract() * 14.0).exp();
+            f + music.unwrap_or(0.0) * (0.35 * chord + 2.0 * hiss + beat)
+        })
+        .collect();
+    let speaker: Vec<f32> = playing.iter().map(|x| ((x * 3.0 + 0.05).tanh() - 0.05f32.tanh()) / 3.0).collect();
+    let echo = convolve(&speaker, &room_ir(25.0, 0.5, 0.35, 9));
+    let noise = room_noise(len, 0.0016);
+    let mic: Vec<f32> = (0..len).map(|i| near[i] + echo[i] + noise[i]).collect();
+    let out = frame_db(&run_stats(&playing, &mic, |_, _| {}));
+    let voice = frame_db(&near);
+    let (mut heard, mut far_frames, mut lost, mut both) = (0u32, 0u32, 0u32, 0u32);
+    for f in 0..len / FRAME - 5 {
+        let (part, at) = (f / 400 % 3, f % 400);
+        // Шумодав и AEC3 держат звук 3–4 кадра.
+        let level = out[f + 3].max(out[f + 4]);
+        if part == 1 && (10..360).contains(&at) {
+            far_frames += 1;
+            heard += (level > -45.0) as u32;
+        } else if part == 2 && voice[f] > -36.0 {
+            both += 1;
+            lost += (level < -36.0) as u32;
+        }
+    }
+    (100.0 * heard as f64 / far_frames as f64, 100.0 * lost as f64 / both as f64)
+}
+
+/// 0.2b129, «у меня очень большое эхо»: после каждой фразы человека в тишине сторож отходил на
+/// 3 с, и начало ответа собеседника возвращалось ему эхом.
+#[test]
+fn a_reply_after_my_phrase_does_not_come_back_as_echo() {
+    let (heard, lost) = talk_in_turns(None);
+    println!("по очереди: эхо слышно {heard:.1} % кадров, вдвоём пропало речи {lost:.1} %");
+    assert!(heard < 0.5, "собеседник слышит себя в {heard:.1} % кадров");
+    assert!(lost < 16.0, "когда говорят оба, пропадает {lost:.1} % речи");
+}
+
+/// Эхо вычитается, а не глушится вместе со всем: речь поверх громкой музыки из колонок цела.
+#[test]
+fn speech_over_loud_music_is_kept_and_the_music_is_not_sent_back() {
+    let (heard, lost) = talk_in_turns(Some(0.06));
+    println!("под музыку: эхо слышно {heard:.1} % кадров, вдвоём пропало речи {lost:.1} %");
+    assert!(heard < 1.0, "собеседник слышит себя в {heard:.1} % кадров");
+    assert!(lost < 20.0, "когда говорят оба, пропадает {lost:.1} % речи");
+}

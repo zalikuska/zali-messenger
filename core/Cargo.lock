@@ -2898,6 +2898,7 @@ dependencies = [
  "js-sys",
  "pbkdf2",
  "rand 0.8.6",
+ "realfft",
  "serde",
  "serde-wasm-bindgen",
  "serde_json",

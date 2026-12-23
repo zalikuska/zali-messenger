@@ -138,7 +138,15 @@ export class SimServer {
         if (type === 'voice_leave') {
             const roomId = String(payload.roomId || '').trim();
             const room = this.rooms.get(roomId);
-            if (room) { room.participants.delete(sender); this._broadcastRoom(roomId); }
+            if (!room) return true;
+            room.participants.delete(sender);
+            // A DM call dies with either side (leave_voice_room in voice.rs).
+            if (room.roomType === 'dm' && room.participants.size <= 1) {
+                for (const p of room.participants) this._enqueue(p, { type: 'voice_call_ended', roomId, from: sender });
+                this.rooms.delete(roomId);
+                return true;
+            }
+            this._broadcastRoom(roomId);
             return true;
         }
 

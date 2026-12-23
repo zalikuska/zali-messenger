@@ -10741,7 +10741,7 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
 .presence-dot.idle[data-phase="4"] { --moon-at: 2.5px; --moon-cut: 4.6px; }
 
 /* С телефона — тот же акцент, но силуэтом телефона (форма, а не цвет, как у луны).
-   Центр совпадает с центром точки, поэтому вырез в аватарке остаётся тем же. */
+   Центр совпадает с центром точки; вырез в аватарке — своей формы, ниже. */
 .presence-dot.on.phone {
     --phone-w: 9px;
     --phone-h: 13.5px;
@@ -10752,6 +10752,19 @@ body[data-design-mode="focus"] .rules-dialog-actions .auth-link {
     border-radius: 0;
     -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 14'%3E%3Cpath fill-rule='evenodd' d='M2.5 0h5A2.5 2.5 0 0 1 10 2.5v9A2.5 2.5 0 0 1 7.5 14h-5A2.5 2.5 0 0 1 0 11.5v-9A2.5 2.5 0 0 1 2.5 0zM2 2.5v7h6v-7z'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
     mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 14'%3E%3Cpath fill-rule='evenodd' d='M2.5 0h5A2.5 2.5 0 0 1 10 2.5v9A2.5 2.5 0 0 1 7.5 14h-5A2.5 2.5 0 0 1 0 11.5v-9A2.5 2.5 0 0 1 2.5 0zM2 2.5v7h6v-7z'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
+}
+
+/* И вырез под телефоном — по его силуэту, а не общим кругом: тот же прямоугольник
+   со скруглением, раздутый на 1.75px (9×13.5 → 12.5×17, радиус 2.25 → 4), с тем же
+   центром; зазор уже, чем --pd-gap у круглой точки — вдоль прямых граней он
+   читается шире. Это один слой — квадрат с дыркой в правом нижнем углу (с запасом
+   на любую аватарку): два слоя с mask-composite оставляли в WebKit волосяную дугу
+   по краю кружка внутри выреза. :where держит вес базового правила — звонящая
+   шапка по-прежнему снимает маску совсем. */
+.ava-slot.has-presence:where(:has(> .presence-dot.on.phone)) > :first-child,
+.chat-hdr-ava-slot.has-presence:where(:has(> .presence-dot.on.phone)) > .chat-hdr-ava {
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 200'%3E%3Cpath fill-rule='evenodd' d='M0 0h200v200H0zM191.5 183h4.5a4 4 0 0 1 4 4v9a4 4 0 0 1-4 4h-4.5a4 4 0 0 1-4-4v-9a4 4 0 0 1 4-4z'/%3E%3C/svg%3E") right calc(var(--pd) / 2 - 7.25px) bottom calc(var(--pd) / 2 - 9.5px) / 200px 200px no-repeat;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 200'%3E%3Cpath fill-rule='evenodd' d='M0 0h200v200H0zM191.5 183h4.5a4 4 0 0 1 4 4v9a4 4 0 0 1-4 4h-4.5a4 4 0 0 1-4-4v-9a4 4 0 0 1 4-4z'/%3E%3C/svg%3E") right calc(var(--pd) / 2 - 7.25px) bottom calc(var(--pd) / 2 - 9.5px) / 200px 200px no-repeat;
 }
 
 .presence-dot:not(.on):not(.idle),

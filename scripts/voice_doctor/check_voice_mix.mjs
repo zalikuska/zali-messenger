@@ -200,6 +200,36 @@ console.log('\n== выравнивание громкости собеседни
     record('второй звонок с тем же человеком — громкость сразу', again.gains[0] > 6 && again.gains[0] <= ZaliInterface.VOICE_AUTO_LEVEL.REMEMBERED_MAX_DB, `${again.gains[0].toFixed(1)} дБ`);
     const swapped = listen(talk(-12, 6), { a: quiet.a });
     record('сменил микрофон на громкий — убавили за секунду', swapped.at(1) < 0, `${swapped.at(1).toFixed(1)} дБ`);
+    // 0.2b129, «огромное эхо»: молчащего с колонками выравнивание принимало за тихий голос.
+    const dialog = (peerPcm, myPcm, hidden) => {
+        const a = fresh();
+        let now = 0, at = 0;
+        const clock = performance.now;
+        const meterOf = (pcm) => ({ alive: true, analyser: { fftSize: 512, getFloatTimeDomainData(out) { for (let i = 0; i < out.length; i++) out[i] = pcm[at - out.length + i] || 0; } } });
+        const peer = meterOf(peerPcm), mine = meterOf(myPcm);
+        a.applyRemoteBoost = () => {};
+        a.updateVoiceTone = () => {};
+        performance.now = () => now;
+        try {
+            const step = hidden ? RATE : TICK;
+            for (at = step; at <= peerPcm.length; at += step) {
+                now = at / RATE * 1000;
+                if (hidden) a.eachHiddenVoiceSlice(mine, () => a.noteVoiceTalk('local', a.meterBufferDb(mine)));
+                else a.noteVoiceTalk('local', a.measureVoiceDb(mine));
+                if (hidden) a.stepHiddenVoiceLevel('anya', peer); else a.updateRemoteAutoLevel('anya', peer);
+            }
+        } finally { performance.now = clock; }
+        return peer.autoLevel?.appliedDb ?? 0;
+    };
+    const mine = talk(-20, 20);
+    const echo = Float32Array.from(mine, (_, i) => (mine[i - 9600] || 0) * 10 ** (-26 / 20)); // −46 дБFS, через 200 мс
+    const silent = new Float32Array(mine.length);
+    for (const hidden of [false, true]) {
+        const got = dialog(echo, mine, hidden);
+        record(`эхо молчащего собеседника не усиливается${hidden ? ' (окно скрыто)' : ''}`, got < 1, `+${got.toFixed(1)} дБ`);
+    }
+    const alone = dialog(talk(-40, 20), silent, false);
+    record('тихий голос, когда остальные молчат, — поднимается', alone > 12, `+${alone.toFixed(1)} дБ`);
     quiet.a.voice.meterRemote.set('anya', quiet.meter);
     quiet.a.audioPrefs.autoLevelRemote = false;
     record('выравнивание выключено в настройках — усиление ровно 1', quiet.a.remoteAutoGain('anya') === 1);

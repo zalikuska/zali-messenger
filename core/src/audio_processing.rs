@@ -11,10 +11,12 @@
 //!
 //! ```text
 //!  опорный сигнал (что играет) ──→ ┐
-//!  микрофон → [ФВЧ + AEC3 (sonora)] → [DeepFilterNet3] → [AGC2 адаптивный (sonora)] → [затвор по SNR]
+//!  микрофон → [вычитание эха] → [ФВЧ + AEC3 (sonora)] → [DeepFilterNet3] → [AGC2 адаптивный (sonora)] → [затвор по SNR]
 //!          → [уровень речи] → [разборчивость + компрессор + ограничитель] → выход
 //! ```
 //!
+//! * Вычитание эха (`EchoFilter`) — свой адаптивный фильтр: убирает звук колонок, не трогая
+//!   речь поверх него. AEC3 после него добирает остаток, а `EchoGuard` — обрывки.
 //! * AEC3 — чистый Rust-порт эхоподавителя WebRTC (`sonora`). На стенде не хуже
 //!   C++-оригинала из Chromium: ERLE 53 против 47 дБ, речь в паузах дальней стороны
 //!   проседает на 0.5 против 2.0 дБ.
@@ -64,10 +66,12 @@
 use sonora::config::{AdaptiveDigital, EchoCanceller, EchoCanceller3Config, GainController2, HighPassFilter};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
+mod echo_filter;
 mod echo_guard;
 mod echo_probe;
 mod reference;
 mod soft_tail;
+use echo_filter::EchoFilter;
 use echo_guard::EchoGuard;
 use echo_probe::EchoProbe;
 pub use reference::RenderIdle;
@@ -164,6 +168,7 @@ impl Default for VoiceTuning {
 /// Сводка для диагностики звонка (журнал `voiceDiag`).
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct VoiceProcessingStats {
+    /// Сколько эха убрано вычитанием (`EchoFilter`) и AEC3 вместе.
     pub erle_db: Option<f64>,
     pub echo_return_loss_db: Option<f64>,
     pub delay_ms: Option<i32>,
@@ -334,6 +339,7 @@ pub struct VoiceProcessor {
     /// Есть ли эхо вообще; пока нет — звук идёт мимо подавителя AEC3 (`EchoBypass`).
     echo: EchoProbe,
     direct: EchoBypass,
+    filter: EchoFilter,
     guard: EchoGuard,
     tail: SoftTail,
 }
@@ -627,6 +633,7 @@ impl VoiceProcessor {
             far_hold: 0,
             echo: EchoProbe::new(),
             direct: EchoBypass::new(),
+            filter: EchoFilter::new(),
             guard: EchoGuard::new(),
             tail: SoftTail::new(),
         }
@@ -664,6 +671,7 @@ impl VoiceProcessor {
             self.align = Aligner::default();
             self.echo = EchoProbe::new();
             self.direct = EchoBypass::new();
+            self.filter = EchoFilter::new();
             self.guard = EchoGuard::new();
         }
         self.agc.apply_config(agc_config(config));
@@ -773,7 +781,7 @@ impl VoiceProcessor {
         for ((m, l), r) in self.scratch_b.iter_mut().zip(&r.frame[0]).zip(&r.frame[1]) {
             *m = 0.5 * (l + r);
         }
-        let erle = self.front.statistics().echo_return_loss_enhancement.unwrap_or(0.0);
+        let erle = self.front.statistics().echo_return_loss_enhancement.unwrap_or(0.0).max(self.filter.learned_db());
         self.echo.push(index, &self.scratch_a, &self.scratch_b, r.bias_ns, erle);
         if let Some(lag_ms) = self.echo.steady_lag_ms().filter(|&l| l < ACT_BELOW_ECHO_LAG_MS) {
             // Эхо не позже опорного — подаём опорный раньше. Только вверх: опорный нельзя
@@ -785,11 +793,16 @@ impl VoiceProcessor {
                 // задержки застряла на нуле) — начинаем с чистого листа: на стенде это
                 // 1–2 с вместо рывков ERLE десятками секунд.
                 self.front = new_front(self.config);
+                self.filter = EchoFilter::new();
             }
         }
         let power = r.frame.iter().map(|f| Levels::power(f)).sum::<f64>() / 2.0;
         let _ = self.front.process_render_f32(&[&r.frame[0], &r.frame[1]], &mut self.scratch_render.iter_mut().map(|v| &mut v[..]).collect::<Vec<_>>());
         self.render_frames += 1;
+        if let Some(lag_ms) = self.echo.steady_lag_ms() {
+            self.filter.expect_lag(lag_ms);
+        }
+        self.filter.render(&r.frame[0], &r.frame[1]);
         self.guard.render(power);
         self.note_render(power);
     }
@@ -858,6 +871,7 @@ impl VoiceProcessor {
         let mut echo_only = false;
         if self.config.echo_cancellation {
             self.direct.push(&self.scratch_a);
+            self.filter.process(&mut self.scratch_a);
             let _ = self.front.process_capture_f32(&[&self.scratch_a[..]], &mut [&mut self.scratch_b[..]]);
             std::mem::swap(&mut self.scratch_a, &mut self.scratch_b);
             self.direct.apply(self.echo.clear, &mut self.scratch_a);
@@ -865,7 +879,7 @@ impl VoiceProcessor {
                 // Эха нет — осторожный режим «собеседник говорит» не нужен.
                 self.far_hold = 0;
             }
-            echo_only = self.guard.process(&self.direct.delay[..FRAME], &mut self.scratch_a, self.far_hold > 0, self.echo.lag_ms);
+            echo_only = self.guard.process(&self.direct.delay[..FRAME], &mut self.scratch_a, self.far_hold > 0, self.echo.lag_ms, &self.filter);
         }
         // Шумодав: вход кадра, который из него вышел (`NS_DELAY_FRAMES` кадров назад), и
         // кадра после него, оценка SNR новейшего кадра, уровень выхода до AGC, шум ли это.
@@ -950,7 +964,7 @@ impl VoiceProcessor {
     pub fn stats(&self) -> VoiceProcessingStats {
         let s = self.front.statistics();
         VoiceProcessingStats {
-            erle_db: s.echo_return_loss_enhancement,
+            erle_db: s.echo_return_loss_enhancement.map(|db| db + self.filter.gain_db().max(0.0)),
             echo_return_loss_db: s.echo_return_loss,
             delay_ms: s.delay_ms,
             residual_echo_likelihood: s.residual_echo_likelihood,

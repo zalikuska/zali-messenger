@@ -431,10 +431,11 @@ ZaliMixin(ZaliInterface, class {
         const tiles = `<div class="voice-tiles" id="voiceTiles">` + shown.map(name => {
             const key = name.toLowerCase();
             const mine = key === myName;
-            // Чужой микрофон — по самоописанию участника (voice_state); клиент
+            // Чужие микрофон и звук — по самоописанию участника (voice_state); клиент
             // старой версии его не шлёт, и тогда значка нет, а не догадка.
             const states = Array.isArray(previewNames) ? previewStates : this.voice.memberStates;
             const muted = mine ? !!this.voice.muted : !!states?.[key]?.muted;
+            const deafened = mine ? !!this.voice.deafened : !!states?.[key]?.deafened;
             // В превью видео нет, но у человека с включённой камерой вместо аватара —
             // плейсхолдер веб-камеры: так сразу видно, кто покажется в кадре.
             const camHint = Array.isArray(previewNames) && !!states?.[key]?.camera;
@@ -450,7 +451,9 @@ ZaliMixin(ZaliInterface, class {
                         <div class="voice-tile-avatar">${camHint ? this.voiceIcon('cam') : this.renderAvatarHTML(name, 'voice-tile-ava', name)}</div>
                     </div>
                     <div class="voice-tile-footer">
-                        ${muted ? `<span class="voice-tile-mic muted" title="Микрофон выключен">${this.voiceIcon('mic-off')}</span>` : ''}
+                        ${deafened
+                            ? `<span class="voice-tile-mic muted" title="Звук выключен">${this.voiceIcon('headphones-off')}</span>`
+                            : (muted ? `<span class="voice-tile-mic muted" title="Микрофон выключен">${this.voiceIcon('mic-off')}</span>` : '')}
                         <span class="voice-tile-name">${this.esc(name)}</span>
                         ${tileSub ? `<span class="voice-tile-sub" title="Подканал: ${this.esc(tileSub)}">${this.esc(tileSub)}</span>` : ''}
                     </div>
@@ -742,22 +745,26 @@ ZaliMixin(ZaliInterface, class {
 
     // Входящий звонок — одна строка: кто звонит, «Отклонить», «Принять». Живёт
     // в полосе над вкладками и видна с любого экрана — и для обычного входящего,
-    // и для звонящего поверх голосового канала. Кнопки со своими id: панель
+    // и для звонящего поверх идущего разговора (личного или голосового канала). Кнопки со своими id: панель
     // чата может одновременно держать свои (#voiceAcceptBtn и т. п.).
     // «Принять» стоит последней — справа, под большим пальцем и там, где её
     // ищут по привычке; «Отклонить» — красная положенная трубка слева от неё.
     renderVoiceIncomingStrip(invite) {
         const from = String(invite?.from || '').trim();
-        const overChannel = !!invite?.overChannel;
+        const waiting = !!invite?.waiting;
+        const inChannel = waiting && this.voice.roomType === 'channel';
         const label = from ? `Входящий звонок от ${from}` : 'Входящий звонок';
-        const acceptTitle = overChannel ? 'Выйти из канала и принять звонок' : 'Принять звонок';
-        const rejectTitle = overChannel ? 'Отклонить и остаться в канале' : 'Отклонить звонок';
+        const note = !waiting ? 'звонит' : inChannel ? 'звонит · вы в канале' : 'звонит · вы в звонке';
+        const acceptTitle = !waiting ? 'Принять звонок'
+            : inChannel ? 'Выйти из канала и принять звонок' : 'Завершить текущий звонок и принять этот';
+        const rejectTitle = !waiting ? 'Отклонить звонок'
+            : inChannel ? 'Отклонить и остаться в канале' : 'Отклонить и продолжить разговор';
         return `
             <div class="voice-incoming" role="group" aria-label="${this.esc(label)}">
                 <div class="voice-incoming-who">
                     <span class="voice-incoming-ava" aria-hidden="true">${from ? this.renderAvatarHTML(from, 'avatar-img', from) : ''}</span>
                     <span class="voice-incoming-name">${this.esc(from || 'Входящий звонок')}</span>
-                    <span class="voice-incoming-note">${overChannel ? 'звонит · вы в канале' : 'звонит'}</span>
+                    <span class="voice-incoming-note">${note}</span>
                 </div>
                 <div class="voice-incoming-actions">
                     <button class="voice-incoming-btn is-decline" type="button" id="voiceStripRejectBtn" title="${this.esc(rejectTitle)}" aria-label="${this.esc(rejectTitle)}">${this.voiceIcon('phone-down')}<span>Отклонить</span></button>

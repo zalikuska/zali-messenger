@@ -1892,6 +1892,7 @@ ZaliMixin(ZaliInterface, class {
 
     stopVoiceMeterLoop() {
         this.resetScreenDuck();
+        this._voiceTalk?.clear();
         if (this.voice.meterRaf) {
             clearTimeout(this.voice.meterRaf);
             this.voice.meterRaf = 0;
@@ -1924,6 +1925,10 @@ ZaliMixin(ZaliInterface, class {
     // иначе вошедший в это время играл сырым <audio>, без выравнивания и компрессора. Раз в секунду
     // анализатор отдаёт последние 0,7 с, и они проходят те же шаги, что обычные тики.
     updateHiddenVoiceLevels() {
+        if (this.voice.localStream && !this.voice.muted) {
+            const own = this.ensureMeterEntry('local', this.voice.localStream);
+            if (own) this.eachHiddenVoiceSlice(own, () => this.noteVoiceTalk('local', this.meterBufferDb(own)));
+        }
         for (const [peer, audio] of this.voice.remoteAudios) {
             const stream = audio?.srcObject;
             if (!(stream instanceof MediaStream)) continue;
@@ -1933,6 +1938,10 @@ ZaliMixin(ZaliInterface, class {
     }
 
     stepHiddenVoiceLevel(peer, meter) {
+        this.eachHiddenVoiceSlice(meter, () => this.stepRemoteLevel(peer, meter));
+    }
+
+    eachHiddenVoiceSlice(meter, step) {
         const analyser = meter.analyser;
         if (typeof analyser?.getFloatTimeDomainData !== 'function') return;
         const size = analyser.fftSize;
@@ -1946,15 +1955,40 @@ ZaliMixin(ZaliInterface, class {
         const own = meter.floatData;
         for (let at = all.length % 3840; at + size <= all.length; at += 3840) {
             meter.floatData = all.subarray(at, at + size);
-            this.stepRemoteLevel(peer, meter);
+            step();
         }
         meter.floatData = own;
     }
 
-    stepRemoteLevel(peer, meter) {
+    meterBufferDb(meter) {
         let sum = 0;
         for (let i = 0; i < meter.floatData.length; i++) sum += meter.floatData[i] * meter.floatData[i];
-        const db = 10 * Math.log10(Math.max(sum / meter.floatData.length, 1e-12));
+        return 10 * Math.log10(Math.max(sum / meter.floatData.length, 1e-12));
+    }
+
+    // Кто и как громко говорил только что: пик за последние TALK_MS.
+    noteVoiceTalk(key, db) {
+        const talk = this._voiceTalk || (this._voiceTalk = new Map());
+        const now = performance.now();
+        const last = talk.get(key);
+        if (!last || db >= last.db || now - last.at > ZaliInterface.VOICE_AUTO_LEVEL.TALK_MS) talk.set(key, { db, at: now });
+    }
+
+    // Тихий звук от человека, пока другой (или мы) говорит намного громче, — скорее эхо из его колонок,
+    // чем голос. По такому молчащего поднимали на все +20 дБ, и остаток эха становился слышен как
+    // речь (0.2b129, «огромное эхо», 2026-12-23).
+    looksLikeVoiceEcho(peer, db) {
+        const A = ZaliInterface.VOICE_AUTO_LEVEL;
+        const now = performance.now();
+        for (const [key, last] of this._voiceTalk || []) {
+            if (key !== peer && now - last.at <= A.TALK_MS && last.db > db + A.ECHO_UNDER_DB) return true;
+        }
+        return false;
+    }
+
+    stepRemoteLevel(peer, meter) {
+        const db = this.meterBufferDb(meter);
+        this.noteVoiceTalk(peer, db);
         meter.lastDb = db;
         meter.lastDbAt = performance.now();
         // Источник графа отдаёт звук — теперь через него можно играть панораму (prefs.js).
@@ -1974,7 +2008,7 @@ ZaliMixin(ZaliInterface, class {
         // Хвосты слов на 15 дБ тише голоса тоже не считаем: у громкого микрофона они выше −55, у тихого
         // ниже, и оценки расходились на 2 дБ. Но порог не выше −40 — выброс не запрёт оценку.
         const minDb = Math.max(A.SPEECH_MIN_DB, st.levelAmp > 0 ? Math.min(-40, 20 * Math.log10(st.levelAmp) - 15) : -Infinity);
-        if (voiced && db > minDb) {
+        if (voiced && db > minDb && !this.looksLikeVoiceEcho(peer, db)) {
             st.speech += 1;
             // Среднее амплитуды, а не мощности: стук в начале разговора сдвигает его на 7 дБ, а не
             // на 12, а между голосами оно расходится на те же ±0,4 дБ. Выброс к тому же обрезан.
@@ -2020,6 +2054,9 @@ ZaliMixin(ZaliInterface, class {
             // Первые полсекунды ошибаются на ±2,5 дБ: вспомненный уровень точнее.
             STEP_REMEMBERED_DB: 5,
             LOUD_DB: 10,
+            // Эхо приходит позже слов на сеть и буферы, а тише их — на десятки дБ.
+            TALK_MS: 600,
+            ECHO_UNDER_DB: 12,
             // Вспомненному уровню верим не до конца: человек мог сменить микрофон.
             REMEMBERED_MAX_DB: 12,
             REMEMBERED_PEOPLE: 64,
@@ -2088,9 +2125,7 @@ ZaliMixin(ZaliInterface, class {
         if (typeof analyser?.getFloatTimeDomainData !== 'function') return null;
         if (!meter.floatData || meter.floatData.length !== analyser.fftSize) meter.floatData = new Float32Array(analyser.fftSize);
         analyser.getFloatTimeDomainData(meter.floatData);
-        let sum = 0;
-        for (let i = 0; i < meter.floatData.length; i++) sum += meter.floatData[i] * meter.floatData[i];
-        return 10 * Math.log10(Math.max(sum / meter.floatData.length, 1e-12));
+        return this.meterBufferDb(meter);
     }
 
     // Порог, выше которого звук — голос, а не шум этого источника. Нужен и волнам
@@ -2210,6 +2245,7 @@ ZaliMixin(ZaliInterface, class {
         let localLevel = 0;
         if (localMeter?.analyser) {
             localLevel = this.computeVoiceLevel(localMeter);
+            if (!this.voice.muted && localMeter.floatData) this.noteVoiceTalk('local', this.meterBufferDb(localMeter));
         }
 
         let remoteLevel = 0;

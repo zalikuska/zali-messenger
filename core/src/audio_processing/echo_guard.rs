@@ -23,8 +23,13 @@
 //! микрофон громче, чем бывает от эха, или после вычитания осталась громкость его речи, — и
 //! сторож отходит на `UNDER_ECHO_HOLD`. Вниз усиление идёт не быстрее `FALL_DB` за кадр:
 //! одиночная ошибка признака — не дыра.
+//!
+//! Всё это — пока путь эха не выучен. Дальше решает `EchoFilter`: он знает, сколько вычел и
+//! сколько обычно остаётся, и речь — это то, что громче ожидаемого остатка (`over_db`).
+//! Доводы копятся по кадрам (`EVIDENCE_*`), одного мало: на стыках слов остаток скачет. Уровни
+//! под громкой музыкой не разделяли ничего: старые правила теряли 36 % кадров речи, эти — 17 %.
 
-use super::{Levels, FRAME};
+use super::{echo_filter::EchoFilter, Levels, FRAME};
 
 /// AEC3 убрал из кадра не меньше стольких дБ — в кадре было только эхо.
 const ECHO_DB: f32 = 15.0;
@@ -47,15 +52,35 @@ const VOICE_LIKE_DB: f32 = 12.0;
 /// Столько таких кадров (в паузах счёт убывает на `VOICE_FADE`) — человек говорит.
 const VOICE_RUN: f32 = 5.0;
 const VOICE_FADE: f32 = 0.2;
-/// После голоса под эхом человек считается говорящим ещё 3 с: следующее слово под тем же эхом
-/// другим признаком не подтвердить. После обычной речи — 0.5 с (пауза между слогами), иначе
+/// После голоса ПОД эхом человек считается говорящим ещё 3 с: следующее слово под тем же эхом
+/// другим признаком не подтвердить. После обычной речи, пока колонки молчат, — 0.5 с (пауза между слогами), иначе
 /// обрывок эха, принятый за речь, открывал бы дорогу следующим.
 const UNDER_ECHO_HOLD: u32 = 300;
 const NEAR_HOLD: u32 = 50;
+/// Фильтр хоть раз вычел столько — его оценке остатка можно верить, дБ.
+const LEARNED_DB: f64 = 6.0;
+/// Кадр громче ожидаемого остатка на столько — довод за речь, тише — против, дБ.
+const EVIDENCE_OVER_DB: f32 = 5.0;
+/// Сколько один кадр может добавить и отнять, предел суммы и сколько нужно, чтобы поверить.
+const EVIDENCE_UP: f32 = 4.0;
+const EVIDENCE_DOWN: f32 = 2.0;
+const EVIDENCE_IDLE: f32 = 1.0;
+/// AEC3 счёл эхом почти всё, и микрофон не громче, чем от него бывает: фильтр мог сбиться на
+/// новом звуке, и довод весит меньше. Стенд: худшие полсекунды эха 24 → 29 дБ, речь та же.
+const DOUBT_REMOVED_DB: f32 = 25.0;
+const EVIDENCE_DOUBTED: f32 = 1.0;
+const EVIDENCE_MAX: f32 = 30.0;
+const EVIDENCE_NEEDED: f32 = 25.0;
+/// После речи поверх эха верить ещё столько кадров; после речи в тишине — столько: дальше
+/// первое же слово собеседника проходило бы целиком.
+const EVIDENCE_HOLD: u32 = 100;
+const QUIET_HOLD: u32 = 15;
 /// Обычная речь, пока человек ещё не говорил, и пределы её оценки, дБFS.
 const VOICE_START_DB: f32 = -30.0;
 const VOICE_MIN_DB: f32 = -45.0;
 const VOICE_MAX_DB: f32 = -15.0;
+/// Вывод тише этого эха в микрофоне не даёт, дБFS.
+const RENDER_AUDIBLE_DB: f32 = -45.0;
 /// Самый быстрый спуск усиления, дБ за кадр. Вверх — сразу: начало слова ждать не может.
 const FALL_DB: f32 = 12.0;
 /// Затухание хвоста комнаты, дБ за кадр: RT60 = 0.5 с.
@@ -83,6 +108,8 @@ impl Expected {
 pub(super) struct EchoGuard {
     expected: Expected,
     near_run: u32,
+    /// Доводы за то, что поверх эха говорит человек.
+    evidence: f32,
     voice_run: f32,
     /// Сколько ещё кадров считать, что человек говорит.
     talking: u32,
@@ -101,6 +128,7 @@ impl EchoGuard {
         Self {
             expected: Expected { render: [-120.0; LAG_FRAMES], path_db: None },
             near_run: 0,
+            evidence: 0.0,
             voice_run: 0.0,
             talking: 0,
             noise_db: 0.0,
@@ -118,8 +146,8 @@ impl EchoGuard {
     }
 
     /// `lag_ms` — задержка эха, если известна. `mic` — кадр микрофона до AEC3, выровненный с его выходом `out`; `far` — собеседника
-    /// слышно. true — в кадре только остаток эха.
-    pub(super) fn process(&mut self, mic: &[f32], out: &mut [f32], far: bool, lag_ms: Option<f64>) -> bool {
+    /// слышно; `filter` — вычитание, через которое кадр уже прошёл. true — в кадре только остаток эха.
+    pub(super) fn process(&mut self, mic: &[f32], out: &mut [f32], far: bool, lag_ms: Option<f64>, filter: &EchoFilter) -> bool {
         let mic_db = 10.0 * Levels::power(mic).max(1e-12).log10() as f32;
         let out_db = 10.0 * Levels::power(out).max(1e-12).log10() as f32;
         self.noise_db = (self.noise_db + NOISE_RISE_DB).min(mic_db);
@@ -128,7 +156,7 @@ impl EchoGuard {
         self.tail_db -= TAIL_DB;
         if far && removed > ECHO_DB {
             self.tail_db = self.tail_db.max(mic_db);
-            if let Some(render) = render_db.filter(|&r| r > -45.0) {
+            if let Some(render) = render_db.filter(|&r| r > RENDER_AUDIBLE_DB) {
                 let path = self.expected.path_db.get_or_insert(mic_db - render);
                 *path += 0.05 * (mic_db - render - *path);
             }
@@ -149,8 +177,11 @@ impl EchoGuard {
         let voice = out_db > self.voice_db - VOICE_LIKE_DB && removed > NEAR_DB && !tail;
         self.voice_run = if voice { self.voice_run + 1.0 } else { (self.voice_run - VOICE_FADE).max(0.0) };
         let sure = self.near_run >= if explained { EXPLAINED_RUN } else { NEAR_RUN };
-        // Громче, чем бывает от одного эха, — точно не оно.
-        let louder = sure && !explained && render_db.is_some() && self.expected.path_db.is_some();
+        // Громче, чем бывает от одного эха, — точно не оно. Считается только ПОД звуком из колонок: в
+        // тишине эта же проверка верна для любой фразы, сторож отходил на 3 с после каждой, и начало
+        // ответа собеседника возвращалось ему эхом (0.2b129, «огромное эхо», 2026-12-23).
+        let under_echo = render_db.is_some_and(|r| r > RENDER_AUDIBLE_DB);
+        let louder = sure && !explained && under_echo && self.expected.path_db.is_some();
         let hold = if louder || self.voice_run >= VOICE_RUN {
             UNDER_ECHO_HOLD
         } else if sure {
@@ -158,8 +189,24 @@ impl EchoGuard {
         } else {
             0
         };
+        self.evidence += match filter.over_db {
+            Some(over) => {
+                let doubted = explained && removed > DOUBT_REMOVED_DB;
+                (over - EVIDENCE_OVER_DB).clamp(-EVIDENCE_DOWN, if doubted { EVIDENCE_DOUBTED } else { EVIDENCE_UP })
+            }
+            None => -EVIDENCE_IDLE,
+        };
+        self.evidence = self.evidence.clamp(0.0, EVIDENCE_MAX);
+        let learned = filter.learned_db() > LEARNED_DB;
+        let hold = match filter.over_db {
+            _ if !learned => hold,
+            Some(_) if self.evidence > EVIDENCE_NEEDED => EVIDENCE_HOLD,
+            Some(_) => 0,
+            None => hold.min(QUIET_HOLD),
+        };
         self.talking = self.talking.saturating_sub(1).max(hold);
-        let echo = far && self.talking == 0 && (removed > ECHO_DB || tail || explained);
+        let known = learned && filter.over_db.is_some();
+        let echo = far && self.talking == 0 && (known || removed > ECHO_DB || tail || explained);
         let from = self.gain_db;
         self.gain_db = if echo { (RESIDUAL_DB - out_db).min(0.0).max(from - FALL_DB) } else { 0.0 };
         self.caught += echo as u64;
