@@ -112,8 +112,9 @@ ZaliMixin(ZaliInterface, class {
     // patchVoiceHtml чужие классы и стили не трогает, зато может отдать ту же
     // плитку другому человеку — поэтому цвет без аватара снимается.
     //
-    // Только на компьютере: на телефоне карточки вокруг человека нет, и цветная
-    // подложка её возвращала бы (просьба 2026-12-23).
+    // По настройке «Цветные плитки в звонке» (prefs.js, voiceTint) и только на компьютере:
+    // на телефоне карточки вокруг человека нет, и цветная подложка её возвращала бы
+    // (просьба 2026-12-23).
     applyVoiceTileTints() {
         if (!this._voiceTileNodes?.size) return;
         const plain = this.voiceTintOff();
@@ -132,8 +133,12 @@ ZaliMixin(ZaliInterface, class {
         }
     }
 
-    /** Телефон, в том числе повёрнутый набок (он шире мобильной раскладки). */
     voiceTintOff() {
+        return this.voiceTint !== true || this.voicePhoneLayout();
+    }
+
+    /** Телефон, в том числе повёрнутый набок (он шире мобильной раскладки). */
+    voicePhoneLayout() {
         return !!this.isMobileLayout?.() || !!window.matchMedia?.('(pointer: coarse) and (max-height: 500px)').matches;
     }
 

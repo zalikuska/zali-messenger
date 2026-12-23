@@ -63,6 +63,8 @@ run "call state: video keeps the proximity sensor off, phone browser holds a wak
     node scripts/voice_doctor/check_call_state.mjs
 run "voice waves: height follows loudness, speed follows changing sound, idle in silence (real client code)" \
     node scripts/voice_doctor/check_voice_waves.mjs
+run "microphone failure: the reason comes from the shell error code, not from the generic engine error (real client code)" \
+    node scripts/voice_doctor/check_mic_error.mjs
 
 if [ "$WITH_TURN" = "1" ]; then
   run "live TURN relay path" python3 scripts/voice_doctor/check_turn.py

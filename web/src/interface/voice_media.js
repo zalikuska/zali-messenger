@@ -54,7 +54,16 @@ ZaliMixin(ZaliInterface, class {
             // stays in the room and silent forever. Keep the reason so the panel can
             // say why instead of leaving the user with a mute "connected" call.
             this.voice.micError = this.describeMicError(error);
-            this.voiceTrace('local-stream-failed', { error: error?.message || String(error), name: error?.name || '' }, 'ERROR');
+            this.voice.micSettings = this.micSystemSettingsHelps(error);
+            const failure = {
+                name: error?.name || '',
+                error: error?.message || String(error),
+                nativeCode: this._nativeMicError?.code || '',
+                nativeError: this._nativeMicError?.message || '',
+            };
+            this.voiceDiag('local-stream-failed', failure, 'ERROR');
+            // В приложении это всегда повод разобраться; в браузере отказ в доступе — обычное дело.
+            if (this.hasNativeBridge?.()) void this.sendDiagnosticReport?.('voice_failed', { mic: failure });
             this.renderVoicePanel();
             throw error;
         } finally {
@@ -84,21 +93,51 @@ ZaliMixin(ZaliInterface, class {
         }
     }
 
-    // getUserMedia's DOMException names are the only reliable signal here (messages
-    // differ per browser and are usually empty), and each one needs a different
-    // action from the user, so they must not collapse into one generic string.
-    describeMicError(error) {
+    // Почему не открылся микрофон. Первым — код оболочки (native_media.js): на Windows и
+    // macOS она открывает устройство сама и знает точный отказ. Имя DOMException — только
+    // запасной признак: на запрет в системе движок отвечает тем же NotReadableError, что и
+    // на занятое устройство, и до 2026-12-23 всем писалось «занят другим приложением».
+    describeMicError(error, nativeError = this._nativeMicError) {
         const name = String(error?.name || '').trim();
-        if (name === 'NotAllowedError' || name === 'SecurityError') {
+        const code = String(nativeError?.code || '');
+        const platform = this.diagnosticPlatform?.() || '';
+        const denied = code === 'permission' || name === 'NotAllowedError' || name === 'SecurityError';
+        if (denied) {
+            if (platform === 'windows') {
+                return 'Windows не даёт приложению доступ к микрофону. Включите в параметрах «Доступ к микрофону» и «Разрешить классическим приложениям доступ к микрофону», затем переподключитесь к звонку.';
+            }
+            if (platform === 'macos') {
+                return 'macOS не даёт приложению доступ к микрофону. Включите ZaliMessenger в «Системные настройки» → «Конфиденциальность и безопасность» → «Микрофон» и переподключитесь к звонку.';
+            }
             return 'Доступ к микрофону запрещён. Разрешите его в настройках сайта и переподключитесь к звонку.';
         }
-        if (name === 'NotFoundError' || name === 'OverconstrainedError') {
+        if (code === 'busy') {
+            return 'Микрофон занят другим приложением. Освободите его и переподключитесь к звонку.';
+        }
+        if (name === 'NotFoundError' || name === 'OverconstrainedError' || code === 'not_found') {
             return 'Микрофон не найден. Подключите устройство ввода и переподключитесь к звонку.';
         }
         if (name === 'NotReadableError' || name === 'AbortError') {
-            return 'Микрофон занят другим приложением. Освободите его и переподключитесь к звонку.';
+            // Код вида 0x88890008 — в текст: по снимку экрана видно, что именно отказало.
+            const hex = String(nativeError?.message || '').match(/0x[0-9A-Fa-f]{8}/)?.[0];
+            const where = platform === 'windows' ? 'в параметрах Windows' : 'в настройках системы';
+            return `Микрофон не открылся. Проверьте, разрешён ли он ${where} и не занят ли другой программой, затем переподключитесь к звонку.${hex ? ` Код ${hex}.` : ''}`;
         }
         return error?.message ? `Микрофон недоступен: ${error.message}` : 'Микрофон недоступен.';
+    }
+
+    // Кнопка «Открыть параметры Windows» под ошибкой: там, где причина может быть в запрете.
+    micSystemSettingsHelps(error, nativeError = this._nativeMicError) {
+        if (this.diagnosticPlatform?.() !== 'windows' || !this.nativeSupports?.('openExternalUrl')) return false;
+        const code = String(nativeError?.code || '');
+        if (code === 'busy' || code === 'not_found') return false;
+        return code === 'permission'
+            || ['NotAllowedError', 'SecurityError', 'NotReadableError', 'AbortError'].includes(String(error?.name || ''));
+    }
+
+    openMicSystemSettings() {
+        // Оболочка пропускает не-http только этим адресом (native.rs, OpenExternalUrl).
+        return this.postNativeMessage({ type: NativeMessageTypes.OPEN_EXTERNAL_URL, url: 'ms-settings:privacy-microphone' });
     }
 
     describeCameraError(error) {
@@ -130,6 +169,9 @@ ZaliMixin(ZaliInterface, class {
     // отказал; тогда вызывающий идёт в getUserMedia, звонок не падает.
     // Сохранённый id от движка оболочка не знает — defaultIfUnknown (native_media.js).
     async tryNativeMicStream(deviceId = this.audioPrefs?.micDeviceId || '') {
+        // Отказ оболочки нужен describeMicError: движок после него отвечает общим
+        // NotReadableError и настоящая причина (запрет в системе) терялась.
+        this._nativeMicError = null;
         if (!this.nativeCaptureAvailable?.('mic')) return null;
         try {
             const speakerLabel = await this.echoSpeakerLabel();
@@ -148,7 +190,8 @@ ZaliMixin(ZaliInterface, class {
             this.noteBluetoothMic(stream?.__zaliNativeInfo);
             return stream;
         } catch (error) {
-            this.voiceDiag('native-mic-fallback', { error: error?.message || String(error), code: error?.code || '' }, 'WARN');
+            this._nativeMicError = { code: String(error?.code || ''), message: String(error?.message || error) };
+            this.voiceDiag('native-mic-fallback', { error: this._nativeMicError.message, code: this._nativeMicError.code }, 'WARN');
             return null;
         }
     }

@@ -62,6 +62,18 @@ ZaliMixin(ZaliInterface, class {
                 apply: (raw) => this.saveMsgOneSide(raw === '1'),
             },
             {
+                name: 'voice_tint',
+                storageKey: 'zali_voice_tint_v1',
+                read: () => lsGet('zali_voice_tint_v1'),
+                apply: (raw) => this.saveVoiceTint(raw === '1'),
+            },
+            {
+                name: 'voice_wave_edge',
+                storageKey: 'zali_voice_wave_edge_v1',
+                read: () => lsGet('zali_voice_wave_edge_v1'),
+                apply: (raw) => this.saveVoiceWaveEdge(raw === '1'),
+            },
+            {
                 name: 'ui_v2',
                 storageKey: 'zali_ui_v2_enabled_v1',
                 read: () => lsGet('zali_ui_v2_enabled_v1'),

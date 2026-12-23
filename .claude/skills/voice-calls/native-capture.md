@@ -13,6 +13,14 @@ VoiceProcessingIO — даже с `echoCancellation: {exact:false}`. На каж
 (журнал 2026-11-12, `/usr/bin/log show --predicate 'eventMessage CONTAINS "AudioDeviceDuck"'`).
 Поэтому на десктопе устройства открывает оболочка, а WebRTC остаётся в WebView.
 
+**Отказ микрофона (2026-12-23).** Настольная Windows разрешение не спрашивает: выключенный в
+параметрах доступ просто даёт `E_ACCESSDENIED` (`code: permission`), а getUserMedia после него отвечает
+общим `NotReadableError` — всем писалось «занят другим приложением». Теперь `describeMicError`
+(`voice_media.js`) берёт сначала код оболочки (`_nativeMicError`), «занят» — только при `busy`; на
+Windows под ошибкой кнопка в параметры (`ms-settings:privacy-microphone`, единственный не-http адрес,
+который пропускает `OpenExternalUrl`), а сбой уходит отчётом `voice_failed`. Проверка —
+`check_mic_error.mjs`.
+
 **Инвариант:** на macOS и Windows `getUserMedia`/`getDisplayMedia` — только запасной путь
 (нативный отказал или возможность не объявлена). Новый захват в веб-коде идёт через
 `tryNativeMicStream` / `captureVoiceCameraTrack` / `openNativeMediaStream`, не мимо них.

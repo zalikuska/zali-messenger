@@ -35435,3 +35435,75 @@ html body .voice-tile.tinted .voice-wave {
 html body .voice-room-card[data-voice-status="calling"] .voice-tile.tinted:not(.mine) .voice-tile-person::after {
     border-color: var(--tile-wave, rgb(var(--accent-rgb)));
 }
+
+/* ── Волна голоса по краю плитки (voice_waves.js, applyVoiceWaveShape) ──────
+   Холст выходит за плитку на 15 px — это VOICE_WAVE.EDGE_REACH; столько же полей у
+   сетки (её края обрезают), а просвет между плитками шире (число то же, что в fitVoiceTiles). */
+.voice-wave-edge {
+    display: none;
+}
+
+body[data-voice-wave-edge] .voice-wave {
+    display: none;
+}
+
+body[data-voice-wave-edge] .voice-wave-edge {
+    position: absolute;
+    display: block;
+    inset: -15px;
+    width: calc(100% + 30px);
+    height: calc(100% + 30px);
+    pointer-events: none;
+    color: rgb(var(--accent-rgb));
+}
+
+/* Обрезает видео теперь его контейнер, а не плитка: волна снаружи. */
+body[data-voice-wave-edge] .voice-tile {
+    overflow: visible;
+}
+
+body[data-voice-wave-edge] .voice-tile-media {
+    border-radius: inherit;
+    overflow: hidden;
+}
+
+/* Громкость у плитки с камерой показывает та же волна, рамка не нужна. */
+body[data-voice-wave-edge] .voice-tile.has-video::after {
+    content: none;
+}
+
+body[data-voice-wave-edge] .voice-panel .voice-call-expanded-grid .voice-tiles-wrap > .voice-tiles {
+    gap: 26px;
+}
+
+body[data-voice-wave-edge] .voice-panel:not(.has-stage) .voice-call-expanded-grid .voice-tiles-wrap {
+    box-sizing: border-box;
+    padding: 15px;
+}
+
+/* Полоса под показом экрана: поля внутри неё, сами плитки прежней высоты. */
+html body[data-voice-wave-edge] .voice-panel.has-stage .voice-call-expanded-grid .voice-tiles-wrap > .voice-tiles {
+    box-sizing: border-box;
+    flex-basis: 142px;
+    height: 142px;
+    padding: 15px;
+}
+
+/* Кнопка под ошибкой микрофона (voice_ui.js, renderMicAlert). */
+body[data-design-mode="focus"] .voice-room-alert .voice-alert-btn {
+    display: block;
+    margin-top: 8px;
+    min-height: 32px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 10px;
+    background: rgba(255, 77, 109, .16);
+    color: inherit;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+body[data-design-mode="focus"] .voice-room-alert .voice-alert-btn:hover {
+    background: rgba(255, 77, 109, .26);
+}

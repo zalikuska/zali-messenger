@@ -86,5 +86,48 @@ console.log('\n== цикл кадров: будится голосом, в ти�
     record('замолчал — волна улеглась, кадров больше нет', !queued && api._voiceWaves.get('anya').level === 0);
 }
 
+console.log('\n== волна по краю плитки ==');
+{
+    const cfg = ZaliInterface.VOICE_WAVE;
+    for (const [w, h, r] of [[480, 270, 16], [176, 112, 16], [1200, 675, 16], [100, 60, 0]]) {
+        const { points, harmonics } = api.voiceWaveEdgePath(w, h, r);
+        const n = points.length / 5;
+        let gap = 0, outward = true, inside = true, unit = true;
+        for (let i = 0; i < n; i++) {
+            const [x, y, nx, ny] = points.subarray(i * 5, i * 5 + 4);
+            const j = (i + 1) % n * 5;
+            gap = Math.max(gap, Math.hypot(points[j] - x, points[j + 1] - y));
+            unit &&= Math.abs(Math.hypot(nx, ny) - 1) < 1e-5;
+            outward &&= (x - w / 2) * nx + (y - h / 2) * ny > 0;
+            inside &&= x > -0.01 && y > -0.01 && x < w + 0.01 && y < h + 0.01;
+        }
+        record(`${w}×${h}: контур замкнут, нормали наружу`, gap <= cfg.EDGE_STEP + 0.01 && unit && outward && inside, `точек ${n}, шаг до ${gap.toFixed(1)}`);
+        const per = 2 * (w + h) - (8 - 2 * Math.PI) * r;
+        const shortest = per / Math.max(...harmonics);
+        record(`${w}×${h}: гармоники целые, на гребень хватает точек`, harmonics.every(Number.isInteger) && shortest > cfg.EDGE_STEP * 5, `волна от ${shortest.toFixed(0)} px`);
+    }
+    const css = (await import('node:fs')).readFileSync(new URL('../../web/style.css', import.meta.url), 'utf8');
+    record('холст в CSS выходит за плитку ровно на гребень', css.includes(`inset: -${cfg.EDGE_REACH}px;\n    width: calc(100% + ${cfg.EDGE_REACH * 2}px)`));
+
+    // Какой холст рисуется: у аватара или по краю; с камерой — только по краю.
+    const drawn = [];
+    const tile = video => ({ classList: { contains: c => c === 'has-video' && video }, querySelector: s => ({ s }) });
+    const frame = (edge, video) => {
+        drawn.length = 0;
+        const one = Object.create(api);
+        one._voiceWaves = null;
+        one._voiceWaveAt = 0;
+        one._voiceWaveOnEdge = edge;
+        one._voiceTileNodes = new Map([['anya', tile(video)]]);
+        one.readVoiceWaveInput = () => 0.6;
+        one.drawVoiceWave = c => drawn.push(c.s);
+        one.drawVoiceWaveEdge = c => drawn.push(c.s);
+        one.voiceWaveFrame(1000);
+        return drawn.join();
+    };
+    record('выключено — волна у аватара, с камерой её нет', frame(false, false) === '.voice-wave' && frame(false, true) === '');
+    record('включено — по краю, в том числе с камерой', frame(true, false) === '.voice-wave-edge' && frame(true, true) === '.voice-wave-edge');
+}
+
 if (failures) { console.log(`\n${failures} проверок не прошло`); process.exit(1); }
 console.log('\nвсе проверки прошли');

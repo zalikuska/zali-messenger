@@ -9,6 +9,10 @@
 // Анализатор читается в каждом кадре: замер счётчика (80 мс) для волны слишком редкий, он
 // только будит цикл (applyVoiceSpeakingState → wakeVoiceWaves). Когда все замолчали и волны
 // улеглись, цикл останавливается — в тишине звонок не рисует ничего.
+//
+// Настройка «Волна голоса вокруг плитки» (prefs.js, voiceWaveEdge): та же волна идёт снаружи
+// по краю прямоугольника (<canvas class="voice-wave-edge">), в том числе у плиток с камерой.
+// Только на компьютере — на телефоне вокруг человека нет карточки.
 ZaliMixin(ZaliInterface, class {
 
     // Один объект на класс: его читают для каждой точки волны, сборка заново — мусор в кадре.
@@ -37,6 +41,14 @@ ZaliMixin(ZaliInterface, class {
             // Громкость речи, дБFS: от едва слышной до крика.
             QUIET_DB: -46,
             LOUD_DB: -10,
+            // Волна по краю плитки, px: гребень (style.css: .voice-wave-edge inset и поля сетки),
+            // зазор на плитке цвета самой волны, шаг точек, периметр, на который рассчитаны
+            // HARMONICS (больше — волны длиннее и читаются как кривая рамка), потолок холста.
+            EDGE_REACH: 15,
+            EDGE_GAP: 3,
+            EDGE_STEP: 5,
+            EDGE_SPAN: 440,
+            EDGE_MAX_PX: 1400,
         });
     }
 
@@ -85,12 +97,12 @@ ZaliMixin(ZaliInterface, class {
 
     // Высота слоя под углом theta, 0…1 (доля REACH). Гармоники целые — круг смыкается без
     // шва. `still` — reduced-motion: ровное кольцо, громкость видна только толщиной.
-    voiceWaveHeight(wave, layer, theta, still = false) {
+    voiceWaveHeight(wave, layer, theta, still = false, harmonics = ZaliInterface.VOICE_WAVE.HARMONICS) {
         const cfg = ZaliInterface.VOICE_WAVE;
         if (still) return wave.level * layer.height * 0.6;
         let sum = 0;
-        for (let i = 0; i < cfg.HARMONICS.length; i++) {
-            sum += wave.mix[i] * Math.cos(cfg.HARMONICS[i] * theta + wave.phases[i] * layer.drift + layer.shift * (i + 1));
+        for (let i = 0; i < harmonics.length; i++) {
+            sum += wave.mix[i] * Math.cos(harmonics[i] * theta + wave.phases[i] * layer.drift + layer.shift * (i + 1));
         }
         // Гармоники редко сходятся в одну сторону — размах растянут, но мягко (tanh), без срезов.
         const crest = 0.5 + 0.5 * Math.tanh(1.4 * sum);
@@ -175,6 +187,112 @@ ZaliMixin(ZaliInterface, class {
         ctx.globalAlpha = 1;
     }
 
+    // Край плитки w×h со скруглением r: точки контура, нормали наружу и угол фазы (доля
+    // периметра × 2π) — всё, что в кадре не меняется. Гармоник тем больше, чем длиннее край:
+    // длина волны одна и та же и у маленькой плитки, и у большой. Они целые — шва нет.
+    voiceWaveEdgePath(w, h, r) {
+        const cfg = ZaliInterface.VOICE_WAVE;
+        r = Math.max(0, Math.min(r, w / 2, h / 2));
+        const arc = r * Math.PI / 2;
+        const sides = [w - 2 * r, h - 2 * r, w - 2 * r, h - 2 * r];
+        const total = 2 * (sides[0] + sides[1]) + 4 * arc;
+        const starts = [[r, 0], [w, r], [w - r, h], [0, h - r]];
+        const centers = [[w - r, r], [w - r, h - r], [r, h - r], [r, r]];
+        const points = [];
+        let passed = 0;
+        const add = (x, y, nx, ny, s) => points.push(x, y, nx, ny, s / total * Math.PI * 2);
+        for (let k = 0; k < 4; k++) {
+            const a = (k - 1) * Math.PI / 2; // нормаль стороны: вверх, вправо, вниз, влево
+            const nx = Math.round(Math.cos(a));
+            const ny = Math.round(Math.sin(a));
+            const n = Math.max(1, Math.ceil(sides[k] / cfg.EDGE_STEP));
+            for (let i = 0; i < n; i++) {
+                const d = sides[k] * i / n;
+                add(starts[k][0] - ny * d, starts[k][1] + nx * d, nx, ny, passed + d);
+            }
+            passed += sides[k];
+            const m = Math.max(1, Math.ceil(arc / 3));
+            for (let i = 0; i < m; i++) {
+                const t = a + Math.PI / 2 * i / m;
+                add(centers[k][0] + Math.cos(t) * r, centers[k][1] + Math.sin(t) * r, Math.cos(t), Math.sin(t), passed + arc * i / m);
+            }
+            passed += arc;
+        }
+        const scale = Math.max(1, total / cfg.EDGE_SPAN);
+        return { points: Float32Array.from(points), harmonics: cfg.HARMONICS.map(v => Math.round(v * scale)) };
+    }
+
+    drawVoiceWaveEdge(canvas, wave, still) {
+        const cfg = ZaliInterface.VOICE_WAVE;
+        const ctx = canvas._waveCtx || (canvas._waveCtx = canvas.getContext('2d'));
+        if (!ctx) return;
+        const now = performance.now();
+        if (!canvas._waveEdge || now - canvas._waveBoxAt > 500) {
+            canvas._waveBoxAt = now;
+            const cw = canvas.clientWidth;
+            const ch = canvas.clientHeight;
+            if (!cw || !ch) return;
+            const ratio = Math.min(2, window.devicePixelRatio || 1, Math.max(1, cfg.EDGE_MAX_PX / cw));
+            const px = Math.round(cw * ratio);
+            const py = Math.round(ch * ratio);
+            if (canvas.width !== px || canvas.height !== py) { canvas.width = px; canvas.height = py; }
+            const tile = canvas.parentElement;
+            const radius = parseFloat(getComputedStyle(tile).borderTopLeftRadius) || 0;
+            const key = `${cw}x${ch}/${radius}`;
+            if (canvas._waveEdge?.key !== key) {
+                canvas._waveEdge = { key, ...this.voiceWaveEdgePath(cw - 2 * cfg.EDGE_REACH, ch - 2 * cfg.EDGE_REACH, radius) };
+            }
+            canvas._waveEdge.ratio = ratio;
+            canvas._waveColor = getComputedStyle(canvas).color;
+            // --tile-wave ставит voice_tint.js, когда акцент на цвете плитки не виден.
+            canvas._waveEdge.gap = tile.style.getPropertyValue('--tile-wave') ? cfg.EDGE_GAP : 0;
+        }
+        const { points, harmonics, ratio, gap } = canvas._waveEdge;
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        canvas._waveClean = wave.level === 0;
+        if (canvas._waveClean) return;
+        ctx.setTransform(ratio, 0, 0, ratio, cfg.EDGE_REACH * ratio, cfg.EDGE_REACH * ratio);
+        ctx.fillStyle = canvas._waveColor;
+        // Без зазора волна заходит на пиксель под край плитки, чтобы между ними не было щели.
+        const reach = cfg.EDGE_REACH - gap;
+        const outline = height => {
+            for (let i = 0; i < points.length; i += 5) {
+                const d = height ? gap + height(points[i + 4]) : (gap || -1);
+                const x = points[i] + points[i + 2] * d;
+                const y = points[i + 1] + points[i + 3] * d;
+                if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+            }
+            ctx.closePath();
+        };
+        for (const layer of cfg.LAYERS) {
+            ctx.globalAlpha = layer.alpha;
+            ctx.beginPath();
+            outline(theta => reach * this.voiceWaveHeight(wave, layer, theta, still, harmonics));
+            outline(null);
+            ctx.fill('evenodd');
+        }
+        ctx.globalAlpha = 1;
+    }
+
+    // Где волна: у аватара или по краю плитки. Зовётся при загрузке, смене настройки и
+    // размера окна; сами плитки не пересобираются — у каждой в разметке есть оба холста.
+    applyVoiceWaveShape() {
+        const edge = this.voiceWaveEdge === true && !this.voicePhoneLayout();
+        if (this._voiceWaveOnEdge === edge) return;
+        this._voiceWaveOnEdge = edge;
+        document.body?.toggleAttribute('data-voice-wave-edge', edge);
+        for (const tile of this._voiceTileNodes?.values() || []) {
+            tile._voiceWave = undefined;
+            for (const canvas of tile.querySelectorAll('.voice-wave, .voice-wave-edge')) {
+                if (canvas._waveCtx) canvas.width = canvas.width; // стирает последний кадр
+                canvas._waveBox = 0;
+                canvas._waveEdge = null;
+            }
+        }
+        this.fitVoiceTiles?.();
+    }
+
     // Будит цикл, если кому-то есть что рисовать. Зовётся счётчиком громкости (80 мс).
     wakeVoiceWaves(levels) {
         if (this._voiceWaveRaf || typeof requestAnimationFrame !== 'function') return;
@@ -197,11 +315,13 @@ ZaliMixin(ZaliInterface, class {
             this._voiceWaveAt = now;
             const input = this._voiceWaveInput || (this._voiceWaveInput = new Float32Array(cfg.BANDS.length));
             let alive = false;
+            const edge = this._voiceWaveOnEdge === true;
+            const draw = edge ? this.drawVoiceWaveEdge : this.drawVoiceWave;
             for (const [peer, tile] of nodes) {
-                if (tile._voiceWave === undefined) tile._voiceWave = tile.querySelector('.voice-wave');
+                if (tile._voiceWave === undefined) tile._voiceWave = tile.querySelector(edge ? '.voice-wave-edge' : '.voice-wave');
                 const canvas = tile._voiceWave;
-                // С камерой волны нет — громкость показывает рамка плитки (style.css).
-                if (!canvas || tile.classList.contains('has-video')) continue;
+                // С камерой волны у аватара нет — громкость показывает рамка плитки (style.css).
+                if (!canvas || (!edge && tile.classList.contains('has-video'))) continue;
                 let wave = waves.get(peer);
                 const level = this.readVoiceWaveInput(this._voiceWaveMeters?.get(peer), input);
                 if (!wave) {
@@ -213,10 +333,10 @@ ZaliMixin(ZaliInterface, class {
                     const dt = wave.lastMs ? Math.min(0.05, (now - wave.lastMs) / 1000) : 0.016;
                     wave.lastMs = now;
                     this.stepVoiceWave(wave, level, input, dt);
-                    this.drawVoiceWave(canvas, wave, this._voiceWaveStill);
+                    draw.call(this, canvas, wave, this._voiceWaveStill);
                     alive = true;
                 } else if (canvas._waveClean === false) {
-                    this.drawVoiceWave(canvas, wave, this._voiceWaveStill);
+                    draw.call(this, canvas, wave, this._voiceWaveStill);
                 }
                 if (wave.level === 0) wave.lastMs = 0;
             }

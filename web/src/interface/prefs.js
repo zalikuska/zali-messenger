@@ -175,6 +175,59 @@ ZaliMixin(ZaliInterface, class {
         this.renderMessages?.();
     }
 
+    // Плитка участника звонка в цвет его аватара (voice_tint.js). По умолчанию выключено
+    // (просьба 2026-12-23), на телефоне не действует — там у людей нет карточек.
+    voiceTintStorageKey() {
+        return 'zali_voice_tint_v1';
+    }
+
+    loadVoiceTint() {
+        try {
+            return localStorage.getItem(this.voiceTintStorageKey()) === '1';
+        } catch (e) { return false; }
+    }
+
+    saveVoiceTint(enabled) {
+        this.voiceTint = !!enabled;
+        try {
+            localStorage.setItem(this.voiceTintStorageKey(), this.voiceTint ? '1' : '0');
+        } catch (e) {}
+        this.applyVoiceTint();
+    }
+
+    applyVoiceTint() {
+        if (typeof this.voiceTint !== 'boolean') this.voiceTint = this.loadVoiceTint();
+        const toggle = document.getElementById('inputVoiceTint');
+        if (toggle) toggle.checked = this.voiceTint;
+        this.applyVoiceTileTints?.();
+    }
+
+    // Волна голоса — по краю плитки, а не вокруг аватара (voice_waves.js). По умолчанию выключено.
+    voiceWaveEdgeStorageKey() {
+        return 'zali_voice_wave_edge_v1';
+    }
+
+    loadVoiceWaveEdge() {
+        try {
+            return localStorage.getItem(this.voiceWaveEdgeStorageKey()) === '1';
+        } catch (e) { return false; }
+    }
+
+    saveVoiceWaveEdge(enabled) {
+        this.voiceWaveEdge = !!enabled;
+        try {
+            localStorage.setItem(this.voiceWaveEdgeStorageKey(), this.voiceWaveEdge ? '1' : '0');
+        } catch (e) {}
+        this.applyVoiceWaveEdge();
+    }
+
+    applyVoiceWaveEdge() {
+        if (typeof this.voiceWaveEdge !== 'boolean') this.voiceWaveEdge = this.loadVoiceWaveEdge();
+        const toggle = document.getElementById('inputVoiceWaveEdge');
+        if (toggle) toggle.checked = this.voiceWaveEdge;
+        this.applyVoiceWaveShape?.();
+    }
+
     applyMsgOneSide() {
         if (typeof this.msgOneSide !== 'boolean') this.msgOneSide = this.loadMsgOneSide();
         document.body?.setAttribute('data-msg-side', this.msgOneSide ? 'one' : 'split');

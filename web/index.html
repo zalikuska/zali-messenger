@@ -46,7 +46,7 @@
     <link rel="manifest" href="manifest.json">
     <link rel="icon" href="icon.svg" type="image/svg+xml">
     <link rel="apple-touch-icon" href="apple-touch-icon.png">
-    <link rel="stylesheet" href="style.css?v=20261223-tint2">
+    <link rel="stylesheet" href="style.css?v=20261223-mic1">
     <title>ZaliMessenger</title>
 </head>
 <body data-design-mode="focus">
@@ -717,6 +717,20 @@
                                         <span>
                                             <strong>Все сообщения с одной стороны</strong>
                                             <small>Свои и чужие сообщения идут вдоль левого края, как в Discord. Различаются цветом и именем отправителя</small>
+                                        </span>
+                                    </label>
+                                    <label class="server-toggle settings-toggle">
+                                        <input id="inputVoiceTint" type="checkbox">
+                                        <span>
+                                            <strong>Цветные плитки в звонке</strong>
+                                            <small>Плитка участника окрашивается в цвет его аватара. Только на компьютере, на телефоне плиток нет</small>
+                                        </span>
+                                    </label>
+                                    <label class="server-toggle settings-toggle">
+                                        <input id="inputVoiceWaveEdge" type="checkbox">
+                                        <span>
+                                            <strong>Волна голоса вокруг плитки</strong>
+                                            <small>Когда человек говорит, волна идёт по краю его плитки, а не вокруг аватара. Только на компьютере</small>
                                         </span>
                                     </label>
                                     <p class="settings-help">Цветовая схема, шрифты и вся логика приложения не меняются — переключается только оформление. Выбор сохраняется на устройстве и, если включена «Синхронизация настроек», в вашем аккаунте.</p>
@@ -2213,7 +2227,7 @@
         <button class="a2hs-banner-close" id="a2hsBannerClose" type="button" aria-label="Закрыть">&times;</button>
     </div>
 
-    <script src="app.js?v=20261223-tint2"></script>
+    <script src="app.js?v=20261223-mic1"></script>
 
 
 </body>

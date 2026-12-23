@@ -319,6 +319,10 @@ ZaliMixin(ZaliInterface, class {
                     this.openVoiceFocus('screen', stageTile.dataset.peer || '', stageTile.querySelector('.voice-video-label')?.textContent || '');
                     return;
                 }
+                if (e.target.closest('[data-mic-settings]')) {
+                    this.openMicSystemSettings();
+                    return;
+                }
                 const callBtn = e.target.closest('#voiceCallBtn');
                 if (callBtn) {
                     await this.startDirectCall(this.S.current);
@@ -1552,6 +1556,14 @@ ZaliMixin(ZaliInterface, class {
         if (inputMsgOneSide) {
             inputMsgOneSide.addEventListener('change', () => this.saveMsgOneSide(!!inputMsgOneSide.checked));
         }
+        const inputVoiceTint = document.getElementById('inputVoiceTint');
+        if (inputVoiceTint) {
+            inputVoiceTint.addEventListener('change', () => this.saveVoiceTint(!!inputVoiceTint.checked));
+        }
+        const inputVoiceWaveEdge = document.getElementById('inputVoiceWaveEdge');
+        if (inputVoiceWaveEdge) {
+            inputVoiceWaveEdge.addEventListener('change', () => this.saveVoiceWaveEdge(!!inputVoiceWaveEdge.checked));
+        }
         const inputCalmTint = document.getElementById('inputCalmTint');
         if (inputCalmTint) {
             inputCalmTint.addEventListener('change', () => this.saveCalmTint(!!inputCalmTint.checked));
@@ -2401,6 +2413,8 @@ ZaliMixin(ZaliInterface, class {
         this.applyFpsMeter();
         this.applyCalmBg();
         this.applyMsgOneSide();
+        this.applyVoiceTint();
+        this.applyVoiceWaveEdge();
         this.applySettingsSyncUi();
         this.applyUpdateChannelsUi();
         this.applyVoiceTraceEnabled();
@@ -2435,6 +2449,7 @@ ZaliMixin(ZaliInterface, class {
                 this.syncMobileChrome();
                 this.repinMessagesAfterViewportChange();
                 this.applyVoiceTileTints?.();
+                this.applyVoiceWaveShape?.();
             });
         }, { passive: true });
         document.addEventListener('keydown', (e) => {

@@ -103,7 +103,7 @@ const BRIDGE_PROTOCOL_JSON: &str = include_str!("../../../web/bridge_protocol.js
 // `version`, which must stay strict SemVer for Cargo itself and no longer tracks
 // this value 1:1. Bump this — and the mirror in scripts/build_app.sh's
 // APP_VERSION — on every release published via POST /api/version.
-const APP_DISPLAY_VERSION: &str = "0.2b132";
+const APP_DISPLAY_VERSION: &str = "0.2b133";
 
 include!(concat!(env!("OUT_DIR"), "/bridge_protocol.rs"));
 
@@ -1579,7 +1579,12 @@ pub fn handle_ipc_message(
                 .trim()
                 .to_string();
             let lower = url.to_ascii_lowercase();
-            if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            // Кроме http(s) — только страница параметров микрофона Windows (кнопка под ошибкой
+            // в звонке): прочие схемы запускали бы на машине что угодно.
+            let allowed = lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower == "ms-settings:privacy-microphone";
+            if !allowed {
                 trace(format!("OPEN_EXTERNAL_URL rejected non-http url={}", url));
                 return;
             }

@@ -445,6 +445,7 @@ ZaliMixin(ZaliInterface, class {
             const otherZone = !mine && !Array.isArray(previewNames) && tileSub !== String(this.voice.subChannel || '');
             return `
                 <div class="voice-tile ${mine ? 'mine' : ''}${camHint ? ' cam-hint' : ''}${otherZone ? ' other-zone' : ''}" data-peer="${this.esc(key)}" data-name="${this.esc(name)}">
+                    <canvas class="voice-wave-edge" aria-hidden="true"></canvas>
                     <div class="voice-tile-media"></div>
                     <div class="voice-tile-person">
                         <canvas class="voice-wave" aria-hidden="true"></canvas>
@@ -667,7 +668,8 @@ ZaliMixin(ZaliInterface, class {
         const width = tiles.clientWidth;
         const height = tiles.clientHeight;
         if (!count || width <= 0 || height <= 0) return;
-        const gap = 10;
+        // Волне по краю плитки нужен просвет на два гребня (style.css, data-voice-wave-edge).
+        const gap = this._voiceWaveOnEdge ? 26 : 10;
         // Телефон: плитки не держат 16:9, а делят всю область поровну — на узком
         // экране 16:9 оставляет под и над сеткой пустые полосы. Колонок 1 для
         // 1–3 участников, 2 до восьми, дальше 3; CSS растягивает строки на 1fr.
@@ -805,12 +807,20 @@ ZaliMixin(ZaliInterface, class {
         return `
             <div class="voice-call-expanded ${embedded ? 'embedded' : ''}" id="voiceCallExpanded">
                 ${header}
-                ${this.voice.micError ? `<div class="voice-room-alert">${this.esc(this.voice.micError)}</div>` : ''}
+                ${this.renderMicAlert()}
                 <div class="voice-stage" id="voiceStage"></div>
                 <div class="voice-call-expanded-grid">${this.renderVoiceTiles()}</div>
                 <div class="call-ctrl-bar voice-call-expanded-actions">${actionButtons.join('')}</div>
             </div>
         `;
+    }
+
+    renderMicAlert() {
+        if (!this.voice.micError) return '';
+        const button = this.voice.micSettings
+            ? '<button class="voice-alert-btn" type="button" data-mic-settings>Открыть параметры Windows</button>'
+            : '';
+        return `<div class="voice-room-alert">${this.esc(this.voice.micError)}${button}</div>`;
     }
 
     renderVoiceRoomView() {
@@ -910,7 +920,7 @@ ZaliMixin(ZaliInterface, class {
                     </div>
                     <div class="voice-room-state">${this.esc(activeRoom ? 'В эфире' : isVoice ? 'Выбрано' : 'Ожидание')}</div>
                 </div>
-                ${this.voice.micError ? `<div class="voice-room-alert">${this.esc(this.voice.micError)}</div>` : ''}
+                ${this.renderMicAlert()}
                 <div class="voice-stage" id="voiceStage"></div>
                 ${isVoice ? '' : this.renderVoiceTiles()}
                 <div class="${actionsBarClass}">${actionButtons.join('')}</div>
