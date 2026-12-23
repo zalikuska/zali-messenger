@@ -151,9 +151,9 @@ async fn pays_once_after_real_activity_across_days() {
     let _ = (a, b);
     let view = overview(&app, &anna).await;
     assert_eq!(view["invited"][0]["status"], "paid");
-    assert_eq!(view["earned"], 5000);
-    assert_eq!(view["poolLeft"], 95_000);
-    assert_eq!(balance(&app, &anna).await, 5000);
+    assert_eq!(view["earned"], 10_000);
+    assert_eq!(view["poolLeft"], 90_000);
+    assert_eq!(balance(&app, &anna).await, 10_000);
     assert_supply_conserved(&app, &anna).await;
 }
 
@@ -183,7 +183,7 @@ async fn an_empty_fund_pays_nobody_and_a_shared_device_is_not_a_new_person() {
         .unwrap();
     }
     // Денег в фонде ровно на одного.
-    sqlx::query("UPDATE referral_pool SET balance = 5000").execute(&pool).await.unwrap();
+    sqlx::query("UPDATE referral_pool SET balance = 10000").execute(&pool).await.unwrap();
     for name in ["twin", "first", "second"] {
         qualify(&pool, name, "friend").await;
     }
@@ -197,7 +197,7 @@ async fn an_empty_fund_pays_nobody_and_a_shared_device_is_not_a_new_person() {
     assert_eq!(statuses.iter().filter(|(_, s)| s == "paid").count(), 1, "{statuses:?}");
     assert_eq!(statuses.iter().filter(|(_, s)| s == "pending").count(), 1, "{statuses:?}");
     assert!(statuses.contains(&("twin".into(), "blocked".into())), "{statuses:?}");
-    assert_eq!(balance(&app, &anna).await, 5000);
+    assert_eq!(balance(&app, &anna).await, 10_000);
     assert_eq!(view["poolLeft"], 0);
 }
 

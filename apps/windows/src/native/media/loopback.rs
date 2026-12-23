@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
+use zali_messenger_core::audio_processing::RenderIdle;
 use windows::core::{implement, Interface, Ref, Result, HRESULT};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::{
@@ -337,10 +338,16 @@ pub fn qpc_now_ns() -> i64 {
 const OUTPUT_CHECK: Duration = Duration::from_secs(1);
 
 /// Поток опорного сигнала: `on_render(samples, channels, ts_ns)` — `ts_ns` метка первого
-/// отсчёта (QPC, нс). Снимаем с устройства, в которое играет звонок (`devices::call_output`).
+/// отсчёта (QPC, нс), `on_quiet(ts_ns)` — до этого времени ничего не играло (в тишине loopback
+/// пакетов не шлёт, см. core `RenderIdle`). Снимаем с устройства, в которое играет звонок (`devices::call_output`).
 /// Вывод сменили (наушники, другой монитор, выбор в настройках) — старое устройство живо,
 /// ошибки чтения не будет, а опорный стал бы пустым: поэтому раз в секунду сверяем id.
-pub fn run_render_reference(stop: Arc<AtomicBool>, mut on_render: impl FnMut(&[f32], usize, i64), on_state: impl Fn(bool)) {
+pub fn run_render_reference(
+    stop: Arc<AtomicBool>,
+    mut on_render: impl FnMut(&[f32], usize, i64),
+    mut on_quiet: impl FnMut(i64),
+    on_state: impl Fn(bool),
+) {
     use super::devices::{call_output, device_id, enumerator, friendly_name};
     let _com = super::com::ComGuard::new();
     let mut buf = Vec::with_capacity(4800);
@@ -364,6 +371,7 @@ pub fn run_render_reference(stop: Arc<AtomicBool>, mut on_render: impl FnMut(&[f
         tracing::info!("[ZALI][WIN] media render reference from «{}»", friendly_name(&device));
         on_state(true);
         let mut checked = std::time::Instant::now();
+        let mut idle = RenderIdle::default();
         while !stop.load(Ordering::Acquire) {
             buf.clear();
             let ts = match capture.read(10, &mut buf) {
@@ -375,7 +383,11 @@ pub fn run_render_reference(stop: Arc<AtomicBool>, mut on_render: impl FnMut(&[f
                 }
             };
             if let (false, Some(ts)) = (buf.is_empty(), ts) {
+                let frames = (buf.len() / capture.channels.max(1)) as i64;
+                idle.packet(ts + frames * 1_000_000_000 / 48_000, qpc_now_ns());
                 on_render(&buf, capture.channels, ts);
+            } else if let Some(until) = idle.empty(qpc_now_ns()) {
+                on_quiet(until);
             }
             if checked.elapsed() >= OUTPUT_CHECK {
                 checked = std::time::Instant::now();

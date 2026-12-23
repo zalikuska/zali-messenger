@@ -161,6 +161,19 @@ description: Android-шелл (apps/android/) — NativeBridge.kt/ZaliCoreBridge
   или чужой) — тогда датчик приближения экран не гасит; первый звонок, начатый до выдачи микрофона,
   перезапускает сервис `onPermissionsChanged`; у уха звук уходит из громкого динамика в разговорный
   (`CallEarRouter.kt`, наушники не трогает).
+- **Голос звонка обязан играть как «звонок», а не «медиа»** (2026-12-23, «звук мега тихий»). Тип
+  Chromium выбирает один раз, при открытии вывода (`MakeLowLatencyOutputStream`): «звонок» — только
+  если микрофон с аппаратным эхоподавлением уже включил `MODE_IN_COMMUNICATION`. Контекст
+  открывался раньше микрофона → голос `USAGE_MEDIA`, а кнопки громкости двигают
+  `STREAM_VOICE_CALL`: громче не сделать. Теперь (`voice_media.js`): `voiceOutputWaitsForMic` —
+  контекст после микрофона (жест не нужен: `mediaPlaybackRequiresUserGesture = false`), и
+  `syncVoiceOutputChannels` — вывод моно. Моно обязательно: закрытые и замолчавшие выводы Chromium
+  держит 5 с и отдаёт следующему с теми же параметрами, звонок получал стереопоток звуков
+  приложения («медиа»); `latencyHint` эти запасы не разделяет. `setCommunicationDevice`
+  (`CallEarRouter`) тоже действует на потоки «звонка».
+  Проверка без телефона: на эмуляторе аппаратного AEC нет, режим не включается; тип эффекта
+  `AudioEffect.EFFECT_TYPE_AEC` подменяется через JDI на имеющийся (loudness_enhancer), дальше
+  `dumpsys audio`: `mMode`, `usage` потоков приложения, громкости после `KEYCODE_VOLUME_UP`.
 - **`IncomingCallService` нельзя останавливать до `startForeground`** — система роняет приложение, а
   «звонок» и «отбой» приходят пачкой после возвращения в сеть. `CallNotifier.dismiss` смотрит на
   `inForeground`, незапустившийся сервис останавливает себя сам.

@@ -391,13 +391,19 @@ ZaliMixin(ZaliInterface, class {
     // обоих). У HTMLMediaElement.volume потолок 1.0, поэтому всё, что выше, — усиление
     // через WebAudio (applyRemoteBoost); ниже или равно 1 играет сам <audio>, как и раньше.
     remoteVolumeFactor(peer) {
-        const peerPercent = this.getPeerVolumePercent(peer);
-        const masterPercent = Number.isFinite(this.audioPrefs.masterVolumePercent) ? this.audioPrefs.masterVolumePercent : 100;
         // × автовыравнивание голоса (voice_media.js, updateRemoteAutoLevel): тихий собеседник
         // поднимается до общего уровня, громкий опускается. Потолок с ним — 10 (×4 ползунков
         // хватает только на ручное усиление, тихий микрофон просит до +20 дБ).
         const auto = this.remoteAutoGain?.(peer) ?? 1;
-        return Math.max(0, Math.min(10, (peerPercent / 100) * (masterPercent / 100) * auto * this.subZoneFactor(peer)));
+        return Math.max(0, Math.min(10, this.remoteUserFactor(peer) * auto));
+    }
+
+    // Только то, что выбрал человек: ползунки и зона, без автовыравнивания. В графе они стоят по
+    // разные стороны компрессора (applyRemoteBoost).
+    remoteUserFactor(peer) {
+        const peerPercent = this.getPeerVolumePercent(peer);
+        const masterPercent = Number.isFinite(this.audioPrefs.masterVolumePercent) ? this.audioPrefs.masterVolumePercent : 100;
+        return Math.max(0, (peerPercent / 100) * (masterPercent / 100) * this.subZoneFactor(peer));
     }
 
     // Подканалы (voice_ui.js): человек в другой зоне, чем мы, слышен на выбранной громкости
@@ -563,6 +569,7 @@ ZaliMixin(ZaliInterface, class {
 
     // Состав сменился (вошёл/вышел) — места пересчитываются у всех.
     applyAllRemoteBoost() {
+        this.syncVoiceOutputChannels(this.voice?.audioContext);
         for (const peer of this.voice?.remoteAudios?.keys() || []) this.applyRemoteBoost(peer);
     }
 
@@ -589,7 +596,7 @@ ZaliMixin(ZaliInterface, class {
         if (wanted && ctx.state === 'suspended') ctx.resume?.().catch(() => {});
         if (!wanted || ctx.state !== 'running') {
             this.releaseRemoteBoost(name);
-            audio.volume = Math.min(1, factor);
+            this.setRemoteElementVolume(audio, Math.min(1, factor));
             this.watchBoostContext(ctx);
             return;
         }
@@ -656,17 +663,29 @@ ZaliMixin(ZaliInterface, class {
             if (node.pan === undefined) node.panner.pan.value = placed;
             else if (node.pan !== placed) node.panner.pan.setTargetAtTime(placed, ctx.currentTime, 0.1);
         }
-        const level = this.voice.deafened ? 0 : factor / node.makeup / ZaliInterface.VOICE_COMP_MAKEUP / near;
-        // Автовыравнивание двигает уровень посреди слова: ступенькой это треск, поэтому ~40 мс.
-        if (node.levelTo === undefined) node.level.gain.value = level;
-        else if (node.levelTo !== level) node.level.gain.setTargetAtTime(level, ctx.currentTime, 0.015);
-        node.levelTo = level;
+        // Автовыравнивание — ДО компрессора, ползунки — после. Пока оно стояло после, громкий микрофон
+        // сперва прижимал компрессор, а потом его же ещё и убавляли: −10 дБFS звучал на 8,5 дБ тише
+        // микрофона с −36 (замер 2026-12-23). До компрессора все приходят к нему одинаковыми.
+        const auto = this.remoteAutoGain?.(name) ?? 1;
+        const level = this.voice.deafened ? 0 : this.remoteUserFactor(name) * this.voiceDeviceBoost() / node.makeup / ZaliInterface.VOICE_COMP_MAKEUP / near;
+        // Громкость двигается посреди слова: ступенькой это треск, поэтому ~40 мс. В ноль («Звук»,
+        // ползунок) — затухание на −40 дБ за ~230 мс: быстрее слышно как обрыв.
+        const glide = (param, key, value) => {
+            if (node[key] === undefined) param.value = value;
+            else if (node[key] !== value) param.setTargetAtTime(value, ctx.currentTime, value === 0 ? 0.05 : 0.015);
+            node[key] = value;
+        };
+        glide(node.gain.gain, 'autoTo', auto);
+        glide(node.level.gain, 'levelTo', level);
         this.applyVoiceTone(name);
         if (node.pan !== placed) {
             node.pan = placed;
             this.voiceTrace?.('remote-pan', { peer: name, pan: placed }, 'INFO');
         }
+        // Играет граф. Затухание элемента, начатое до него, иначе вернуло бы громкость назад.
+        this.stopMediaFade(audio);
         audio.volume = 0;
+        audio.muted = !!this.voice.deafened;
         this.watchBoostContext(ctx);
     }
 
@@ -738,9 +757,67 @@ ZaliMixin(ZaliInterface, class {
         if (!video) return;
         const percent = this.getScreenVolumePercent(name);
         const master = (this.audioPrefs.masterVolumePercent || 100) / 100;
-        video.volume = Math.max(0, Math.min(1, (percent / 100) * master * this.screenDuckFactor()));
         const userMuted = !!this.voice.screenMuted?.has(name);
-        video.muted = !this.remoteScreenHasAudio(name) || !video.dataset.watching || !!this.voice.deafened || userMuted || percent === 0;
+        const silenced = !!this.voice.deafened || userMuted || percent === 0;
+        if (!this.remoteScreenHasAudio(name) || !video.dataset.watching) {
+            this.stopMediaFade(video);
+            video.muted = true;
+            return;
+        }
+        if (silenced) { this.fadeOutMedia(video); return; }
+        this.stopMediaFade(video);
+        video.volume = Math.max(0, Math.min(1, (percent / 100) * master * this.screenDuckFactor()));
+        video.muted = false;
+    }
+
+    static get MEDIA_FADE_MS() { return 200; }
+
+    // Элемент (<audio>, <video>) затихает и только потом глушится: `muted` сразу — это обрыв.
+    // Громкость у элемента меняется ступенью, поэтому шаги по 10 мс и мелкие (квадрат — ровный
+    // спад на слух). Уже тихий, остановленный или приглушённый глушится сразу.
+    // `mute: false` — только громкость до нуля (ползунок): `muted` остаётся за «Звуком».
+    fadeOutMedia(el, { mute = true } = {}) {
+        if (el.__zaliFadeTimer) { el.__zaliFadeMute = el.__zaliFadeMute || mute; return; }
+        const from = el.muted || el.paused ? 0 : Number(el.volume) || 0;
+        if (from < 0.01) {
+            if (mute) el.muted = true;
+            else el.volume = 0;
+            return;
+        }
+        const startedAt = performance.now();
+        const tick = () => {
+            const left = 1 - (performance.now() - startedAt) / ZaliInterface.MEDIA_FADE_MS;
+            const next = left > 0 ? from * left * left : 0;
+            el.volume = next;
+            // iOS громкость элемента не меняет вовсе — ждать нечего, глушим сразу.
+            if (next > 0 && Math.abs(el.volume - next) < 0.01) {
+                el.__zaliFadeTimer = setTimeout(tick, 10);
+                return;
+            }
+            el.__zaliFadeTimer = 0;
+            if (!el.__zaliFadeMute) return;
+            el.muted = true;
+            el.volume = el.__zaliFadeFrom;
+        };
+        el.__zaliFadeFrom = from;
+        el.__zaliFadeMute = mute;
+        el.__zaliFadeTimer = setTimeout(tick, 0);
+    }
+
+    // Громкость <audio>, когда голос играет он, а не граф.
+    setRemoteElementVolume(audio, volume) {
+        // Затихает после «Звука»: новое значение понадобится, когда звук вернут.
+        if (audio.__zaliFadeTimer && audio.__zaliFadeMute) { audio.__zaliFadeFrom = volume; return; }
+        if (volume === 0) { this.fadeOutMedia(audio, { mute: false }); return; }
+        this.stopMediaFade(audio);
+        audio.volume = volume;
+    }
+
+    stopMediaFade(el) {
+        if (!el?.__zaliFadeTimer) return;
+        clearTimeout(el.__zaliFadeTimer);
+        el.__zaliFadeTimer = 0;
+        el.volume = el.__zaliFadeFrom;
     }
 
     applyPeerVolume(peer) {

@@ -13,8 +13,16 @@
 //! спадает не медленнее гулкой комнаты (`TAIL_DB`), речью не считается. И наоборот: в начале
 //! слова собеседника AEC3 изредка принимает его за ближнюю речь и отпускает на 50–100 мс —
 //! поэтому, пока микрофон не громче, чем бывает от одного эха (`Expected`), ближняя речь
-//! должна подтвердиться `EXPLAINED_RUN` кадрами, а не двумя. Ближняя речь держит сторожа открытым ещё
-//! `NEAR_HOLD` кадров — тихие слоги под громким эхом не пропадают.
+//! должна подтвердиться `EXPLAINED_RUN` кадрами, а не двумя.
+//!
+//! «Убрано почти всё» НЕ значит «речи нет»: если эхо на 20 дБ громче речи (игра из колонок
+//! ноутбука), AEC3 честно вычитает 20 дБ, а речь остаётся целой. 0.2b128 этого не учитывала и
+//! глушила её в ноль: при эхе игры вровень с голосом пропадало 63 % кадров речи против 43 % без
+//! сторожа, а у порога он щёлкал 100–130 раз в минуту — жалоба «жужжание и микрообрывы»
+//! (2026-12-23). Поэтому сторож работает, только пока человек МОЛЧИТ: стоило ему заговорить —
+//! микрофон громче, чем бывает от эха, или после вычитания осталась громкость его речи, — и
+//! сторож отходит на `UNDER_ECHO_HOLD`. Вниз усиление идёт не быстрее `FALL_DB` за кадр:
+//! одиночная ошибка признака — не дыра.
 
 use super::{Levels, FRAME};
 
@@ -22,8 +30,6 @@ use super::{Levels, FRAME};
 const ECHO_DB: f32 = 15.0;
 /// Убрал меньше стольких — в кадре ближняя речь.
 const NEAR_DB: f32 = 11.0;
-/// Столько кадров после ближней речи сторож не вмешивается (0.5 с — пауза между слогами).
-const NEAR_HOLD: u32 = 50;
 /// Речь — громче шума комнаты хотя бы на столько.
 const OVER_NOISE_DB: f32 = 8.0;
 /// Остаток опускается до этого уровня: ниже него шумодав и затвор речи не находят.
@@ -35,6 +41,23 @@ const EXPLAINED_RUN: u32 = 8;
 const EXPLAINED_DB: f32 = 4.0;
 /// Дальше эхо по меткам не приходит (`EchoProbe`), кадров.
 const LAG_FRAMES: usize = 27;
+/// Не тише обычной речи больше чем на столько, хотя AEC3 много убрал, — это говорит сам человек
+/// поверх эха: остаток таким громким подолгу не бывает.
+const VOICE_LIKE_DB: f32 = 12.0;
+/// Столько таких кадров (в паузах счёт убывает на `VOICE_FADE`) — человек говорит.
+const VOICE_RUN: f32 = 5.0;
+const VOICE_FADE: f32 = 0.2;
+/// После голоса под эхом человек считается говорящим ещё 3 с: следующее слово под тем же эхом
+/// другим признаком не подтвердить. После обычной речи — 0.5 с (пауза между слогами), иначе
+/// обрывок эха, принятый за речь, открывал бы дорогу следующим.
+const UNDER_ECHO_HOLD: u32 = 300;
+const NEAR_HOLD: u32 = 50;
+/// Обычная речь, пока человек ещё не говорил, и пределы её оценки, дБFS.
+const VOICE_START_DB: f32 = -30.0;
+const VOICE_MIN_DB: f32 = -45.0;
+const VOICE_MAX_DB: f32 = -15.0;
+/// Самый быстрый спуск усиления, дБ за кадр. Вверх — сразу: начало слова ждать не может.
+const FALL_DB: f32 = 12.0;
 /// Затухание хвоста комнаты, дБ за кадр: RT60 = 0.5 с.
 const TAIL_DB: f32 = 1.2;
 /// Подъём оценки шума комнаты, дБ за кадр (1 дБ/с).
@@ -59,12 +82,16 @@ impl Expected {
 
 pub(super) struct EchoGuard {
     expected: Expected,
-    near_hold: u32,
     near_run: u32,
+    voice_run: f32,
+    /// Сколько ещё кадров считать, что человек говорит.
+    talking: u32,
     noise_db: f32,
     /// Уровень, ниже которого звук ещё может быть хвостом последнего эха.
     tail_db: f32,
-    gain: f32,
+    /// Уровень громких слогов ближней речи после AEC3.
+    voice_db: f32,
+    gain_db: f32,
     /// Кадров остатка с начала потока.
     pub(super) caught: u64,
 }
@@ -73,11 +100,13 @@ impl EchoGuard {
     pub(super) fn new() -> Self {
         Self {
             expected: Expected { render: [-120.0; LAG_FRAMES], path_db: None },
-            near_hold: 0,
             near_run: 0,
+            voice_run: 0.0,
+            talking: 0,
             noise_db: 0.0,
             tail_db: -120.0,
-            gain: 1.0,
+            voice_db: VOICE_START_DB,
+            gain_db: 0.0,
             caught: 0,
         }
     }
@@ -110,20 +139,34 @@ impl EchoGuard {
             _ => false,
         };
         let near = removed < NEAR_DB && !tail && out_db > self.noise_db + OVER_NOISE_DB;
-        self.near_run = if near { self.near_run + 1 } else { 0 };
-        if self.near_run >= if explained { EXPLAINED_RUN } else { NEAR_RUN } {
-            self.near_hold = NEAR_HOLD;
-        } else {
-            self.near_hold = self.near_hold.saturating_sub(1);
+        if near && (!far || !explained) {
+            // К громким слогам — быстро, вниз — за секунды: паузы и концы слов уровня не роняют.
+            let speed = if out_db > self.voice_db { 0.1 } else { 0.003 };
+            self.voice_db = (self.voice_db + speed * (out_db - self.voice_db)).clamp(VOICE_MIN_DB, VOICE_MAX_DB);
         }
-        let echo = far && self.near_hold == 0 && (removed > ECHO_DB || tail || explained);
-        let target = if echo { 10f32.powf((RESIDUAL_DB - out_db).min(0.0) / 20.0) } else { 1.0 };
-        let from = self.gain;
-        self.gain = target;
+        self.near_run = if near { self.near_run + 1 } else { 0 };
+        // Голос под вычтенным эхом: громкость речи после AEC3 — не остаток.
+        let voice = out_db > self.voice_db - VOICE_LIKE_DB && removed > NEAR_DB && !tail;
+        self.voice_run = if voice { self.voice_run + 1.0 } else { (self.voice_run - VOICE_FADE).max(0.0) };
+        let sure = self.near_run >= if explained { EXPLAINED_RUN } else { NEAR_RUN };
+        // Громче, чем бывает от одного эха, — точно не оно.
+        let louder = sure && !explained && render_db.is_some() && self.expected.path_db.is_some();
+        let hold = if louder || self.voice_run >= VOICE_RUN {
+            UNDER_ECHO_HOLD
+        } else if sure {
+            NEAR_HOLD
+        } else {
+            0
+        };
+        self.talking = self.talking.saturating_sub(1).max(hold);
+        let echo = far && self.talking == 0 && (removed > ECHO_DB || tail || explained);
+        let from = self.gain_db;
+        self.gain_db = if echo { (RESIDUAL_DB - out_db).min(0.0).max(from - FALL_DB) } else { 0.0 };
         self.caught += echo as u64;
-        if from < 1.0 || target < 1.0 {
+        if from < 0.0 || self.gain_db < 0.0 {
+            let (from, to) = (10f32.powf(from / 20.0), 10f32.powf(self.gain_db / 20.0));
             for (i, v) in out.iter_mut().enumerate() {
-                *v *= from + (target - from) * (i as f32 + 1.0) / FRAME as f32;
+                *v *= from + (to - from) * (i as f32 + 1.0) / FRAME as f32;
             }
         }
         echo

@@ -43,8 +43,14 @@
 //! * Эха нет (наушники, `EchoProbe`) — микрофон идёт мимо подавителя AEC3, а шумодав и затвор
 //!   выходят из осторожного режима «собеседник говорит»: иначе всё, что играет в наушниках,
 //!   прореживало бы ближнюю речь.
-//! * Тихие глухие согласные рядом с голосом, вырезанные DFN3 как шум, возвращаются из входа
-//!   (`Consonants`).
+//! * Вырезанное шумодавом из сырого входа не возвращается НИКОГДА, даже «тихие согласные рядом
+//!   с голосом». Так сделала 0.2b128 (кадр громче шума на 6 дБ, рядом голос — подмешать вход на
+//!   70 %), и в тот же день люди «заговорили с жужжанием и микрообрывами»: шорохи, дыхание и
+//!   эхо комнаты проходят по тем же признакам, что «с» и «ш». На стенде — 35–47 включений в
+//!   минуту кусками по 10–30 мс, до 20 дБ громче очищенного звука
+//!   (`raw_room_noise_does_not_come_back_next_to_the_voice`).
+//! * Там, где шумодав или AEC3 обрывает слово в тишину, оно не проваливается, а затухает на
+//!   −40 дБ за 130 мс (`SoftTail`): хвост — из уже очищенного голоса, не из сырого входа.
 //! * Предел ослабления шумодава — по тому, насколько речь громче ровного шума: в тихой
 //!   комнате без предела (щелчки снимаются целиком), под сильным шумом 30 дБ — без
 //!   предела DFN3 вместе с шумом съедает тихие куски речи (сходство на белом шуме при
@@ -61,9 +67,12 @@ use sonora::{AudioProcessing, Config, StreamConfig};
 mod echo_guard;
 mod echo_probe;
 mod reference;
+mod soft_tail;
 use echo_guard::EchoGuard;
 use echo_probe::EchoProbe;
+pub use reference::RenderIdle;
 use reference::{Ready, Reference};
+use soft_tail::SoftTail;
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const FRAME: usize = 480;
@@ -209,10 +218,10 @@ pub struct VoiceProcessingStats {
     /// последнего пика корреляции — с эхом от ~7, без него 3…5; 0 — замеров ещё не было.
     pub echo_free: bool,
     pub echo_z: f64,
-    /// Кадров с начала потока, где тихий согласный вернули из входа (`Consonants`).
-    pub rescued_frames: u64,
     /// Кадров с начала потока, где после AEC3 остался только обрывок эха (`EchoGuard`).
     pub echo_residual_frames: u64,
+    /// Кадров, где обрыв шумодава закрыт затухающим хвостом (`SoftTail`).
+    pub tail_frames: u64,
     /// Поправка, на которую микрофон отстаёт от меток (мс): опорный подаётся в AEC раньше.
     pub ref_bias_ms: f64,
 }
@@ -262,7 +271,8 @@ const FRAME_NS: i64 = 10_000_000;
 /// поток завис или опаздывает на сотни мс: лучше эхо, чем задержка голоса).
 const MAX_HOLD_NS: i64 = 120_000_000;
 /// Опорный сигнал не приходил дольше этого (по меткам) — вывод молчит: WASAPI loopback
-/// в тишине пакетов не шлёт. Тогда вместо него в AEC идут нули, микрофон не ждёт.
+/// в тишине пакетов не шлёт. Тогда вместо него в AEC идут нули, микрофон не ждёт. Раньше
+/// это узнаётся от самого потока захвата (`RenderIdle`).
 const STALL_NS: i64 = 120_000_000;
 /// Опорный сигнал старше этого относительно микрофона — устарел, догонять не нужно.
 const MAX_LEAD_NS: i64 = 400_000_000;
@@ -325,9 +335,7 @@ pub struct VoiceProcessor {
     echo: EchoProbe,
     direct: EchoBypass,
     guard: EchoGuard,
-    consonants: Consonants,
-    /// Буфер кадра, вышедшего из `inflight`, — под следующий, без выделения памяти.
-    dry_pool: Vec<f32>,
+    tail: SoftTail,
 }
 
 /// Микрофон мимо AEC3, когда эха нет (`EchoProbe::clear`). Сам AEC3 при этом продолжает
@@ -371,99 +379,30 @@ impl EchoBypass {
     }
 }
 
-/// Тихие глухие согласные («с», «ш», «ф», «х»), которые DFN3 принимает за шум: он вырезает их
-/// целиком, и слова звучат проглоченными. Если кадр заметно громче ровного шума, это тянется
-/// не меньше 40 мс, не щелчок, а рядом голос — вместо пустоты возвращается сам вход.
-///
-/// Рядом — `NEAR_AFTER` кадров после речи или до неё, насколько видит заглядывание шумодава
-/// (30 мс). Без этого условия вернулись бы шорох, дыхание и шелест в паузах; без «не щелчок
-/// и тянется» — клавиатура поверх речи.
-struct Consonants {
-    /// Подряд кадров громче шума и без щелчков.
-    sustained: u32,
-    since_speech: u32,
-    prev_lsnr: f32,
-    mix: f32,
-    rescued: u64,
-}
-
-impl Consonants {
+/// Шумодав оставил кадр почти целиком (тише входа не больше чем на `KEPT_DB`), он громче ровного
+/// шума и тянется дольше кадра — это голос, хотя оценка SNR ещё молчит: затвор его не глушит.
+/// Щелчки DFN3 давит на 20 дБ и больше. Нужнее всего под эхом (двойной разговор на стенде:
+/// сходство речи 0.65 против 0.58 без этого). Сам звук здесь не меняется.
+fn denoiser_kept(out: &InFlight, next: Option<&InFlight>, floor_db: f32, denoised_db: f32) -> bool {
     const OVER_FLOOR_DB: f32 = 6.0;
-    const SUSTAINED: u32 = 4;
-    const NEAR_AFTER: u32 = 12;
-    /// Шумодав вырезал кадр: на выходе тише входа хотя бы на столько.
-    const REMOVED_DB: f32 = 8.0;
-    /// Глухие согласные живут выше 2 кГц, стук по столу и шаги — ниже (`FrameStat::bright`).
-    const BRIGHT: f32 = 0.1;
-    /// Шумодав кадр оставил (тише входа не больше чем на столько) — значит, это голос, и
-    /// затвору глушить его незачем. Щелчки DFN3 давит на 20 дБ и больше.
     const KEPT_DB: f32 = 12.0;
-    /// Доля входа в возвращённом кадре: вместе с согласным возвращается и шум комнаты.
-    const MIX: f32 = 0.7;
-
-    fn new() -> Self {
-        Self { sustained: 0, since_speech: u32::MAX, prev_lsnr: -15.0, mix: 0.0, rescued: 0 }
-    }
-
-    fn loud(stat: &FrameStat, floor_db: f32, over_db: f32) -> bool {
-        !stat.impulsive && stat.db > floor_db + over_db
-    }
-
-    /// `out` — вход кадра, который сейчас на выходе шумодава (`frame`), `ahead` — кадры за ним.
-    /// Возвращает, держать ли затвор открытым.
-    fn process(&mut self, out: &InFlight, ahead: &std::collections::VecDeque<InFlight>, gate: &SpeechGate, denoised_db: f32, frame: &mut [f32]) -> bool {
-        let floor = gate.in_floor_db;
-        let loose = Self::OVER_FLOOR_DB - 1.0;
-        let here = Self::loud(&out.stat, floor, Self::OVER_FLOOR_DB);
-        let following = ahead.iter().take_while(|f| Self::loud(&f.stat, floor, loose)).count() as u32;
-        if out.dry.is_empty() {
-            // Шумодав ещё не выдал ни одного настоящего кадра.
-            return false;
-        }
-        // Голос — два кадра подряд: одиночный всплеск оценки даёт и щелчок (как в затворе).
-        let pair = |a: f32, b: f32| a.min(b) >= gate.open_lsnr;
-        let mut prev = out.lsnr;
-        let coming = ahead.iter().any(|f| pair(std::mem::replace(&mut prev, f.lsnr), f.lsnr));
-        let near = self.since_speech <= Self::NEAR_AFTER || coming;
-        // Под сильным шумом «на 6 дБ громче» бывает и у самого шума.
-        let quiet_room = gate.depth >= 0.5;
-        let rescue = here
-            && quiet_room
-            && out.stat.bright >= Self::BRIGHT
-            && near
-            && self.sustained + 1 + following >= Self::SUSTAINED
-            && denoised_db < out.stat.db - Self::REMOVED_DB;
-        self.sustained = if Self::loud(&out.stat, floor, loose) { self.sustained + 1 } else { 0 };
-        self.since_speech = if pair(self.prev_lsnr, out.lsnr) { 0 } else { self.since_speech.saturating_add(1) };
-        self.prev_lsnr = out.lsnr;
-        let (from, to) = (self.mix, if rescue { Self::MIX } else { 0.0 });
-        self.mix = to;
-        if from > 0.0 || to > 0.0 {
-            let ramp = (FRAME / 2) as f32;
-            for (i, (v, dry)) in frame.iter_mut().zip(&out.dry).enumerate() {
-                let k = from + (to - from) * ((i as f32 + 1.0) / ramp).min(1.0);
-                *v += (dry - *v) * k;
-            }
-        }
-        self.rescued += rescue as u64;
-        let kept = here && ahead.front().is_some_and(|f| Self::loud(&f.stat, floor, loose)) && denoised_db > out.stat.db - Self::KEPT_DB;
-        rescue || kept
-    }
+    let loud = |stat: &FrameStat, over_db: f32| !stat.impulsive && stat.db > floor_db + over_db;
+    loud(&out.stat, OVER_FLOOR_DB) && next.is_some_and(|f| loud(&f.stat, OVER_FLOOR_DB - 1.0)) && denoised_db > out.stat.db - KEPT_DB
 }
 
 /// Кадр внутри шумодава: уровень входа (до нормализатора), усиление нормализатора на нём
 /// (от и до — линейно по кадру) и оценка SNR, которую шумодав дал на нём.
 struct InFlight {
     stat: FrameStat,
+    /// Уровень микрофона до эхоподавителя, дБFS (`SoftTail`).
+    mic_db: f32,
     power: f64,
     gain: (f32, f32),
     lsnr: f32,
-    /// Сам вход кадра (до нормализатора) — для `Consonants`.
-    dry: Vec<f32>,
 }
 
 impl InFlight {
-    const NONE: Self = Self { stat: FrameStat::SILENT, power: 0.0, gain: (1.0, 1.0), lsnr: SpeechGate::OPEN_LSNR, dry: Vec::new() };
+    const NONE: Self = Self { stat: FrameStat::SILENT, mic_db: -120.0, power: 0.0, gain: (1.0, 1.0), lsnr: SpeechGate::OPEN_LSNR };
 }
 
 /// Нормализатор уровня перед шумодавом: усиление, при котором громкие кадры входа
@@ -599,7 +538,7 @@ const AEC_FILTER_BLOCKS: usize = 30;
 /// Подавитель AEC3 — мягче к ближней речи, когда она явно громче остатка эха: раньше
 /// признаёт её (24 мс вместо 48, остаток до половины, а не до четверти), дольше держит
 /// (400 мс вместо 200 — паузы между слогами) и меньше режет верх. Без этого при разговоре
-/// через колонки пропадали тихие слоги (стенд 2026-12-22, эхо −20 дБ, вместе с `Consonants`:
+/// через колонки пропадали тихие слоги (стенд 2026-12-22, эхо −20 дБ:
 /// голос 7.5 → 6.8 % кадров речи, игра 8.7 → 7.7 %); эхо в паузах не изменилось —
 /// `normal_tuning` прежний.
 ///
@@ -689,8 +628,7 @@ impl VoiceProcessor {
             echo: EchoProbe::new(),
             direct: EchoBypass::new(),
             guard: EchoGuard::new(),
-            consonants: Consonants::new(),
-            dry_pool: Vec::new(),
+            tail: SoftTail::new(),
         }
     }
 
@@ -739,9 +677,9 @@ impl VoiceProcessor {
             self.denoise.set_attenuation_limit(100.0);
             self.denoise.reset();
             self.inflight.clear();
-            self.consonants = Consonants { rescued: self.consonants.rescued, ..Consonants::new() };
             self.input_level = InputLevel::new();
             self.gate = SpeechGate::new();
+            self.tail = SoftTail::new();
             self.output_level = OutputLevel::new();
             self.gate.apply_tuning(&self.tuning);
             self.output_level.target_db = self.tuning.agc_target_dbfs as f32;
@@ -776,6 +714,13 @@ impl VoiceProcessor {
             return;
         }
         self.align.reference.get_or_insert_with(Reference::new).push(samples, channels, ts_ns);
+    }
+
+    /// Вывод молчал до `ts_ns`, хотя блоков за это время не было (см. `RenderIdle`).
+    pub fn render_quiet_until(&mut self, ts_ns: i64) {
+        if let Some(r) = self.align.reference.as_mut() {
+            r.quiet_until(ts_ns);
+        }
     }
 
     /// Микрофон с меткой времени первого отсчёта (нс). Как `process_capture`, но кадр
@@ -907,13 +852,6 @@ impl VoiceProcessor {
         out.len() - before
     }
 
-    fn dry_frame(&mut self) -> Vec<f32> {
-        let mut dry = std::mem::take(&mut self.dry_pool);
-        dry.clear();
-        dry.extend_from_slice(&self.scratch_a);
-        dry
-    }
-
     /// Один кадр в `scratch_a` → результат в `scratch_a`.
     fn process_frame(&mut self) {
         Levels::ema(&mut self.levels.input, Levels::power(&self.scratch_a));
@@ -940,7 +878,8 @@ impl VoiceProcessor {
             }
             let stat = FrameStat::of(&self.scratch_a);
             let gain = if echo_only { self.input_level.hold() } else { self.input_level.next(stat.db, self.far_hold == 0) };
-            let entry = InFlight { stat, power: Levels::power(&self.scratch_a), gain, lsnr: 0.0, dry: self.dry_frame() };
+            let mic_db = if self.config.echo_cancellation { FrameStat::of(&self.direct.delay[..FRAME]).db } else { stat.db };
+            let entry = InFlight { stat, mic_db, power: Levels::power(&self.scratch_a), gain, lsnr: 0.0 };
             apply_ramp(&mut self.scratch_a, entry.gain, false);
             let input: &[f32; FRAME] = self.scratch_a[..].try_into().expect("кадр");
             let output: &mut [f32; FRAME] = (&mut self.scratch_b[..]).try_into().expect("кадр");
@@ -960,8 +899,9 @@ impl VoiceProcessor {
                 Levels::ema(&mut self.levels.noise_out, Levels::power(&self.scratch_a));
             }
             let denoised_db = FrameStat::of(&self.scratch_a).db;
-            self.gate.keep = self.consonants.process(&out, &self.inflight, &self.gate, denoised_db, &mut self.scratch_a);
-            self.dry_pool = out.dry;
+            self.gate.keep = denoiser_kept(&out, self.inflight.front(), self.gate.in_floor_db, denoised_db);
+            // После всех оценок: хвост не держит затвор открытым и не портит замеры шумодава.
+            self.tail.process(out.lsnr >= SpeechGate::OPEN_LSNR || self.gate.keep, out.mic_db, &mut self.scratch_a);
             denoised = Some((out.stat, next, lsnr, denoised_db, noise));
         }
         if self.config.auto_gain {
@@ -1041,8 +981,8 @@ impl VoiceProcessor {
             echo_corr: self.echo.corr,
             echo_free: self.echo.clear,
             echo_z: self.echo.z as f64,
-            rescued_frames: self.consonants.rescued,
             echo_residual_frames: self.guard.caught,
+            tail_frames: self.tail.filled,
             ref_bias_ms: self.align.reference.as_ref().map_or(0.0, |r| r.bias_ns as f64 / 1e6),
         }
     }
@@ -1068,7 +1008,9 @@ impl VoiceProcessor {
 /// * Глубина — по тому, насколько речь громче ровного шума (`depth`); по ней же ставится
 ///   предел ослабления шумодава.
 struct SpeechGate {
-    /// Этот кадр — голос по другому признаку (`Consonants`): открыть, даже если оценка SNR молчит.
+    /// Текущая скорость закрывания, дБ за кадр.
+    release_db: f32,
+    /// Этот кадр — голос по другому признаку (`denoiser_kept`): открыть, даже если оценка SNR молчит.
     keep: bool,
     gain_db: f32,
     /// В последнем кадре была речь (по оценке SNR, без удержания).
@@ -1097,13 +1039,10 @@ struct SpeechGate {
 struct FrameStat {
     db: f32,
     impulsive: bool,
-    /// Энергия первой разности к энергии сигнала, 0…4: чем выше частоты, тем больше
-    /// (синус 1 кГц — 0.02, 2 кГц — 0.07, 5 кГц — 0.41).
-    bright: f32,
 }
 
 impl FrameStat {
-    const SILENT: Self = Self { db: -120.0, impulsive: false, bright: 0.0 };
+    const SILENT: Self = Self { db: -120.0, impulsive: false };
 
     fn of(frame: &[f32]) -> Self {
         // Четверти по 2.5 мс: у щелчка почти вся энергия в одной (стенд: медиана 0.83),
@@ -1117,9 +1056,7 @@ impl FrameStat {
             sum += e;
         }
         let db = (10.0 * (sum / frame.len().max(1) as f64).max(1e-12).log10()) as f32;
-        let diff: f64 = frame.windows(2).map(|w| (w[1] as f64 - w[0] as f64).powi(2)).sum();
-        let bright = if sum > 0.0 { (diff / sum) as f32 } else { 0.0 };
-        Self { db, bright, impulsive: sum > 0.0 && max / sum > SpeechGate::IMPULSE_SHARE }
+        Self { db, impulsive: sum > 0.0 && max / sum > SpeechGate::IMPULSE_SHARE }
     }
 }
 
@@ -1143,11 +1080,14 @@ impl SpeechGate {
     const FLOOR_DB: f32 = -40.0;
     const DEPTH_FROM_SNR_DB: f32 = 10.0;
     const DEPTH_FULL_SNR_DB: f32 = 20.0;
-    /// Закрывается плавно: −40 дБ за ~150 мс.
-    const RELEASE_DB_PER_FRAME: f32 = 2.7;
+    /// Закрывается плавно: спад разгоняется с нуля и держит 1.6 дБ за кадр, −40 дБ за ~300 мс.
+    /// Было ровно 2.7 дБ за кадр (150 мс) — «отсечением зануляет резко» (2026-12-23).
+    const RELEASE_DB_PER_FRAME: f32 = 1.6;
+    const RELEASE_EASE_DB: f32 = 0.15;
 
     fn new() -> Self {
         Self {
+            release_db: 0.0,
             keep: false,
             gain_db: 0.0,
             speech: false,
@@ -1252,7 +1192,13 @@ impl SpeechGate {
             .clamp(0.0, 1.0);
         let floor = -self.max_depth_db * self.depth;
         self.depth_db = floor;
-        let target = if open || !self.enabled { 0.0 } else { (self.gain_db - Self::RELEASE_DB_PER_FRAME).max(floor) };
+        let target = if open || !self.enabled {
+            self.release_db = 0.0;
+            0.0
+        } else {
+            self.release_db = (self.release_db + Self::RELEASE_EASE_DB).min(Self::RELEASE_DB_PER_FRAME);
+            (self.gain_db - self.release_db).max(floor)
+        };
         let (from, to) = (Self::db_to_lin(self.gain_db), Self::db_to_lin(target));
         self.gain_db = target;
         if from == 1.0 && to == 1.0 {
@@ -1294,6 +1240,10 @@ impl OutputLevel {
     /// Вниз 20 дБ/с (громкий старт звонка убирается за полфразы), вверх 3 дБ/с.
     const DOWN_DB_PER_FRAME: f32 = 0.2;
     const UP_DB_PER_FRAME: f32 = 0.03;
+    /// Первые 2 с речи — вверх 20 дБ/с: тихий микрофон (−42…−48 дБFS, обычный для ноутбука) иначе
+    /// отдавал первую фразу на 6–12 дБ тише остальных, пока разгонялся AGC2 (стенд 2026-12-23).
+    const YOUNG_FRAMES: u32 = 200;
+    const YOUNG_UP_DB_PER_FRAME: f32 = 0.2;
 
     fn new() -> Self {
         Self { level_db: Self::TARGET_DB, gain_db: 0.0, seen: 0, target_db: Self::TARGET_DB }
@@ -1315,7 +1265,8 @@ impl OutputLevel {
         let over = self.level_db - self.target_db;
         let target = if over.abs() > Self::DEADBAND_DB { (-over).clamp(Self::MIN_GAIN_DB, Self::MAX_GAIN_DB) } else { 0.0 };
         let from = self.gain_db;
-        self.gain_db = if target < from { (from - Self::DOWN_DB_PER_FRAME).max(target) } else { (from + Self::UP_DB_PER_FRAME).min(target) };
+        let up = if self.seen < Self::YOUNG_FRAMES { Self::YOUNG_UP_DB_PER_FRAME } else { Self::UP_DB_PER_FRAME };
+        self.gain_db = if target < from { (from - Self::DOWN_DB_PER_FRAME).max(target) } else { (from + up).min(target) };
         apply_ramp(frame, (SpeechGate::db_to_lin(from), SpeechGate::db_to_lin(self.gain_db)), false);
     }
 }
@@ -1679,4 +1630,40 @@ pub unsafe extern "C" fn zali_apm_stats_json(apm: *mut ZaliApm) -> *mut std::os:
         .and_then(|a| a.inner.lock().ok().map(|p| serde_json::to_string(&p.stats()).unwrap_or_default()))
         .unwrap_or_else(|| "{}".to_string());
     std::ffi::CString::new(json).map(|c| c.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_closes_gradually() {
+        // «Отсечением зануляет резко» (2026-12-23): было ровно 2.7 дБ за кадр с первого же кадра.
+        let loud = FrameStat { db: -28.0, impulsive: false };
+        let quiet = FrameStat { db: -70.0, impulsive: false };
+        for hold in [0u16, 300] {
+            let mut gate = SpeechGate::new();
+            gate.apply_tuning(&VoiceTuning { gate_hold_ms: hold, ..VoiceTuning::DEFAULT });
+            for i in 0..600 {
+                // Голос с паузами: затвору нужны и уровень речи, и шум комнаты.
+                let (lsnr, stat) = if i % 50 < 30 { (35.0, loud) } else { (-15.0, quiet) };
+                gate.process(lsnr, stat, stat, stat.db, &mut [0.01; FRAME]);
+            }
+            for _ in 0..10 {
+                gate.process(35.0, loud, loud, loud.db, &mut [0.01; FRAME]);
+            }
+            assert_eq!(gate.gain_db, 0.0);
+            let mut curve = vec![0.0f32];
+            for _ in 0..120 {
+                gate.process(-15.0, quiet, quiet, quiet.db, &mut [0.01; FRAME]);
+                curve.push(gate.gain_db);
+            }
+            let start = curve.iter().position(|&g| g < 0.0).expect("затвор не закрывается");
+            let closed = curve.iter().position(|&g| g <= -39.9).expect("затвор не закрылся до конца");
+            let steps: Vec<f32> = curve.windows(2).map(|w| w[0] - w[1]).collect();
+            assert!(curve[start] > -0.5, "удержание {hold}: первый шаг {} дБ", curve[start]);
+            assert!(steps.iter().all(|&s| s <= 1.7), "удержание {hold}: рывок в спаде");
+            assert!((25..=40).contains(&(closed - start)), "удержание {hold}: закрылся за {} кадров", closed - start);
+        }
+    }
 }

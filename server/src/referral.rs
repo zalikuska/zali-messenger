@@ -27,7 +27,7 @@ use std::sync::Arc;
 use tracing::{error, info};
 
 pub(crate) const REFERRAL_FUND: i64 = 100_000;
-pub(crate) const REFERRAL_REWARD: i64 = 5_000;
+pub(crate) const REFERRAL_REWARD: i64 = 10_000;
 pub(crate) const REFERRAL_THRESHOLD: i64 = 200;
 const DAILY_MESSAGE_CAP: i64 = 20;
 const DAY_BONUS: i64 = 20;

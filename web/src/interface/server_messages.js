@@ -8,7 +8,7 @@ ZaliMixin(ZaliInterface, class {
         return String(msg?.sender || '').trim() === this.myName();
     }
 
-    mergeServerChatMessages(key, incomingMessages) {
+    mergeServerChatMessages(key, incomingMessages, { replay = false } = {}) {
         const existing = Array.isArray(this.S.serverChats[key]) ? this.S.serverChats[key] : [];
         const merged = [];
         const mergedByKey = new Map();
@@ -96,7 +96,7 @@ ZaliMixin(ZaliInterface, class {
         }
         if (!alreadyPrimed) {
             this._historyPrimedChannels.add(key);
-        } else if (newlyInserted.length && !this._spaceFillKeys?.has(key)) {
+        } else if (newlyInserted.length && !replay && !this._spaceFillKeys?.has(key)) {
             const attended = this.isServerChatAttended(key);
             const commented = this.spaceByCommentKey(key);
             newlyInserted.forEach(msg => {
@@ -380,6 +380,11 @@ ZaliMixin(ZaliInterface, class {
         const historyStartedAt = this.nowMs();
         this.trace(`loadServerHistory start server=${serverId} channel=${channelId} count=${queue.length}`);
         const key = `${serverId}:${channelId}`;
+        // Потоковая выдача (Android): первая часть первой загрузки уже «прогрела» канал, и старые
+        // строки второй части сошли бы за новые — с уведомлением на каждую. Помним, что догружается.
+        const replays = this._channelReplayKeys || (this._channelReplayKeys = new Set());
+        if (partialPart && !this._historyPrimedChannels.has(key)) replays.add(key);
+        const replay = !partialPart && replays.delete(key);
         const reconciled = [];
         // Поиск дыры после долгого офлайна — см. noteHistoryGap (message_list.js).
         const gapStore = Array.isArray(this.S.serverChats[key]) ? this.S.serverChats[key] : [];
@@ -453,7 +458,7 @@ ZaliMixin(ZaliInterface, class {
                 this.scheduleHistorySlice(() => processBatch(index));
                 return;
             }
-            this.mergeServerChatMessages(key, reconciled);
+            this.mergeServerChatMessages(key, reconciled, { replay });
             this.clearServerHistoryPending(key);
             // macOS: строки из кеша оболочки — без байтов вложений (AttachmentStore).
             this.scheduleNativeAttachmentRestore?.();

@@ -53,7 +53,7 @@ console.log('\n== один собеседник — по центру, чере�
     record('элемент молчит (играет граф)', a.elem('vasya') === 0);
     record('свод в моно', n?.gain.channelCount === 1 && n.gain.channelCountMode === 'explicit');
     record('компрессор в цепочке', !!n?.comp && !!n?.level && n.comp.threshold.value === -24 && n.comp.ratio.value === 3);
-    record('уровень на единице (своя компенсация компрессора снята)', Math.abs(n.level.gain.value * 10 ** (7.2 / 20) * n.makeup * Math.SQRT1_2 - 1) < 1e-9, String(n?.level.gain.value));
+    record('уровень — общий подъём и ничего сверх (своя компенсация компрессора снята)', Math.abs(n.level.gain.value / ZaliInterface.VOICE_BOOST * 10 ** (7.2 / 20) * n.makeup * Math.SQRT1_2 - 1) < 1e-9, String(n?.level.gain.value));
 }
 
 console.log('\n== двое и трое — по местам, элементы молчат ==');

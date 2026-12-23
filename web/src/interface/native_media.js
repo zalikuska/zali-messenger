@@ -165,7 +165,9 @@ class ZaliNativeAudioSink {
                 const reached = this.gainStep > 0 ? next >= this.gainTarget - 1e-6 : next <= this.gainTarget + 1e-6;
                 this.gain = reached ? this.gainTarget : next;
             }
-            const g = this.gain;
+            // Квадрат: на слух спад ровный. Линейная рампа почти не меняла громкость до самого конца, а
+            // потом проваливалась — тот же обрыв, только на 40 мс позже.
+            const g = this.gain * this.gain;
             for (let c = 0; c < ch; c++) pcm[i * ch + c] *= g;
         }
     }
@@ -664,7 +666,7 @@ ZaliMixin(ZaliInterface, class {
             }, 'INFO', { everyMs: 60000 });
             this.voiceDiag?.('mic-processing-native-2', {
                 stream,
-                ...pick(['noise_in_dbfs', 'noise_out_dbfs', 'noise_final_dbfs', 'rescued_frames', 'clipped_frames', 'capture', 'device_rate', 'source']),
+                ...pick(['noise_in_dbfs', 'noise_out_dbfs', 'noise_final_dbfs', 'clipped_frames', 'tail_frames', 'capture', 'device_rate', 'source']),
                 ...this.nativeMediaPageCounters(entry),
             }, 'INFO', { everyMs: 60000 });
             // Эхо — своей строкой: вместе с остальным не влезало в 400 символов.

@@ -13,7 +13,6 @@
                 channelUnread: {},
                 mutedChats: {},
                 wsOn: false,
-                loading: true,
                 searchQ: '',
                 navMode: 'dm',
                 serverChats: {},

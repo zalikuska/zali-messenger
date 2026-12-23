@@ -1737,6 +1737,7 @@ ZaliMixin(ZaliInterface, class {
             ctx = new AudioCtx();
             this.voiceDiag?.('audio-context-fallback', { error: error?.message || String(error) }, 'WARN');
         }
+        this.syncVoiceOutputChannels(ctx);
         this.voiceDiag?.('audio-context', {
             sampleRate: ctx.sampleRate,
             requested: 48000,
@@ -1745,10 +1746,34 @@ ZaliMixin(ZaliInterface, class {
         return ctx;
     }
 
+    // Android: «звонок» это или «медиа», Chromium решает один раз — когда открывает вывод: звонок,
+    // только если микрофон с эхоподавлением уже включил режим связи. Контекст, открытый раньше
+    // микрофона (unlockVoicePlayback), играл голос как медиа, а кнопки громкости в звонке меняют
+    // громкость звонка — сделать громче было нельзя (2026-12-23, «звук мега тихий»). Поэтому вывод
+    // открывается после микрофона: дальше его создаст ближайший тик индикатора, а до тех пор
+    // собеседника играет <audio>. Отказал микрофон — ждать нечего, открываем сразу.
+    voiceOutputWaitsForMic() {
+        return this.isAndroidDevice() && !this.voice.localStream && !this.voice.micError;
+    }
+
+    // Android: вывод звонка — моно. Замолчавшие и закрытые выводы Chromium держит ещё 5 с и отдаёт
+    // следующему с теми же частотой, буфером и числом каналов: звонок получал готовый стереопоток
+    // звуков приложения, открытый как «медиа». Моно в этот запас не попадает, а голос после свода и так
+    // моно; стерео нужно только голосам по панораме.
+    syncVoiceOutputChannels(ctx) {
+        if (!ctx?.destination || !this.isAndroidDevice()) return;
+        const channels = this.spatialVoicesEnabled() ? 2 : 1;
+        if (ctx.destination.channelCount === channels) return;
+        try { ctx.destination.channelCount = channels; } catch (error) {
+            this.voiceDiag?.('voice-output-channels-failed', { channels, error: error?.message || String(error) }, 'WARN');
+        }
+    }
+
     ensureVoiceAudioContext() {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         if (!AudioCtx) return null;
         if (!this.voice.audioContext) {
+            if (this.voiceOutputWaitsForMic()) return null;
             this.voice.audioContext = this.createVoiceAudioContext(AudioCtx);
             // Remote audio is rendered through this graph only (the <audio> elements
             // are muted so nothing is heard twice), so a context that is 'suspended'
@@ -1827,7 +1852,8 @@ ZaliMixin(ZaliInterface, class {
             if ((audio.muted || audio.defaultMuted) && !this.voice.deafened) {
                 this.voiceDiag('remote-audio-unmute', { peer }, 'WARN');
             }
-            audio.muted = !!this.voice.deafened;
+            if (this.voice.deafened) this.fadeOutMedia(audio);
+            else { this.stopMediaFade(audio); audio.muted = false; }
             audio.defaultMuted = false;
             this.applyRemoteBoost(peer);
             if (audio.paused) {
@@ -1847,6 +1873,9 @@ ZaliMixin(ZaliInterface, class {
             }
             if (document.hidden) {
                 this.resetScreenDuck();
+                try { this.updateHiddenVoiceLevels(); } catch (error) {
+                    this.voiceTrace('meter-update-error', { error: error?.message || String(error), hidden: true }, 'WARN');
+                }
                 this.voice.meterRaf = setTimeout(tick, 1000);
                 return;
             }
@@ -1881,13 +1910,48 @@ ZaliMixin(ZaliInterface, class {
     // старая версия клиента — и его «вообще не слышно». Множитель входит в
     // remoteVolumeFactor (prefs.js) — поверх ползунков человека и общего; громче 100 %
     // играет усиленный путь applyRemoteBoost, тише — сам <audio>.
-    // Уровень — по кадрам с голосом (над шумом собеседника), по мощности. 8-битные
+    // Уровень — по кадрам с голосом (над шумом собеседника). 8-битные
     // данные анализатора не годятся: шаг 1/128 = −42 дБFS, тихая речь там — нули.
     updateRemoteAutoLevel(peer, meter) {
         const analyser = meter?.analyser;
         if (!analyser || typeof analyser.getFloatTimeDomainData !== 'function') return;
         if (!meter.floatData || meter.floatData.length !== analyser.fftSize) meter.floatData = new Float32Array(analyser.fftSize);
         analyser.getFloatTimeDomainData(meter.floatData);
+        this.stepRemoteLevel(peer, meter);
+    }
+
+    // Окно скрыто (игра на весь экран, трей): индикаторы стоят, но громкость людей вести надо —
+    // иначе вошедший в это время играл сырым <audio>, без выравнивания и компрессора. Раз в секунду
+    // анализатор отдаёт последние 0,7 с, и они проходят те же шаги, что обычные тики.
+    updateHiddenVoiceLevels() {
+        for (const [peer, audio] of this.voice.remoteAudios) {
+            const stream = audio?.srcObject;
+            if (!(stream instanceof MediaStream)) continue;
+            const meter = this.ensureMeterEntry(peer, stream);
+            if (meter) this.stepHiddenVoiceLevel(peer, meter);
+        }
+    }
+
+    stepHiddenVoiceLevel(peer, meter) {
+        const analyser = meter.analyser;
+        if (typeof analyser?.getFloatTimeDomainData !== 'function') return;
+        const size = analyser.fftSize;
+        const all = this._hiddenVoiceWindow || (this._hiddenVoiceWindow = new Float32Array(32768));
+        try {
+            analyser.fftSize = all.length;
+            analyser.getFloatTimeDomainData(all);
+        } finally {
+            analyser.fftSize = size;
+        }
+        const own = meter.floatData;
+        for (let at = all.length % 3840; at + size <= all.length; at += 3840) {
+            meter.floatData = all.subarray(at, at + size);
+            this.stepRemoteLevel(peer, meter);
+        }
+        meter.floatData = own;
+    }
+
+    stepRemoteLevel(peer, meter) {
         let sum = 0;
         for (let i = 0; i < meter.floatData.length; i++) sum += meter.floatData[i] * meter.floatData[i];
         const db = 10 * Math.log10(Math.max(sum / meter.floatData.length, 1e-12));
@@ -1898,28 +1962,107 @@ ZaliMixin(ZaliInterface, class {
             meter.alive = true;
             this.applyRemoteBoost?.(peer);
         }
-        const st = meter.autoLevel || (meter.autoLevel = { floorDb: -70, levelPow: 0, speech: 0, gainDb: 0, appliedDb: 0 });
+        const st = meter.autoLevel || (meter.autoLevel = this.newVoiceLevel());
         // Шум собеседника — медленный минимум: вниз сразу, вверх 1 дБ/с (тик 80 мс).
         st.floorDb = db < st.floorDb ? db : st.floorDb + 0.08;
         const voiced = db > -75 && db > st.floorDb + 9;
         this.updateVoiceTone(peer, meter, voiced);
-        if (voiced) {
+        const A = ZaliInterface.VOICE_AUTO_LEVEL;
+        const young = st.speech < A.YOUNG_TICKS;
+        // Щелчки и дыхание тише −55 дБFS громкость не решают: до первых слов они поднимали бы её
+        // на все +20 дБ, и первое слово било бы по ушам.
+        // Хвосты слов на 15 дБ тише голоса тоже не считаем: у громкого микрофона они выше −55, у тихого
+        // ниже, и оценки расходились на 2 дБ. Но порог не выше −40 — выброс не запрёт оценку.
+        const minDb = Math.max(A.SPEECH_MIN_DB, st.levelAmp > 0 ? Math.min(-40, 20 * Math.log10(st.levelAmp) - 15) : -Infinity);
+        if (voiced && db > minDb) {
             st.speech += 1;
-            const alpha = st.speech < 25 ? 0.15 : 0.03;
-            st.levelPow += alpha * (10 ** (db / 10) - st.levelPow);
+            // Среднее амплитуды, а не мощности: стук в начале разговора сдвигает его на 7 дБ, а не
+            // на 12, а между голосами оно расходится на те же ±0,4 дБ. Выброс к тому же обрезан.
+            const known = st.speech > A.DECIDE_TICKS;
+            const amp = Math.min(10 ** (db / 20), known ? st.levelAmp * A.OUTLIER : 1);
+            st.levelAmp += Math.max(1 / st.speech, st.speech < A.STEADY_TICKS ? A.FAST : A.SLOW) * (amp - st.levelAmp);
+            if (st.speech % A.REMEMBER_TICKS === 0) this.rememberVoiceLevel(peer, st);
         }
-        let target = 0;
-        // Решаем после ~2 с голоса: иначе первое «алло» дёргало бы громкость.
-        if (st.speech >= 25 && st.levelPow > 0) {
-            const over = 10 * Math.log10(st.levelPow) - ZaliInterface.VOICE_SPEECH_LEVEL_DB;
-            if (Math.abs(over) > 3) target = Math.max(-12, Math.min(20, -over));
+        if (st.speech >= A.DECIDE_TICKS) {
+            const want = this.voiceGainFor(20 * Math.log10(st.levelAmp));
+            // Цель двигаем, только когда разница слышна: человек говорит то тише, то громче, и
+            // громкость, бегущая за каждой фразой, качалась на 87 дБ в минуту (замер 2026-12-23).
+            const step = !young ? A.STEP_DB : st.remembered ? A.STEP_REMEMBERED_DB : A.STEP_YOUNG_DB;
+            if (Math.abs(want - st.targetDb) > step) st.targetDb = want;
         }
-        // Вверх 3 дБ/с, вниз 12 дБ/с.
-        st.gainDb = target > st.gainDb ? Math.min(target, st.gainDb + 0.25) : Math.max(target, st.gainDb - 1);
-        if (Math.abs(st.gainDb - st.appliedDb) >= 0.5 || (st.gainDb === 0 && st.appliedDb !== 0)) {
+        // Громче — 12 дБ/с на первых словах, потом 3 дБ/с; тише — 12 дБ/с, а если уже слишком
+        // громко (микрофон сменили, уровень вспомнили неверно) — 37 дБ/с.
+        const loud = voiced && db + st.gainDb > ZaliInterface.VOICE_SPEECH_LEVEL_DB + A.LOUD_DB;
+        st.gainDb = st.targetDb > st.gainDb
+            ? Math.min(st.targetDb, st.gainDb + (young ? 1 : 0.25))
+            : Math.max(st.targetDb, st.gainDb - (loud ? 3 : 1));
+        if (Math.abs(st.gainDb - st.appliedDb) >= 0.5 || (st.gainDb === st.targetDb && st.appliedDb !== st.gainDb)) {
             st.appliedDb = st.gainDb;
             this.applyRemoteBoost?.(peer);
         }
+    }
+
+    static get VOICE_AUTO_LEVEL() {
+        return ZaliInterface._voiceAutoLevel || (ZaliInterface._voiceAutoLevel = {
+            MIN_DB: -12,
+            MAX_DB: 20,
+            SPEECH_MIN_DB: -55,
+            // Тики по 80 мс, считаются только с голосом.
+            DECIDE_TICKS: 6,
+            YOUNG_TICKS: 40,
+            REMEMBER_TICKS: 100,
+            STEADY_TICKS: 120,
+            FAST: 0.04,
+            SLOW: 0.012,
+            OUTLIER: 4,
+            STEP_YOUNG_DB: 1,
+            STEP_DB: 2,
+            // Первые полсекунды ошибаются на ±2,5 дБ: вспомненный уровень точнее.
+            STEP_REMEMBERED_DB: 5,
+            LOUD_DB: 10,
+            // Вспомненному уровню верим не до конца: человек мог сменить микрофон.
+            REMEMBERED_MAX_DB: 12,
+            REMEMBERED_PEOPLE: 64,
+        });
+    }
+
+    newVoiceLevel() {
+        return { floorDb: -70, levelAmp: 0, speech: 0, targetDb: 0, gainDb: 0, appliedDb: 0, remembered: false };
+    }
+
+    voiceGainFor(levelDb) {
+        const A = ZaliInterface.VOICE_AUTO_LEVEL;
+        return Math.max(A.MIN_DB, Math.min(A.MAX_DB, ZaliInterface.VOICE_SPEECH_LEVEL_DB - levelDb));
+    }
+
+    // Уровень голоса каждого человека с прошлых звонков — только на этом устройстве. Без него тихого
+    // собеседника в начале каждого звонка первые секунды не было слышно.
+    voiceLevelMemory() {
+        if (!this._voiceLevelMemory) {
+            let saved = null;
+            try { saved = JSON.parse(localStorage.getItem('zali_voice_levels_v1') || 'null'); } catch (e) { /* без хранилища */ }
+            this._voiceLevelMemory = new Map(Array.isArray(saved) ? saved.filter(row => Array.isArray(row) && Number.isFinite(row[1])) : []);
+        }
+        return this._voiceLevelMemory;
+    }
+
+    rememberVoiceLevel(peer, st) {
+        const memory = this.voiceLevelMemory();
+        const key = String(peer || '').trim().toLowerCase();
+        if (!key) return;
+        // Последний услышанный — в конец: при переполнении уходят самые давние.
+        memory.delete(key);
+        memory.set(key, Math.round(200 * Math.log10(st.levelAmp)) / 10);
+        while (memory.size > ZaliInterface.VOICE_AUTO_LEVEL.REMEMBERED_PEOPLE) memory.delete(memory.keys().next().value);
+        try { localStorage.setItem('zali_voice_levels_v1', JSON.stringify([...memory])); } catch (e) { /* без хранилища */ }
+    }
+
+    primeVoiceLevel(peer, meter) {
+        const levelDb = this.voiceLevelMemory().get(String(peer || '').trim().toLowerCase());
+        if (!Number.isFinite(levelDb)) return;
+        const A = ZaliInterface.VOICE_AUTO_LEVEL;
+        const gainDb = Math.min(A.REMEMBERED_MAX_DB, this.voiceGainFor(levelDb));
+        meter.autoLevel = { ...this.newVoiceLevel(), targetDb: gainDb, gainDb, appliedDb: gainDb, remembered: true };
     }
 
     static get VOICE_SPEECH_LEVEL_DB() { return -18; }
@@ -2028,6 +2171,7 @@ ZaliMixin(ZaliInterface, class {
                 data: new Uint8Array(analyser.fftSize),
             };
             this.voice.meterRemote.set(peer, next);
+            this.primeVoiceLevel(peer, next);
             this.voiceTrace('meter-remote-ready', { peer, streamId: currentId, tracks: stream.getTracks().length });
             return next;
         }

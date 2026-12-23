@@ -197,8 +197,12 @@
     window.keyRepublishRequest = function(payload) {
         loader.bus.send(`${'zali_interface'}:${window.ZaliBusEvents?.KEY_REPUBLISH_REQUEST || 'key_republish_request'}`, payload);
     };
+    // macOS зовёт тремя аргументами, Android — одним объектом (в нём ещё `partial`). Раньше объект
+    // попадал в serverId, channelId оставался пустым, и история каналов на Android молча
+    // отбрасывалась: на телефоне были видны только сообщения, пришедшие вживую.
     window.loadServerHistory = function(serverId, channelId, messages) {
-        loader.bus.send(`${'zali_interface'}:${window.ZaliBusEvents?.LOAD_SERVER_HISTORY || 'load_server_history'}`, { serverId, channelId, messages });
+        const payload = serverId && typeof serverId === 'object' ? serverId : { serverId, channelId, messages };
+        loader.bus.send(`${'zali_interface'}:${window.ZaliBusEvents?.LOAD_SERVER_HISTORY || 'load_server_history'}`, payload);
     };
     window.setLoading = function(on) {
         loader.bus.send(`${'zali_interface'}:${window.ZaliBusEvents?.SET_LOADING || 'set_loading'}`, on);

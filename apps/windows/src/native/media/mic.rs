@@ -78,6 +78,7 @@ pub fn run(ctx: StartContext) {
     let reference_stop = Arc::new(AtomicBool::new(false));
     {
         let processor = Arc::clone(&processor);
+        let quiet = Arc::clone(&processor);
         let reference_ok = Arc::clone(&reference_ok);
         let stop = Arc::clone(&reference_stop);
         let _ = std::thread::Builder::new().name("zali-media-mic-ref".into()).spawn(move || {
@@ -88,6 +89,11 @@ pub fn run(ctx: StartContext) {
                         // По меткам: опорный приходит из своего потока позже микрофона —
                         // обработчик сам дождётся его перед кадром (см. core `Reference`).
                         p.push_render_at(samples, channels, ts_ns);
+                    }
+                },
+                move |until_ns| {
+                    if let Ok(mut p) = quiet.lock() {
+                        p.render_quiet_until(until_ns);
                     }
                 },
                 move |ok| reference_ok.store(ok, Ordering::Release),

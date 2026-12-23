@@ -7,6 +7,7 @@
 // устройства из истории не брались (ветка сверки по clientId выходила раньше); пустой
 // массив реакций не снимал старые; если за офлайн пришло больше окна догрузки, между
 // кэшем и новой страницей оставалась дыра, которую листание не находило.
+import fs from 'node:fs';
 import { loadZaliInterface } from '../voice_doctor/lib/load_interface.mjs';
 
 let failures = 0;
@@ -117,6 +118,30 @@ function ownChannelEdit() {
     ] });
     check('канал: заглушка Windows не затирает прочитанное', api.S.serverChats['s:c'].find(m => m.id === 'k2')?.text === 'читаемое',
         api.S.serverChats['s:c'].find(m => m.id === 'k2')?.text);
+}
+
+function channelHistoryEntryPoint() {
+    console.log('\n──────── история канала: точка входа страницы и потоковая выдача Android\n');
+    const source = fs.readFileSync(new URL('../../web/src/bootstrap.js', import.meta.url), 'utf8');
+    const body = source.match(/window\.loadServerHistory = (function[\s\S]*?\n {4}\});/)?.[1];
+    const { api } = makeClient();
+    const notified = [];
+    api.notifyBackgroundMessage = (note) => notified.push(note.messageId);
+    const enter = new Function('window', 'loader', `return ${body};`)({}, { bus: { send: (_, payload) => api.loadServerHistory(payload) } });
+    const row = (n) => ({ id: `h${n}`, sender: 'bob', text: `t${n}`, timestamp: iso(100 - n), reactions: [], myReactions: [] });
+    const ids = (key) => (api.S.serverChats[key] || []).map(m => m.id).join(',');
+
+    enter('s', 'mac', [row(1)]);
+    check('три аргумента (macOS)', ids('s:mac') === 'h1', ids('s:mac'));
+    enter({ serverId: 's', channelId: 'win', messages: [row(1)] });
+    check('один объект (Android)', ids('s:win') === 'h1', ids('s:win'));
+
+    enter({ serverId: 's', channelId: 'c', messages: [row(3), row(4)], partial: true });
+    enter({ serverId: 's', channelId: 'c', messages: [row(3), row(1), row(2)] });
+    check('обе части потоковой выдачи в ленте по порядку', ids('s:c') === 'h1,h2,h3,h4', ids('s:c'));
+    check('старые строки второй части не дают уведомлений', notified.length === 0, notified.join(','));
+    enter({ serverId: 's', channelId: 'c', messages: [row(5)] });
+    check('новое сообщение после загрузки — даёт', notified.join(',') === 'h5', notified.join(','));
 }
 
 function tombstones() {
@@ -295,6 +320,7 @@ async function browserPathChecks() {
 
 ownEditFromOtherDevice();
 ownChannelEdit();
+channelHistoryEntryPoint();
 tombstones();
 await deletionFeed();
 await gapFill();

@@ -709,8 +709,9 @@ ZaliMixin(ZaliInterface, class {
         processBatch(0);
     }
 
-    setLoading(on) {
-        this.S.loading = !!on;
+    // Флага загрузки больше нет: он стартовал как true, а Android его не сбрасывал — пустой чат на
+    // телефоне навсегда оставался скелетоном. macOS и Windows зовут это после входа: перерисовать.
+    setLoading() {
         this.scheduleRenderMessages();
     }
 

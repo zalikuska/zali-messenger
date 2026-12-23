@@ -15,6 +15,7 @@ const { ZaliInterface } = loadZaliInterface({
     performance: { now: () => now },
     setInterval: (fn) => { step = fn; return 1; },
     clearInterval: () => { step = null; },
+    AudioContext: class {},
 });
 const make = () => {
     const a = Object.create(ZaliInterface.prototype);
@@ -72,7 +73,16 @@ console.log('\n== тембр ==');
 console.log('\n== демонстрация тише, пока говорят ==');
 {
     const a = make();
-    const run = (ms, level) => { for (let t = 0; t < ms; t += 20) { if (t % 80 === 0) a.updateScreenDuck(level); now += 20; step?.(); } };
+    let last = 1, jump = 0;
+    const run = (ms, level) => {
+        for (let t = 0; t < ms; t += 10) {
+            if (t % 80 === 0) a.updateScreenDuck(level);
+            now += 10;
+            step?.();
+            jump = Math.max(jump, Math.abs(20 * Math.log10(video.volume / last)));
+            last = video.volume;
+        }
+    };
     const video = { volume: 1, muted: false, dataset: { watching: '1' }, srcObject: { getAudioTracks: () => [{ readyState: 'live' }] } };
     a.voice.remoteScreens.set('anya', video);
     run(1000, 0);
@@ -85,6 +95,8 @@ console.log('\n== демонстрация тише, пока говорят =='
     record('пауза между словами не качает звук', Math.abs(video.volume - 0.4) < 0.01);
     run(4000, 0);
     record('замолчали — вернулась', video.volume === 1 && !step);
+    // Громкость <video> меняется ступенью: шаг в 1,6 дБ (0.2b128) трещал на первом слоге.
+    record('шаги громкости не слышны', jump <= 0.51, `до ${jump.toFixed(2)} дБ`);
     run(300, 0.4);
     a.setScreenDuckEnabled(false);
     record('выключили — сразу на полную', video.volume === 1 && !step);
@@ -116,11 +128,114 @@ console.log('\n== выход голосов ==');
     }
     record('на выход идёт одна шина, а не каждый голос', links.filter(([, to]) => to === 'out').length === 1);
     const level = a.voice.remoteBoost.get('anya').level.gain;
+    const auto = a.voice.remoteBoost.get('anya').gain.gain;
     a.voice.meterRemote.get('anya').autoLevel.appliedDb = 3;
     a.applyRemoteBoost('anya');
-    record('выравнивание громкости — плавно, без ступеньки', level.ramps === 1);
+    record('выравнивание громкости — плавно, без ступеньки', auto.ramps === 1);
     a.applyRemoteBoost('anya');
-    record('без изменений — уровень не дёргаем', level.ramps === 1);
+    record('без изменений — уровень не дёргаем', auto.ramps === 1);
+    record('выравнивание — до компрессора, ползунки — после', Math.abs(auto.value - 10 ** (3 / 20)) < 1e-9 && level.ramps === 0);
+    a.audioPrefs.peerVolumePercents.anya = 50;
+    const full = level.value;
+    a.applyRemoteBoost('anya');
+    record('ползунок человека — вдвое тише', Math.abs(level.value / full - 0.5) < 1e-9 && auto.ramps === 1);
+    a.audioPrefs.peerVolumePercents = {};
+    a.applyRemoteBoost('anya');
+    const desk = level.value;
+    a.isPhoneDevice = () => true;
+    a.applyRemoteBoost('anya');
+    const phone = 20 * Math.log10(level.value / desk);
+    record('на телефоне голос громче, чем на компьютере, на 7 дБ', Math.abs(phone - 7) < 0.01, `+${phone.toFixed(1)} дБ`);
+    a.voice.deafened = true;
+    a.applyRemoteBoost('anya');
+    record('«Звук» выключен — тишина и на телефоне', level.value === 0);
+}
+
+console.log('\n== выравнивание громкости собеседников ==');
+{
+    const RATE = 48000, TICK = 3840;
+    const db = (v) => 20 * Math.log10(v);
+    // «Речь»: слоги 4 раза в секунду с паузами между фразами, средний уровень голоса — `level` дБFS.
+    const talk = (level, seconds, { wobble = 0, knock = 0 } = {}) => {
+        let seed = 11;
+        const amp = 10 ** (level / 20) * Math.sqrt(3) * 1.5;
+        return Float32Array.from({ length: RATE * seconds }, (_, i) => {
+            seed = (seed * 16807) % 2147483647;
+            const t = i / RATE;
+            const phrase = t % 3 < 2.2 ? 1 : 0;
+            const syllable = 0.25 + 0.75 * Math.abs(Math.sin(Math.PI * 4 * t));
+            const drift = 10 ** ((wobble * Math.sin(t / 2.5)) / 20);
+            const hit = knock && t > 0.3 && t < 0.36 ? knock : 0;
+            return (seed / 2147483647 - 0.5) * 2 * (amp * phrase * syllable * drift + hit + 1e-5);
+        });
+    };
+    const fresh = () => Object.assign(make(), { _voiceLevelMemory: new Map() }); // хранилище у проверок общее
+    const listen = (pcm, { a = fresh(), name = 'anya', hidden = false } = {}) => {
+        let at = 0;
+        const analyser = { fftSize: 512, getFloatTimeDomainData(out) { for (let i = 0; i < out.length; i++) out[i] = pcm[at - out.length + i] || 0; } };
+        const meter = { alive: true, analyser };
+        a.applyRemoteBoost = () => {};
+        a.updateVoiceTone = () => {};
+        a.primeVoiceLevel(name, meter);
+        const gains = [];
+        for (at = hidden ? RATE : TICK; at <= pcm.length; at += hidden ? RATE : TICK) {
+            if (hidden) a.stepHiddenVoiceLevel(name, meter); else a.updateRemoteAutoLevel(name, meter);
+            gains.push(meter.autoLevel.appliedDb);
+        }
+        return { a, gains, meter, at: (sec) => gains[Math.min(gains.length - 1, Math.round(sec * RATE / (hidden ? RATE : TICK)) - 1)] };
+    };
+    const moves = (g) => g.slice(1).reduce((s, v, i) => s + Math.abs(v - g[i]), 0);
+    const out = [-14, -20, -28, -36].map((lv) => lv + listen(talk(lv, 30)).gains.at(-1));
+    record('громкие и тихие микрофоны приходят к одной громкости (±1,5 дБ)', Math.max(...out) - Math.min(...out) <= 3, out.map((v) => v.toFixed(1)).join(' / '));
+    const quiet = listen(talk(-36, 30));
+    record('тихий собеседник на месте уже через 2,5 с', quiet.gains.at(-1) - quiet.at(2.5) < 3, `${quiet.at(2.5).toFixed(1)} из ${quiet.gains.at(-1).toFixed(1)} дБ`);
+    const even = listen(talk(-26, 60, { wobble: 2 }));
+    record('голос гуляет на ±2 дБ — громкость стоит', moves(even.gains.slice(125)) < 3, `${moves(even.gains.slice(125)).toFixed(1)} дБ за 50 с`);
+    const clean = listen(talk(-32, 12)), hit = listen(talk(-32, 12, { knock: 0.5 }));
+    record('стук в начале разговора не оставляет человека тихим', clean.at(5) - hit.at(5) < 3, `${hit.at(5).toFixed(1)} против ${clean.at(5).toFixed(1)} дБ`);
+    const bg = listen(talk(-36, 30), { hidden: true });
+    record('окно скрыто (игра на весь экран) — громкость та же', Math.abs(bg.gains.at(-1) - quiet.gains.at(-1)) < 2.5, `${bg.gains.at(-1).toFixed(1)} против ${quiet.gains.at(-1).toFixed(1)} дБ`);
+    record('после скрытого окна анализатор и буфер — прежние', bg.meter.analyser.fftSize === 512 && (bg.meter.floatData?.length ?? 512) === 512);
+    const again = listen(talk(-36, 1), { a: quiet.a });
+    record('второй звонок с тем же человеком — громкость сразу', again.gains[0] > 6 && again.gains[0] <= ZaliInterface.VOICE_AUTO_LEVEL.REMEMBERED_MAX_DB, `${again.gains[0].toFixed(1)} дБ`);
+    const swapped = listen(talk(-12, 6), { a: quiet.a });
+    record('сменил микрофон на громкий — убавили за секунду', swapped.at(1) < 0, `${swapped.at(1).toFixed(1)} дБ`);
+    quiet.a.voice.meterRemote.set('anya', quiet.meter);
+    quiet.a.audioPrefs.autoLevelRemote = false;
+    record('выравнивание выключено в настройках — усиление ровно 1', quiet.a.remoteAutoGain('anya') === 1);
+    const long = talk(-30, 12);
+    for (let i = 0; i < 80; i++) listen(long, { a: quiet.a, name: `гость${i}` });
+    const kept = quiet.a.voiceLevelMemory();
+    record('помним не больше 64 человек', (kept.size ?? kept.length) <= ZaliInterface.VOICE_AUTO_LEVEL.REMEMBERED_PEOPLE, String(kept.size ?? kept.length));
+}
+
+console.log('\n== Android: вывод звонка — «звонок», а не «медиа» ==');
+{
+    const make2 = (android) => {
+        const a = make();
+        const opened = [];
+        a.isAndroidDevice = () => android;
+        a.syncRemoteAudioPlaybackMode = () => {};
+        a.createVoiceAudioContext = function () {
+            const ctx = { state: 'running', destination: { channelCount: 2 } };
+            opened.push(ctx);
+            this.syncVoiceOutputChannels(ctx);
+            return ctx;
+        };
+        return { a, opened };
+    };
+    const { a, opened } = make2(true);
+    record('до микрофона вывод не открываем', a.ensureVoiceAudioContext() === null && opened.length === 0);
+    a.voice.localStream = {};
+    record('микрофон готов — открываем, моно', !!a.ensureVoiceAudioContext() && opened[0].destination.channelCount === 1);
+    a.audioPrefs.spatialVoices = true;
+    a.applyAllRemoteBoost();
+    record('голоса по панораме — стерео', opened[0].destination.channelCount === 2);
+    const denied = make2(true);
+    denied.a.voice.micError = 'нет доступа';
+    record('микрофон запрещён — не ждём его', !!denied.a.ensureVoiceAudioContext());
+    const desk = make2(false);
+    record('компьютер и iPhone — сразу, стерео', !!desk.a.ensureVoiceAudioContext() && desk.opened[0].destination.channelCount === 2);
 }
 
 console.log(failures ? `\n${failures} FAILED` : '\nOK');

@@ -121,6 +121,39 @@ pub(super) enum Ready {
     Wait,
 }
 
+/// Когда источник опорного сигнала замолчал. WASAPI loopback, пока ничего не играет, не шлёт
+/// пакетов вовсе, и по меткам это неотличимо от опоздания: микрофон ждал `STALL_NS`, отдавал
+/// накопленные 120 мс пачкой, и так на каждой паузе — у собеседника микрообрыв. Поток захвата
+/// же видит, что очередь устройства пуста, — значит, звука за это время не было.
+///
+/// Насколько пакеты вообще отстают от своих меток, у каждого устройства своё, поэтому
+/// отсчитывается от худшего недавнего отставания.
+#[derive(Default)]
+pub struct RenderIdle {
+    /// (когда пришёл последний пакет, худшее отставание конца пакета от прихода), нс.
+    seen: Option<(i64, i64)>,
+}
+
+impl RenderIdle {
+    /// Пакеты идут по 10 мс и дрожат; пустая очередь дольше этого — вывод замолчал.
+    const IDLE_AFTER_NS: i64 = 30_000_000;
+    const MARGIN_NS: i64 = 10_000_000;
+    /// Отставание забывается на 1 мс за секунду пакетов.
+    const FORGET_NS: i64 = 10_000;
+
+    /// Пакет, который кончается в `end_ns`, пришёл в `now_ns` (те же часы).
+    pub fn packet(&mut self, end_ns: i64, now_ns: i64) {
+        let lag = now_ns - end_ns;
+        self.seen = Some((now_ns, self.seen.map_or(lag, |(_, worst)| (worst - Self::FORGET_NS).max(lag))));
+    }
+
+    /// Очередь пуста в `now_ns`: до какого времени вывод точно молчал (`VoiceProcessor::render_quiet_until`).
+    pub fn empty(&self, now_ns: i64) -> Option<i64> {
+        let (at, lag) = self.seen?;
+        (now_ns - at >= Self::IDLE_AFTER_NS).then_some(now_ns - lag - Self::MARGIN_NS)
+    }
+}
+
 /// Опорный сигнал: кольцо отсчётов вывода и чтение из него в часах микрофона.
 pub(super) struct Reference {
     /// Начало шкалы времени: f64 не хватает точности на абсолютные наносекунды.
@@ -131,6 +164,8 @@ pub(super) struct Reference {
     /// Номера отсчётов в кольце: [begin, end).
     begin: i64,
     end: i64,
+    /// До этого времени вывод точно молчал, хотя отсчётов за него нет (`RenderIdle`), нс.
+    quiet: f64,
     /// Откуда читать следующий кадр (номер отсчёта вывода, дробный).
     read: Option<f64>,
     kernel: Vec<[f32; TAPS]>,
@@ -171,6 +206,7 @@ impl Reference {
             ring: [vec![0.0; RING], vec![0.0; RING]],
             begin: 0,
             end: 0,
+            quiet: f64::NEG_INFINITY,
             read: None,
             kernel,
             frame: [vec![0.0; FRAME], vec![0.0; FRAME]],
@@ -208,6 +244,13 @@ impl Reference {
         self.begin = self.begin.max(self.end - (MAX_LEAD_NS as f64 / NS_PER_SAMPLE) as i64);
     }
 
+    /// До `ts_ns` вывод молчал: ждать отсчётов за это время не нужно, там тишина.
+    pub(super) fn quiet_until(&mut self, ts_ns: i64) {
+        if self.out.started {
+            self.quiet = self.quiet.max(self.relative(ts_ns));
+        }
+    }
+
     fn put(&mut self, l: f32, r: f32) {
         let i = self.end as usize & (RING - 1);
         self.ring[0][i] = l;
@@ -242,7 +285,8 @@ impl Reference {
         };
         let (from, to) = (at(self, index), at(self, index + FRAME as i64));
         // Последнему отсчёту кадра (на один раньше `to`) нужно ещё `HALF` отсчётов вперёд.
-        if !silent && !force && (to - 1.0 + 1e-3).floor() as i64 + HALF >= self.end {
+        let known = self.end.max(self.out.index_of(self.quiet).floor() as i64);
+        if !silent && !force && (to - 1.0 + 1e-3).floor() as i64 + HALF >= known {
             return Ready::Wait;
         }
         if silent {

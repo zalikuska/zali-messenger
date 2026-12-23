@@ -571,8 +571,7 @@ ZaliMixin(ZaliInterface, class {
     // Сколько пикселей в секунду мы готовы декодировать. Телефону 4K60 не нужно (и
     // не по силам) — потолок 1080p60; компьютер берёт всё, что пролезет в канал.
     voiceSfuMaxPixelRate() {
-        const mobile = !!(navigator.userAgentData?.mobile) || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '')
-            || !!this.isMobileLayout?.();
+        const mobile = this.isPhoneDevice() || !!this.isMobileLayout?.();
         return mobile ? 1920 * 1080 * 60 : 0;
     }
 

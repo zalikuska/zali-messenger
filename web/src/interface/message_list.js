@@ -427,7 +427,7 @@ ZaliMixin(ZaliInterface, class {
         // она нужна и при пустой, и при восстановленной ленте (там просто скроется).
         this.renderScamWarning?.();
 
-        if (!isServers && (!Array.isArray(msgs) || msgs.length === 0) && !this.S.loading) {
+        if (!isServers && (!Array.isArray(msgs) || msgs.length === 0)) {
             const restored = this.ensureConversationLoaded(this.S.current);
             if (restored) {
                 this.trace(`renderMessages rerender restored peer=${String(this.S.current || '').trim()}`);
@@ -438,7 +438,7 @@ ZaliMixin(ZaliInterface, class {
 
         // В ветке комментариев пустой список — это «комментариев пока нет», а не непрогруженная история:
         // восстановление из кеша тут возвращало «восстановлено» вечно, и лента не перерисовывалась вовсе.
-        if (isServers && (!Array.isArray(msgs) || msgs.length === 0) && !this.S.loading && !this.activeSpaceThread?.() && !this.activeSpaceDiscussion?.()) {
+        if (isServers && (!Array.isArray(msgs) || msgs.length === 0) && !this.activeSpaceThread?.() && !this.activeSpaceDiscussion?.()) {
             const restored = this.ensureServerConversationLoaded(this.S.activeServer, this.S.activeChannel);
             if (restored) {
                 this.trace(`renderMessages rerender restored server key=${this.currentServerChatKey()}`);
@@ -465,7 +465,7 @@ ZaliMixin(ZaliInterface, class {
             return;
         }
 
-        if (msgs.length === 0 && !this.S.loading) {
+        if (msgs.length === 0) {
             this._lastMessagesHTML = null;
             this.lastRenderedConversationKey = conversationKey;
             if (isServers && channel && this.isServerHistoryPending(this.currentServerChatKey())) {
@@ -493,9 +493,9 @@ ZaliMixin(ZaliInterface, class {
                     <div class="empty-sub">${hasServers ? 'Каналы сервера — в списке слева' : 'Создайте свой сервер или войдите по коду'}</div>
                     ${hasServers ? '' : this.emptyActionsHTML('servers')}
                 </div>`
-                    : `<div class="empty-state">
-                    <div class="empty-ttl">${server?.space ? this.esc(this.spaceEmptyText(server)[0]) : 'Нет сообщений в канале'}</div>
-                    <div class="empty-sub">${server?.space ? this.esc(this.spaceEmptyText(server)[1]) : `#${this.esc(channel.name)}`}</div>
+                    : `<div class="empty-state is-chat">
+                    <div class="empty-ttl">${server?.space ? this.esc(this.spaceEmptyText(server)[0]) : 'Сообщений пока нет'}</div>
+                    <div class="empty-sub">${server?.space ? this.esc(this.spaceEmptyText(server)[1]) : 'Вы можете быть первым'}</div>
                 </div>`);
                 return;
             }
@@ -515,10 +515,11 @@ ZaliMixin(ZaliInterface, class {
             </div>`);
                 return;
             }
-            // Иллюстрации из пузырей в пустой ленте нет: на телефоне она читалась «призрачными сообщениями».
-            this.setMessagesPlaceholder(box, `<div class="empty-state">
-                <div class="empty-ttl">Нет сообщений</div>
-                <div class="empty-sub">Начните разговор</div>
+            // Ни иллюстрации, ни скелетона из пузырей в пустой ленте нет: на телефоне они читались
+            // «призрачными сообщениями».
+            this.setMessagesPlaceholder(box, `<div class="empty-state is-chat">
+                <div class="empty-ttl">Сообщений пока нет</div>
+                <div class="empty-sub">Вы можете быть первым</div>
             </div>`);
             return;
         }
@@ -740,19 +741,6 @@ ZaliMixin(ZaliInterface, class {
         });
 
         if (threadPostId && msgs.length === 1 && String(msgs[0].id || '') === threadPostId) rows.push(this.spaceThreadEmptyHTML());
-
-        // Скелетон — только для пустой ленты. Нативные шеллы держат S.loading всё
-        // время стартовой загрузки истории (setLoading), и раньше четыре серых
-        // «пузыря» дорисовывались ПОД уже показанной из кеша перепиской — при
-        // каждом открытии приложения последними в чате стояли пустые псевдосообщения.
-        if (this.S.loading && msgs.length === 0) {
-            rows.push(
-                `<div class="sk sk-bubble sk-w2"></div>`,
-                `<div class="sk sk-bubble sk-w3 sk-self"></div>`,
-                `<div class="sk sk-bubble sk-w1"></div>`,
-                `<div class="sk sk-bubble sk-w2 sk-self"></div>`,
-            );
-        }
 
         if (windowInfo.useWindow && windowInfo.bottomSpacer > 0) {
             rows.push(`<div class="msg-window-spacer" aria-hidden="true" style="height:${Math.round(windowInfo.bottomSpacer)}px"></div>`);

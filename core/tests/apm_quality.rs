@@ -10,7 +10,7 @@
 //! измерений — нет.
 #![cfg(feature = "apm")]
 
-use zali_messenger_core::audio_processing::{VoiceProcessingConfig, VoiceProcessor, VoiceProcessingStats, VoiceTuning, FRAME, NS_DELAY_FRAMES, SAMPLE_RATE};
+use zali_messenger_core::audio_processing::{RenderIdle, VoiceProcessingConfig, VoiceProcessor, VoiceProcessingStats, VoiceTuning, FRAME, NS_DELAY_FRAMES, SAMPLE_RATE};
 
 const SR: usize = SAMPLE_RATE as usize;
 
@@ -252,6 +252,9 @@ fn similarity(out: &[f32], clean: &[f32], from_s: f32, mask: &dyn Fn(usize) -> b
     best
 }
 
+/// Столько кадров после слова выход ещё законно звучит: голос не обрывается, а затухает (`SoftTail`).
+/// Остаток шума меряется после них.
+const TAIL_FRAMES: usize = 20;
 const AEC: VoiceProcessingConfig = VoiceProcessingConfig { echo_cancellation: true, noise_suppression: false, auto_gain: false };
 const AEC_NS: VoiceProcessingConfig = VoiceProcessingConfig { echo_cancellation: true, noise_suppression: true, auto_gain: false };
 const NS: VoiceProcessingConfig = VoiceProcessingConfig { echo_cancellation: false, noise_suppression: true, auto_gain: false };
@@ -383,7 +386,7 @@ fn stationary_noise_is_removed_without_eating_speech() {
         let (mut em, mut eo) = (0.0, 0.0);
         let d = NS_DELAY_FRAMES;
         for f in (SR / FRAME)..ce.len() - d {
-            if ce[f] < -70.0 && ce[f + 1] < -70.0 {
+            if ce[f.saturating_sub(TAIL_FRAMES)..=f + 1].iter().all(|&v| v < -70.0) {
                 em += energy(&mic[f * FRAME..f * FRAME + FRAME]);
                 eo += energy(&out[(f + d) * FRAME..(f + d) * FRAME + FRAME]);
             }
@@ -891,6 +894,123 @@ fn every_mic_lands_at_one_speech_level() {
     }
 }
 
+/// Обрывов в минуту: выход упал на 18+ дБ за 20 мс там, где голос в микрофоне стихал плавно.
+fn cuts_per_minute(voice: &[f32], out: &[f32]) -> f64 {
+    let (vi, vo) = (frame_db(voice), frame_db(out));
+    let level = |x: &[f64]| {
+        let loud: Vec<f64> = x.iter().copied().filter(|&v| v > -45.0).map(|v| 10f64.powf(v / 10.0)).collect();
+        10.0 * (loud.iter().sum::<f64>() / loud.len().max(1) as f64).log10()
+    };
+    let (li, lo) = (level(&vi), level(&vo));
+    let d = NS_DELAY_FRAMES;
+    let (mut cuts, mut f) = (0, 300);
+    let end = vi.len().min(vo.len() - d) - 2;
+    while f < end {
+        let fell = vo[f + d] - vo[f + d + 2];
+        // Эхоподавитель добавляет до кадра задержки: ищем спад голоса рядом.
+        let voice_fell = (f - 2..=f + 1).map(|q| vi[q] - vi[(q + 2).min(vi.len() - 1)]).fold(0.0, f64::max);
+        if vo[f + d] - lo > -30.0 && fell > 18.0 && voice_fell < fell - 10.0 && vi[f] - li > -45.0 {
+            cuts += 1;
+            f += 4;
+        }
+        f += 1;
+    }
+    cuts as f64 / ((end - 300) as f64 / 6000.0)
+}
+
+#[test]
+fn words_fade_out_instead_of_being_chopped() {
+    // «При обрезке шумодавом и отсечением зануляет резко» (2026-12-23): DFN3 отдаёт цифровую тишину
+    // сразу за последним узнанным кадром, хотя слово в комнате ещё стихает. Хвост — `SoftTail`.
+    let base = live_like_speech();
+    let fx = fixtures();
+    let mut r = Rng(5);
+    let noise: Vec<f32> = (0..base.len()).map(|_| r.next()).collect();
+    let run_room = |rt60: f32, wet: f32, level: f32, far: bool, tuning: VoiceTuning| {
+        let voice: Vec<f32> = base.iter().zip(convolve(&base, &room_ir(3.0, wet, rt60, 31))).map(|(a, b)| (a + b) * level).collect();
+        let echo = convolve(&fx.far, &room_ir(20.0, 0.12, 0.3, 77));
+        let mic: Vec<f32> = (0..voice.len()).map(|i| voice[i] + noise[i] * 8e-4 * level + if far { echo[i] } else { 0.0 }).collect();
+        let far_sig: Vec<f32> = if far { fx.far.clone() } else { vec![0.0; voice.len()] };
+        let mut p = VoiceProcessor::new(VoiceProcessingConfig::ALL);
+        p.set_tuning(tuning);
+        let mut out = Vec::new();
+        for (f, m) in far_sig.chunks(FRAME).zip(mic.chunks(FRAME)) {
+            p.push_render(f, 1);
+            p.process_capture(m, &mut out);
+        }
+        cuts_per_minute(&voice, &out)
+    };
+    let hold0 = VoiceTuning { gate_hold_ms: 0, ..VoiceTuning::DEFAULT };
+    for (name, rt60, wet, level, far, tuning, max) in [
+        ("комната", 0.4, 0.2, 1.0, false, VoiceTuning::DEFAULT, 2.0),
+        ("гулкая комната", 0.8, 0.3, 1.0, false, VoiceTuning::DEFAULT, 2.0),
+        ("гулкая, тихий микрофон", 0.8, 0.3, 0.2, false, VoiceTuning::DEFAULT, 2.0),
+        ("гулкая, удержание отсечения 0", 0.8, 0.3, 1.0, false, hold0, 2.0),
+        ("собеседник в колонках", 0.4, 0.2, 1.0, true, VoiceTuning::DEFAULT, 8.0),
+    ] {
+        let cuts = run_room(rt60, wet, level, far, tuning);
+        eprintln!("{name}: {cuts:.1} обрывов в минуту");
+        assert!(cuts <= max, "{name}: {cuts:.1} обрывов в минуту");
+    }
+}
+
+/// Уровень речи (дБFS, только кадры громче −45) в куске `[from, to)` секунд от начала выхода.
+fn speech_db(out: &[f32], from: f32, to: f32) -> f64 {
+    let at = |t: f32| ((t * SR as f32) as usize + NS_DELAY_FRAMES * FRAME).min(out.len());
+    let loud: Vec<f64> = out[at(from)..at(to)].chunks(FRAME).map(|c| energy(c) / FRAME as f64).filter(|&p| p > 10f64.powf(-4.5)).collect();
+    if loud.is_empty() { -120.0 } else { 10.0 * (loud.iter().sum::<f64>() / loud.len() as f64).log10() }
+}
+
+#[test]
+fn first_words_from_a_quiet_mic_are_as_loud_as_the_rest() {
+    // До 2026-12-23 усиление шло вверх 3 дБ/с, и первые полторы секунды разговора с тихого
+    // микрофона (−42…−48 дБFS, обычный для ноутбука) уходили на 6–12 дБ тише остального.
+    let base = live_like_speech();
+    let clean = 10.0 * (base.chunks(FRAME).map(|c| energy(c) / FRAME as f64).filter(|&p| p > 1e-5).sum::<f64>()
+        / base.chunks(FRAME).filter(|c| energy(c) / FRAME as f64 > 1e-5).count() as f64).log10();
+    let start = base.chunks(FRAME).position(|c| energy(c) / FRAME as f64 > 1e-4).unwrap() * FRAME;
+    let speech = &base[start..(start + SR * 20).min(base.len())];
+    let zeros = vec![0.0f32; SR + speech.len()];
+    let mut r = Rng(9);
+    let noise: Vec<f32> = (0..zeros.len()).map(|_| r.next() * 1.5e-4).collect();
+    for want in [-28.0f64, -42.0, -48.0] {
+        let g = 10f64.powf((want - clean) / 20.0) as f32;
+        let mut mic = noise.clone();
+        for (m, v) in mic[SR..].iter_mut().zip(speech) {
+            *m += v * g;
+        }
+        let out = run(AGC, &zeros, &mic);
+        let (first, rest) = (speech_db(&out, 1.5, 2.5), speech_db(&out, 8.0, 20.0));
+        eprintln!("микрофон {want}: с 0,5 до 1,5 с разговора {first:.1}, дальше {rest:.1} дБFS");
+        assert!(first > rest - 2.0, "микрофон {want}: первые слова тише остальных на {:.1} дБ", rest - first);
+    }
+}
+
+#[test]
+fn rustle_before_the_first_words_does_not_make_them_blast() {
+    // Быстрый подъём на первых словах не должен разгоняться на клавиатуре и шорохе до речи.
+    let base = live_like_speech();
+    let start = base.chunks(FRAME).position(|c| energy(c) / FRAME as f64 > 1e-4).unwrap() * FRAME;
+    let speech = &base[start..(start + SR * 15).min(base.len())];
+    let lead = SR * 4;
+    let zeros = vec![0.0f32; lead + speech.len()];
+    for (peak, gain) in [(0.0f32, 1.0f32), (0.01, 1.0), (0.05, 1.0), (0.01, 6.0), (0.05, 6.0)] {
+        let keys = keyboard(lead, peak, 5);
+        let mut r = Rng(9);
+        let mut mic: Vec<f32> = (0..zeros.len()).map(|i| r.next() * if (i / (SR / 5)) % 3 == 0 { 1.5e-3 } else { 1.5e-4 }).collect();
+        for (m, v) in mic.iter_mut().zip(&keys) {
+            *m += v;
+        }
+        for (m, v) in mic[lead..].iter_mut().zip(speech) {
+            *m = (*m + v * gain).clamp(-1.0, 1.0);
+        }
+        let out = run(AGC, &zeros, &mic);
+        let (first, rest) = (speech_db(&out, 4.0, 4.7), speech_db(&out, 10.0, 19.0));
+        eprintln!("щелчки {peak} до речи ×{gain}: первые слова {first:.1}, дальше {rest:.1} дБFS");
+        assert!(first < rest + 5.0, "первые слова громче остальных на {:.1} дБ", first - rest);
+    }
+}
+
 #[test]
 fn phrase_start_after_long_silence_is_not_eaten() {
     // Начало голоса к концу кадра выглядело щелчком, и затвор съедал первые 10 мс каждой
@@ -1024,7 +1144,7 @@ fn noise_strength_caps_how_much_noise_is_removed() {
         let (mut em, mut eo) = (0.0, 0.0);
         let d = NS_DELAY_FRAMES;
         for f in (SR / FRAME)..ce.len() - d {
-            if ce[f] < -70.0 && ce[f + 1] < -70.0 {
+            if ce[f.saturating_sub(TAIL_FRAMES)..=f + 1].iter().all(|&v| v < -70.0) {
                 em += energy(&mic[f * FRAME..f * FRAME + FRAME]);
                 eo += energy(&out[(f + d) * FRAME..(f + d) * FRAME + FRAME]);
             }
@@ -1305,48 +1425,150 @@ fn switching_from_headphones_to_speakers_brings_the_canceller_back() {
 }
 
 #[test]
-fn quiet_consonants_before_a_word_are_not_gated() {
-    // Слово после паузы, которое начинается с глухого согласного («с», «ш»): DFN3 оставляет
-    // его, но оценка SNR молчит, и затвор был закрыт до первого гласного (−44 дБФС вместо −35).
-    // Удары и клавиатуру в паузах это не возвращает — `realistic_clicks_…`, `keyboard_…`.
+fn raw_room_noise_does_not_come_back_next_to_the_voice() {
+    // Неровный фон (шорохи, дыхание) и эхо комнаты вокруг голоса. 0.2b128 возвращала из сырого
+    // микрофона кадры, вырезанные шумодавом, если рядом голос: рваные куски по 10–30 мс, у
+    // собеседников — «жужжание и микрообрывы» (2026-12-23). Мерка — всплески там, где тот же
+    // голос без шума уже стих.
     let fx = fixtures();
-    let floor = room_noise(fx.len, 0.002);
-    let all = frame_db(&fx.near);
-    let starts: Vec<usize> = (1..)
-        .map(|k| k * 330)
-        .take_while(|&f| f + 220 < all.len())
-        .map(|f| (f..f + 60).find(|&g| all[g] > -28.0 && all[g + 1] > -28.0).unwrap_or(f))
-        .collect();
-    let segs: Vec<(f32, f32)> = starts.iter().map(|&s| (s as f32 / 100.0, (s as f32 + 180.0) / 100.0)).collect();
-    let phrases = gate(&fx.near, &segs);
-    let base: Vec<f32> = phrases.iter().zip(&floor).map(|(a, b)| a + b).collect();
-    let with_hiss = |offset: i64| {
-        let mut r = Rng(5);
-        let mut mic = base.clone();
-        for &at in &starts {
-            let raw: Vec<f32> = (0..FRAME * 9).map(|_| r.next()).collect();
-            let s = bandpass(&raw, 5500.0, 0.5);
-            let g = 0.008 / (energy(&s) / s.len() as f64).sqrt() as f32;
-            let at = (at as i64 + offset) as usize * FRAME;
-            for (i, v) in s.iter().enumerate() {
-                mic[at + i] += v * g * (i.min(s.len() - 1 - i) as f32 / 240.0).min(1.0);
+    let near: Vec<f32> = fx.near.iter().map(|v| v * 0.35).collect();
+    let mut r = Rng(77);
+    let (mut lp, mut level) = (0.0f32, 1.0f32);
+    let mut noise: Vec<f32> = (0..fx.len)
+        .map(|i| {
+            let w = r.next();
+            lp += 0.25 * (w - lp);
+            if i % 3600 == 0 {
+                level = (r.next() * 1.6).exp();
             }
+            (lp + 0.3 * w) * level
+        })
+        .collect();
+    let rms = (energy(&noise) / fx.len as f64).sqrt() as f32;
+    noise.iter_mut().for_each(|v| *v *= 0.008 / rms); // −42 дБФS
+    let zeros = vec![0.0f32; fx.len];
+    let mut total = 0;
+    for (name, gain, rt60) in [("сухо", 0.0f32, 0.3f32), ("комната", 0.25, 0.5)] {
+        let voice: Vec<f32> = near.iter().zip(convolve(&near, &room_ir(2.0, gain, rt60, 31))).map(|(a, b)| a + b).collect();
+        let mic: Vec<f32> = voice.iter().zip(&noise).map(|(a, b)| a + b).collect();
+        let clean = frame_db(&run_stats(&zeros, &voice, |_, _| {}));
+        let noisy = frame_db(&run_stats(&zeros, &mic, |_, _| {}));
+        let n = clean.len().min(noisy.len());
+        let near_voice = |f: usize| clean[f.saturating_sub(30)..(f + 30).min(n)].iter().any(|&v| v > -25.0);
+        // Именно всплеск — звук вырос там, где без шума он не растёт. Затухающий хвост слова
+        // (`SoftTail`) тоже громче чистой записи, но он только спадает.
+        let grew = |x: &[f64], f: usize| x[f] - x[f - 3..f].iter().copied().fold(f64::MAX, f64::min);
+        let burst = |f: usize| near_voice(f) && clean[f] < -35.0 && noisy[f] > clean[f] + 8.0 && noisy[f] > -38.0 && grew(&noisy, f) > 6.0 && grew(&clean, f) < 3.0;
+        let bursts = (200..n).filter(|&f| burst(f) && !burst(f - 1)).count();
+        println!("рваный фон рядом с голосом, {name}: {bursts} всплесков");
+        total += bursts;
+    }
+    // 0.2b128 — 12, до неё и сейчас — ни одного.
+    assert!(total <= 1, "сырой фон прорывается рядом с голосом: {total} всплесков");
+}
+
+#[test]
+fn voice_over_loud_speakers_is_not_muted_by_the_echo_guard() {
+    // Игра из колонок примерно вровень с голосом: AEC3 вычитает из кадра больше 15 дБ, а речь
+    // остаётся. 0.2b128 принимала такой кадр за «остаток эха» и глушила вместе со словом,
+    // переключаясь по 100–130 раз в минуту.
+    let fx = fixtures();
+    let floor = room_noise(fx.len, 0.001);
+    let mut r = Rng(5);
+    let (mut lp, mut game) = (0.0f32, vec![0.0f32; fx.len]);
+    for (i, v) in game.iter_mut().enumerate() {
+        let t = i as f32 / SR as f32;
+        let chord = [[110.0f32, 164.8, 220.0], [98.0, 146.8, 196.0], [130.8, 196.0, 261.6]][(t / 2.0) as usize % 3];
+        let music: f32 = chord.iter().map(|f| (t * f * std::f32::consts::TAU).sin() + 0.4 * (2.0 * t * f * std::f32::consts::TAU).sin()).sum();
+        lp += 0.05 * (r.next() - lp);
+        let beat = (t * 2.0).fract();
+        let shot = if (t * 2.0) as usize % 3 == 0 { r.next() * (-beat * 14.0).exp() * 0.25 } else { 0.0 };
+        *v = music * 0.04 + lp * 0.6 + shot;
+    }
+    let near: Vec<f32> = fx.near.iter().map(|v| v * 0.35).collect();
+    let speech = frame_db(&near);
+    let mut sorted = speech.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let loud = sorted[sorted.len() * 95 / 100];
+    for enr in [-4.0f64, 2.0] {
+        for (name, far) in [("игра", &game), ("собеседник", &fx.far)] {
+            let mut echo = convolve(far, &room_ir(25.0, 0.5, 0.3, 9));
+            scale_to(&mut echo, energy(&near) * 10f64.powf(enr / 10.0));
+            let mic: Vec<f32> = (0..fx.len).map(|i| near[i] + echo[i] + floor[i]).collect();
+            let mut p = VoiceProcessor::new(VoiceProcessingConfig::ALL);
+            let mut out = Vec::new();
+            let (mut muted, mut total, mut toggles, mut before, mut was) = (0u32, 0u32, 0u32, 0u64, false);
+            for (k, (f, m)) in far.chunks_exact(FRAME).zip(mic.chunks_exact(FRAME)).enumerate() {
+                let ts = 1_000_000_000 + k as i64 * 10_000_000;
+                p.push_render_at(f, 1, ts);
+                p.process_capture_at(m, ts, &mut out);
+                let caught = p.stats().echo_residual_frames;
+                let now = caught > before;
+                before = caught;
+                // Кадр AEC3 выходит на кадр позже входа.
+                if k > 300 && speech[k - 1] > loud - 25.0 {
+                    total += 1;
+                    muted += now as u32;
+                    toggles += (now != was) as u32;
+                }
+                was = now;
+            }
+            let share = 100.0 * muted as f64 / total as f64;
+            let per_min = toggles as f64 * 6000.0 / total as f64;
+            println!("{name}, эхо {enr:+} дБ к голосу: заглушено {share:.1} % речи, {per_min:.0} переключений в минуту");
+            assert!(share <= 15.0 && per_min <= 40.0, "{name} {enr:+} дБ: заглушено {share:.1} % речи, {per_min:.0} переключений в минуту");
         }
-        let out = run_stats(&vec![0.0; fx.len], &mic, |_, _| {});
-        // Уровень последних 50 мс согласного, медиана по фразам.
-        let mut v: Vec<f64> = starts
-            .iter()
-            .map(|&s| {
-                let a = ((s as i64 + offset) as usize + 4 + NS_DELAY_FRAMES + 1) * FRAME;
-                10.0 * (energy(&out[a..a + FRAME * 4]) / (FRAME * 4) as f64).max(1e-12).log10()
-            })
-            .collect();
-        v.sort_by(|a, b| a.total_cmp(b));
-        v[v.len() / 2]
-    };
-    let level = with_hiss(-9);
-    println!("{} фраз: согласный перед словом {level:.1} дБФС", starts.len());
-    assert!(starts.len() >= 3 && level >= -39.0, "согласный перед словом приглушён: {level:.1} дБФС");
+    }
+}
+
+/// Как `run_render_reference` в Windows: пакеты вывода по 10 мс приходят на `LAG_MS` позже меток,
+/// в тишине их нет вовсе, пустую очередь поток видит сразу. → (выход, худшее отставание, мс).
+fn run_loopback(far: &[f32], mic: &[f32], playing: &dyn Fn(usize) -> bool, idle_aware: bool) -> (Vec<f32>, f64) {
+    const LAG_MS: i64 = 20;
+    let base = 1_000_000_000i64;
+    let mut p = VoiceProcessor::new(VoiceProcessingConfig::ALL);
+    let mut idle = RenderIdle::default();
+    let (mut out, mut worst) = (Vec::with_capacity(mic.len()), 0usize);
+    for k in 0..mic.len() / FRAME {
+        // Кадр микрофона k снят целиком в момент (k+1)*10 мс.
+        let now = base + (k as i64 + 1) * 10_000_000;
+        let packet = k as i64 - LAG_MS / 10;
+        if packet >= 0 && playing(packet as usize) {
+            let at = packet as usize * FRAME;
+            let ts = base + packet * 10_000_000;
+            idle.packet(ts + 10_000_000, now);
+            p.push_render_at(&far[at..at + FRAME], 1, ts);
+        } else if let (true, Some(until)) = (idle_aware, idle.empty(now)) {
+            p.render_quiet_until(until);
+        }
+        p.process_capture_at(&mic[k * FRAME..(k + 1) * FRAME], base + k as i64 * 10_000_000, &mut out);
+        if k > 100 {
+            worst = worst.max((k + 1) * FRAME - out.len());
+        }
+    }
+    out.resize(mic.len(), 0.0);
+    (out, worst as f64 * 1000.0 / SR as f64)
+}
+
+#[test]
+fn pauses_in_the_output_do_not_stall_the_mic() {
+    // Звук из колонок то есть, то нет: на каждой паузе микрофон ждал опорный 120 мс и потом
+    // отдавал накопленное пачкой — у собеседника дыра и рывок.
+    let fx = fixtures();
+    // Играет 700 мс, молчит 500 мс.
+    let playing = |f: usize| f % 120 < 70;
+    let far: Vec<f32> = fx.far.iter().enumerate().map(|(i, &v)| if playing(i / FRAME) { v } else { 0.0 }).collect();
+    let echo = convolve(&far, &room_ir(20.0, 0.5, 0.25, 3));
+    let mic: Vec<f32> = echo.iter().zip(&fx.floor).map(|(a, b)| a + b).collect();
+    let (out_blind, blind) = run_loopback(&far, &mic, &playing, false);
+    let (med_blind, min_blind) = erle(&mic, &out_blind, &echo, 3.0);
+    let (out, aware) = run_loopback(&far, &mic, &playing, true);
+    let (med, min) = erle(&mic, &out, &echo, 3.0);
+    println!("паузы вывода: микрофон отстаёт до {blind:.0} мс вслепую, {aware:.0} мс — зная о тишине; ERLE {med:.1}/{min:.1} дБ (вслепую {med_blind:.1}/{min_blind:.1})");
+    assert!(blind >= 110.0, "стенд больше не воспроизводит ожидание: {blind:.0} мс");
+    assert!(aware <= 60.0, "на паузе вывода микрофон ждёт {aware:.0} мс");
+    // Нули вместо ещё не пришедшего опорного впустили бы эхо: знание о тишине не должно стоить ничего.
+    assert!(med >= med_blind - 1.0 && min >= min_blind - 1.0, "эхо после пауз: {med:.1}/{min:.1} дБ против {med_blind:.1}/{min_blind:.1}");
 }
 
 /// Дробный сдвиг: `x` в момент `i * ratio` (окно sinc на 32 отсчёта).

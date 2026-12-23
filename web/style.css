@@ -7568,23 +7568,6 @@ html body[data-design-mode] #viewChat .image-caption-media > .discord-media-shel
     margin: 8px 10px;
 }
 
-/* Скелетон ленты повторяет настоящие пузыри: их радиус (--r-msg, на телефоне
-   --m-bubble-r ниже), однострочную высоту и шаг между строками. Раньше это были
-   прямоугольники 38px с радиусом 8px и отступом 10px — рядом с пузырями
-   читались чужеродными плашками. */
-.sk-bubble {
-    height: 36px;
-    margin: 6px 0;
-    border-radius: var(--r-msg, 16px);
-}
-
-.sk-w1 { width: 34%; }
-.sk-w2 { width: 52%; }
-.sk-w3 { width: 66%; }
-.sk-self { margin-left: auto; }
-/* «Все сообщения с одной стороны»: свои стоят слева — и скелетон тоже. */
-body[data-msg-side="one"] .sk-self { margin-left: 0; }
-
 .auth-overlay {
     position: fixed;
     inset: 0;
@@ -15349,6 +15332,13 @@ body[data-design-mode="focus"] .auth-network.is-open .auth-input {
    экрана, как у grid с растянутыми строками), под ними одна главная кнопка. */
 .empty-state {
     align-content: center;
+}
+
+/* Открытый чат без сообщений: надпись внизу, над полем ввода — там же появится первое сообщение. */
+.empty-state.is-chat {
+    align-content: end;
+    padding-bottom: 12px;
+    box-sizing: border-box;
 }
 
 .empty-actions {
@@ -23635,6 +23625,9 @@ body[data-design-mode="focus"] .voice-btn .call-ctrl-icon,
 #viewChat .msgs {
     display: flex;
     flex-direction: column;
+    /* Растягиваемая строка сетки. Скрытая панель звонка (display: none) выпадает из потока, и лента
+       вставала на её строку, по высоте содержимого: короткая и пустая висели под шапкой. */
+    grid-row: 3;
 }
 #viewChat .msgs > :first-child {
     margin-top: auto;
@@ -24106,9 +24099,6 @@ body .tb-brand.is-update { color: var(--accent-fg); font-weight: 800; }
     html body[data-design-mode] #viewChat .bubble {
         border-radius: var(--m-bubble-r);
         padding: 7px 12px 7px;
-    }
-    html body[data-design-mode] #viewChat .sk-bubble {
-        border-radius: var(--m-bubble-r);
     }
     /* Стык с соседним пузырём — малый радиус; последний пузырь группы (end/single)
        снизу слева круглый: раньше там был «хвостик» 6 px, и угол то скруглялся, то нет. */

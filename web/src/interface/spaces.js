@@ -436,7 +436,7 @@ ZaliMixin(ZaliInterface, class {
     spaceEmptyText(server) {
         if (this.activeSpaceThread()) return ['Комментариев пока нет', 'Напишите первый'];
         if (this.activeSpaceDiscussion()) return ['Пока тихо', 'Напишите первым'];
-        if (server.space.kind === 'group') return ['Нет сообщений', 'Начните разговор'];
+        if (server.space.kind === 'group') return ['Сообщений пока нет', 'Вы можете быть первым'];
         return ['Постов пока нет', server.canManage ? 'Опубликуйте первый' : 'Здесь появятся посты канала'];
     }
 

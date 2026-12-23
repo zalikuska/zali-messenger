@@ -509,11 +509,12 @@ ZaliMixin(ZaliInterface, class {
 
     // Плавный мьют/размут (2026-12-14). Нативный микрофон (Mac, Windows: `__zaliFade` ставит
     // native_media.js) не обрывается и не включается рывком: мьют — затухание за
-    // VOICE_MUTE_FADE_MS, и только потом дорожка выключается; размут — дорожка включается с
-    // нулевым усилением и за VOICE_UNMUTE_FADE_MS выходит на полную. Размут посреди
+    // VOICE_MUTE_FADE_MS (40 мс до 2026-12-23 слышались обрывом), и только потом дорожка
+    // выключается; размут — дорожка включается с нулевым усилением и за VOICE_UNMUTE_FADE_MS
+    // выходит на полную. Размут посреди
     // затухания продолжает с текущего уровня. У дорожки движка (браузер, Android) усиления
     // нет — там по-прежнему сразу.
-    static get VOICE_MUTE_FADE_MS() { return 40; }
+    static get VOICE_MUTE_FADE_MS() { return 120; }
     static get VOICE_UNMUTE_FADE_MS() { return 80; }
 
     fadeVoiceMicTrack(track, on) {
@@ -682,7 +683,10 @@ ZaliMixin(ZaliInterface, class {
     applyVoiceDeafenState() {
         const deafened = !!this.voice.deafened;
         for (const audio of this.voice.remoteAudios.values()) {
-            try { audio.muted = deafened; } catch (e) {}
+            try {
+                if (deafened) this.fadeOutMedia(audio);
+                else { this.stopMediaFade(audio); audio.muted = false; }
+            } catch (e) {}
         }
         // Усиленный путь (prefs.js, applyRemoteBoost) идёт мимо элемента — глушим и его.
         for (const peer of this.voice.remoteAudios.keys()) this.applyRemoteBoost(peer);

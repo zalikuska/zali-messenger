@@ -25,6 +25,26 @@ ZaliMixin(ZaliInterface, class {
         });
     }
 
+    isAndroidDevice() {
+        return /Android/i.test(navigator.userAgent || '');
+    }
+
+    isPhoneDevice() {
+        return !!(navigator.userAgentData?.mobile) || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
+    }
+
+    // Общая громкость голосов после компрессора. +3 дБ — чтобы выравнивание никого не убавило:
+    // раньше тихие микрофоны звучали громче громких (applyRemoteBoost), теперь все на −21 LUFS.
+    // Телефон — +10 дБ («звук на телефоне мега тихий», 2026-12-23): это −14 LUFS, как музыка и
+    // видео рядом, а запаса громкости у маленького динамика нет. Выше нельзя: с +12 дБ растут
+    // искажения (−44,6 дБ против −53,8), пики держат оба лимитера.
+    static get VOICE_BOOST() { return 10 ** (3 / 20); }
+    static get VOICE_PHONE_BOOST() { return 10 ** (10 / 20); }
+
+    voiceDeviceBoost() {
+        return this.isPhoneDevice() ? ZaliInterface.VOICE_PHONE_BOOST : ZaliInterface.VOICE_BOOST;
+    }
+
     // Общий выход всех голосов: лимитер на сумму. Один на контекст.
     voiceMixBus(ctx) {
         const known = this._voiceMixBus;
@@ -126,6 +146,10 @@ ZaliMixin(ZaliInterface, class {
             HOLD_MS: 700,
             DOWN_MS: 60,
             UP_MS: 450,
+            // Громкость <video> меняется ступенью на границе буфера: шаг заметно больше
+            // полудецибела слышен треском, причём ровно на первом слоге говорящего.
+            STEP_MS: 10,
+            MAX_STEP: 10 ** (-0.5 / 20),
             // Уровень речи (computeVoiceLevel, 0…1), с которого человек «говорит».
             LEVEL: 0.08,
         });
@@ -156,9 +180,8 @@ ZaliMixin(ZaliInterface, class {
         const target = now < duck.until ? D.FACTOR : 1;
         if (this._screenDuckTimer || Math.abs(duck.gain - target) < 0.005) return;
         if (![...(this.voice.remoteScreens?.keys() || [])].some(peer => this.remoteScreenHasAudio(peer))) return;
-        // Громкость <video> меняется ступенью, поэтому шаги мелкие.
         duck.at = now;
-        this._screenDuckTimer = setInterval(() => this.stepScreenDuck(), 20);
+        this._screenDuckTimer = setInterval(() => this.stepScreenDuck(), D.STEP_MS);
     }
 
     stepScreenDuck() {
@@ -170,7 +193,8 @@ ZaliMixin(ZaliInterface, class {
         const target = now < duck.until ? D.FACTOR : 1;
         const dt = Math.min(1000, now - duck.at);
         duck.at = now;
-        duck.gain += (target - duck.gain) * (1 - Math.exp(-dt / (target < duck.gain ? D.DOWN_MS : D.UP_MS)));
+        const next = duck.gain + (target - duck.gain) * (1 - Math.exp(-dt / (target < duck.gain ? D.DOWN_MS : D.UP_MS)));
+        duck.gain = Math.min(duck.gain / D.MAX_STEP, Math.max(duck.gain * D.MAX_STEP, next));
         if (Math.abs(duck.gain - target) < 0.005) {
             duck.gain = target;
             // Внизу стоим до конца фразы, наверху — до следующей: updateScreenDuck заведёт снова.
