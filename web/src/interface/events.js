@@ -1479,6 +1479,10 @@ ZaliMixin(ZaliInterface, class {
             this.setVoiceFxValue('gateEnabled', event.target.checked);
             this.renderVoiceFxSettings();
         });
+        document.getElementById('inputVoiceFxFocus')?.addEventListener('change', event => {
+            this.setVoiceFxValue('voiceFocus', event.target.checked);
+            this.renderVoiceFxSettings();
+        });
         document.getElementById('voiceFxResetBtn')?.addEventListener('click', () => this.resetVoiceFx());
         document.getElementById('voiceSelfListenBtn')?.addEventListener('click', () => {
             if (this._selfListen || this._selfListenStarting) this.stopSelfListen();

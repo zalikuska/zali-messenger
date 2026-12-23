@@ -6655,7 +6655,7 @@ dependencies = [
 
 [[package]]
 name = "zali_messenger_win"
-version = "0.2.130"
+version = "0.2.131"
 dependencies = [
  "base64 0.22.1",
  "block",

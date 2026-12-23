@@ -662,7 +662,7 @@ ZaliMixin(ZaliInterface, class {
             this.voiceDiag?.('mic-processing-native', {
                 stream,
                 ...pick(['device', 'reference', 'reference_status', 'aec', 'ns', 'agc', 'erle_db', 'delay_ms', 'speech_ratio',
-                    'input_dbfs', 'output_dbfs', 'ns_attenuation_db', 'ns_input_gain_db', 'gate_closed_ratio', 'gate_depth_db', 'raw_peak_dbfs']),
+                    'input_dbfs', 'output_dbfs', 'ns_attenuation_db', 'ns_input_gain_db', 'gate_closed_ratio', 'gate_depth_db', 'raw_peak_dbfs', 'voice_dbfs', 'background_cut_dbfs', 'background_frames', 'burst_frames']),
             }, 'INFO', { everyMs: 60000 });
             this.voiceDiag?.('mic-processing-native-2', {
                 stream,

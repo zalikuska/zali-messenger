@@ -4,7 +4,7 @@ import CoreBridge
 
 /// Тонкая настройка обработки (core `VoiceTuning`); значения по умолчанию — стендовые.
 /// Страница шлёт её в `options.tuning` (`start` и `set_processing`): `nsStrength`, `gateEnabled`,
-/// `gateSensitivity`, `gateHoldMs`, `gateDepthDb`, `agcTargetDbfs`, `voiceCompression` — отсутствующее поле остаётся прежним.
+/// `gateSensitivity`, `gateHoldMs`, `gateDepthDb`, `agcTargetDbfs`, `voiceCompression`, `voiceFocus` — отсутствующее поле остаётся прежним.
 struct VoiceTuning: Equatable {
     var nsStrength: UInt32 = 100
     var gateEnabled = true
@@ -13,6 +13,7 @@ struct VoiceTuning: Equatable {
     var gateDepthDb: UInt32 = 40
     var agcTargetDbfs: Int32 = -18
     var voiceCompression: UInt32 = 100
+    var voiceFocus = true
 
     func applying(_ options: Any?) -> VoiceTuning {
         guard let obj = options as? [String: Any] else { return self }
@@ -25,6 +26,7 @@ struct VoiceTuning: Equatable {
         if let v = number("gateDepthDb") { t.gateDepthDb = UInt32(max(0, min(60, v.rounded()))) }
         if let v = number("agcTargetDbfs") { t.agcTargetDbfs = Int32(max(-36, min(-12, v.rounded()))) }
         if let v = number("voiceCompression") { t.voiceCompression = UInt32(max(0, min(100, v.rounded()))) }
+        if let v = obj["voiceFocus"] as? Bool { t.voiceFocus = v }
         return t
     }
 }
@@ -47,7 +49,7 @@ final class ApmHandle {
     }
 
     func setTuning(_ t: VoiceTuning) {
-        if let ptr { zali_apm_set_tuning(ptr, t.nsStrength, t.gateEnabled, t.gateSensitivity, t.gateHoldMs, t.gateDepthDb, t.agcTargetDbfs, t.voiceCompression) }
+        if let ptr { zali_apm_set_tuning(ptr, t.nsStrength, t.gateEnabled, t.gateSensitivity, t.gateHoldMs, t.gateDepthDb, t.agcTargetDbfs, t.voiceCompression, t.voiceFocus) }
     }
 
     deinit {

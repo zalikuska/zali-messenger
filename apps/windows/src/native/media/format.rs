@@ -331,7 +331,7 @@ impl Processing {
 /// Тонкая настройка обработки микрофона (зеркало core `VoiceTuning`, но без зависимости от
 /// фичи `apm`: разбор страницы тестируется везде). Страница шлёт её в `options.tuning`
 /// (`start` и `set_processing`): `nsStrength`, `gateEnabled`, `gateSensitivity`, `gateHoldMs`,
-/// `gateDepthDb`, `agcTargetDbfs`, `voiceCompression`; отсутствующее поле остаётся прежним. Диапазоны — как в core.
+/// `gateDepthDb`, `agcTargetDbfs`, `voiceCompression`, `voiceFocus`; отсутствующее поле остаётся прежним. Диапазоны — как в core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tuning {
     pub ns_strength: u8,
@@ -341,10 +341,11 @@ pub struct Tuning {
     pub gate_depth_db: u8,
     pub agc_target_dbfs: i8,
     pub compression: u8,
+    pub voice_focus: bool,
 }
 
 impl Tuning {
-    pub const DEFAULT: Self = Self { ns_strength: 100, gate_enabled: true, gate_sensitivity: 50, gate_hold_ms: 300, gate_depth_db: 40, agc_target_dbfs: -18, compression: 100 };
+    pub const DEFAULT: Self = Self { ns_strength: 100, gate_enabled: true, gate_sensitivity: 50, gate_hold_ms: 300, gate_depth_db: 40, agc_target_dbfs: -18, compression: 100, voice_focus: true };
 
     pub fn from_options(options: &serde_json::Value, fallback: Self) -> Self {
         let Some(obj) = options.get("tuning").filter(|v| v.is_object()) else { return fallback };
@@ -370,6 +371,9 @@ impl Tuning {
         }
         if let Some(v) = num("voiceCompression") {
             t.compression = v.clamp(0.0, 100.0) as u8;
+        }
+        if let Some(v) = obj.get("voiceFocus").and_then(serde_json::Value::as_bool) {
+            t.voice_focus = v;
         }
         t
     }
@@ -677,7 +681,8 @@ mod tests {
         {
             let d = Tuning::DEFAULT;
             assert_eq!(Tuning::from_options(&serde_json::json!({}), d), d);
-            let t = Tuning::from_options(&serde_json::json!({"tuning": {"nsStrength": 40.4, "gateEnabled": false, "gateHoldMs": 99999, "agcTargetDbfs": -5, "gateDepthDb": "x"}}), d);
+            let t = Tuning::from_options(&serde_json::json!({"tuning": {"nsStrength": 40.4, "gateEnabled": false, "voiceFocus": false, "gateHoldMs": 99999, "agcTargetDbfs": -5, "gateDepthDb": "x"}}), d);
+            assert!(d.voice_focus && !t.voice_focus);
             assert_eq!((t.ns_strength, t.gate_enabled, t.gate_hold_ms, t.agc_target_dbfs, t.gate_depth_db), (40, false, 2000, -12, d.gate_depth_db));
         }
         assert_eq!(Processing::from_start_options(&serde_json::json!({"processing": false}), all), off);

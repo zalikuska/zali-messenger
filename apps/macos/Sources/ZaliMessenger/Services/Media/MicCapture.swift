@@ -306,7 +306,7 @@ final class MicCapture {
     func setTuning(_ tuning: VoiceTuning) {
         processingQueue.async { [self] in
             apm.setTuning(tuning)
-            mediaLog("mic: tuning stream=\(stream) ns=\(tuning.nsStrength)% gate=\(tuning.gateEnabled) sens=\(tuning.gateSensitivity) hold=\(tuning.gateHoldMs) depth=\(tuning.gateDepthDb) agc=\(tuning.agcTargetDbfs) comp=\(tuning.voiceCompression)")
+            mediaLog("mic: tuning stream=\(stream) ns=\(tuning.nsStrength)% gate=\(tuning.gateEnabled) sens=\(tuning.gateSensitivity) hold=\(tuning.gateHoldMs) depth=\(tuning.gateDepthDb) agc=\(tuning.agcTargetDbfs) comp=\(tuning.voiceCompression) focus=\(tuning.voiceFocus)")
         }
     }
 

@@ -54,6 +54,7 @@ fn to_tuning(t: Tuning) -> VoiceTuning {
         gate_depth_db: t.gate_depth_db,
         agc_target_dbfs: t.agc_target_dbfs,
         compression: t.compression,
+        voice_focus: t.voice_focus,
     }
 }
 

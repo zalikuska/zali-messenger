@@ -11,8 +11,8 @@
 //!
 //! ```text
 //!  опорный сигнал (что играет) ──→ ┐
-//!  микрофон → [вычитание эха] → [ФВЧ + AEC3 (sonora)] → [DeepFilterNet3] → [AGC2 адаптивный (sonora)] → [затвор по SNR]
-//!          → [уровень речи] → [разборчивость + компрессор + ограничитель] → выход
+//!  микрофон → [вычитание эха] → [ФВЧ + AEC3 (sonora)] → [DeepFilterNet3] → [чей голос]
+//!          → [AGC2 адаптивный (sonora)] → [затвор по SNR] → [уровень речи] → [разборчивость + компрессор + ограничитель] → выход
 //! ```
 //!
 //! * Вычитание эха (`EchoFilter`) — свой адаптивный фильтр: убирает звук колонок, не трогая
@@ -28,6 +28,8 @@
 //!   шум — на 29–36 дБ. Цена — задержка 30 мс вместо 10 и 5 МБ весов; по времени
 //!   ~65 мкс на кадр на M-серии (как RNNoise). Каждый кадр обрабатывается целиком — без
 //!   пропусков по SNR, на которых голос звучал «компьютерно» (`new_denoiser`).
+//! * Чей голос (`VoiceFocus`) — телевизор и разговор в глубине комнаты для шумодава тоже речь;
+//!   глушатся, когда доказано, что голосов два. Здесь же короткие тихие звуки (кряхтение).
 //! * AGC2 стоит после шумодава, отдельным экземпляром: иначе он поднимал бы шум до того,
 //!   как его уберёт шумодав.
 //! * Затвор (`SpeechGate`) — после всего: глушит паузы между фразами до −40 дБ по оценке
@@ -71,12 +73,14 @@ mod echo_guard;
 mod echo_probe;
 mod reference;
 mod soft_tail;
+mod voice_focus;
 use echo_filter::EchoFilter;
 use echo_guard::EchoGuard;
 use echo_probe::EchoProbe;
 pub use reference::RenderIdle;
 use reference::{Ready, Reference};
 use soft_tail::SoftTail;
+use voice_focus::{Heard, VoiceFocus};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const FRAME: usize = 480;
@@ -118,6 +122,8 @@ pub struct VoiceTuning {
     /// (ровно и разборчиво на фоне игры), 0 — без сжатия и подъёма, только ограничитель пиков
     /// (живее и выразительнее).
     pub compression: u8,
+    /// Только голос у микрофона (`VoiceFocus`): телевизор и разговор в глубине комнаты глушатся.
+    pub voice_focus: bool,
 }
 
 impl VoiceTuning {
@@ -129,6 +135,7 @@ impl VoiceTuning {
         gate_depth_db: 40,
         agc_target_dbfs: -18,
         compression: 100,
+        voice_focus: true,
     };
 
     /// Приводит значения к допустимым диапазонам (значения приходят со страницы).
@@ -141,6 +148,7 @@ impl VoiceTuning {
             gate_depth_db: self.gate_depth_db.min(60),
             agc_target_dbfs: self.agc_target_dbfs.clamp(-36, -12),
             compression: self.compression.min(100),
+            voice_focus: self.voice_focus,
         }
     }
 
@@ -227,6 +235,13 @@ pub struct VoiceProcessingStats {
     pub echo_residual_frames: u64,
     /// Кадров, где обрыв шумодава закрыт затухающим хвостом (`SoftTail`).
     pub tail_frames: u64,
+    /// `VoiceFocus`: выученная громкость своего голоса и порог, ниже которого голос считается фоном
+    /// (телевизор, разговор в комнате), дБFS. None — ещё не выучена / фона нет.
+    pub voice_dbfs: Option<f64>,
+    pub background_cut_dbfs: Option<f64>,
+    /// Кадров с начала потока, приглушённых как чужой голос и как короткий звук (кряхтение).
+    pub background_frames: u64,
+    pub burst_frames: u64,
     /// Поправка, на которую микрофон отстаёт от меток (мс): опорный подаётся в AEC раньше.
     pub ref_bias_ms: f64,
 }
@@ -342,6 +357,7 @@ pub struct VoiceProcessor {
     filter: EchoFilter,
     guard: EchoGuard,
     tail: SoftTail,
+    focus: VoiceFocus,
 }
 
 /// Микрофон мимо AEC3, когда эха нет (`EchoProbe::clear`). Сам AEC3 при этом продолжает
@@ -636,6 +652,7 @@ impl VoiceProcessor {
             filter: EchoFilter::new(),
             guard: EchoGuard::new(),
             tail: SoftTail::new(),
+            focus: VoiceFocus::new(),
         }
     }
 
@@ -655,6 +672,7 @@ impl VoiceProcessor {
         }
         self.tuning = tuning;
         self.gate.apply_tuning(&tuning);
+        self.focus.set_enabled(tuning.voice_focus);
         self.output_level.target_db = tuning.agc_target_dbfs as f32;
         self.dynamics.target_db = tuning.agc_target_dbfs as f32;
         self.dynamics.set_strength(tuning.compression);
@@ -688,6 +706,8 @@ impl VoiceProcessor {
             self.input_level = InputLevel::new();
             self.gate = SpeechGate::new();
             self.tail = SoftTail::new();
+            self.focus = VoiceFocus::new();
+            self.focus.set_enabled(self.tuning.voice_focus);
             self.output_level = OutputLevel::new();
             self.gate.apply_tuning(&self.tuning);
             self.output_level.target_db = self.tuning.agc_target_dbfs as f32;
@@ -891,7 +911,7 @@ impl VoiceProcessor {
                 self.highpass.process(&mut self.scratch_a);
             }
             let stat = FrameStat::of(&self.scratch_a);
-            let gain = if echo_only { self.input_level.hold() } else { self.input_level.next(stat.db, self.far_hold == 0) };
+            let gain = if echo_only || self.focus.is_background(stat.db) { self.input_level.hold() } else { self.input_level.next(stat.db, self.far_hold == 0) };
             let mic_db = if self.config.echo_cancellation { FrameStat::of(&self.direct.delay[..FRAME]).db } else { stat.db };
             let entry = InFlight { stat, mic_db, power: Levels::power(&self.scratch_a), gain, lsnr: 0.0 };
             apply_ramp(&mut self.scratch_a, entry.gain, false);
@@ -916,6 +936,12 @@ impl VoiceProcessor {
             self.gate.keep = denoiser_kept(&out, self.inflight.front(), self.gate.in_floor_db, denoised_db);
             // После всех оценок: хвост не держит затвор открытым и не портит замеры шумодава.
             self.tail.process(out.lsnr >= SpeechGate::OPEN_LSNR || self.gate.keep, out.mic_db, &mut self.scratch_a);
+            let mut ahead = [FrameStat::SILENT; NS_DELAY_FRAMES];
+            for (a, f) in ahead.iter_mut().zip(&self.inflight) {
+                *a = f.stat;
+            }
+            let heard = Heard { db: denoised_db, removed_db: out.stat.db - denoised_db, lsnr: out.lsnr, raw_db: out.stat.db, far: self.far_hold > 0, ahead: &ahead };
+            self.gate.mine = self.focus.process(heard, &mut self.scratch_a);
             denoised = Some((out.stat, next, lsnr, denoised_db, noise));
         }
         if self.config.auto_gain {
@@ -997,6 +1023,10 @@ impl VoiceProcessor {
             echo_z: self.echo.z as f64,
             echo_residual_frames: self.guard.caught,
             tail_frames: self.tail.filled,
+            voice_dbfs: self.focus.voice_db.map(f64::from),
+            background_cut_dbfs: self.focus.background_db().map(f64::from),
+            background_frames: self.focus.background_frames,
+            burst_frames: self.focus.burst_frames,
             ref_bias_ms: self.align.reference.as_ref().map_or(0.0, |r| r.bias_ns as f64 / 1e6),
         }
     }
@@ -1026,6 +1056,8 @@ struct SpeechGate {
     release_db: f32,
     /// Этот кадр — голос по другому признаку (`denoiser_kept`): открыть, даже если оценка SNR молчит.
     keep: bool,
+    /// Голос свой, а не из глубины комнаты (`VoiceFocus`): чужой затвор не открывает.
+    mine: bool,
     gain_db: f32,
     /// В последнем кадре была речь (по оценке SNR, без удержания).
     speech: bool,
@@ -1103,6 +1135,7 @@ impl SpeechGate {
         Self {
             release_db: 0.0,
             keep: false,
+            mine: true,
             gain_db: 0.0,
             speech: false,
             hangover: Self::HANGOVER,
@@ -1161,7 +1194,7 @@ impl SpeechGate {
         }
         self.in_history.push_back(cur.db);
         self.in_floor_db = Self::percentile(&self.in_history);
-        let speech = lsnr.min(self.prev_lsnr) >= self.open_lsnr || lsnr >= Self::OPEN_LSNR_SURE.max(self.open_lsnr);
+        let speech = self.mine && (lsnr.min(self.prev_lsnr) >= self.open_lsnr || lsnr >= Self::OPEN_LSNR_SURE.max(self.open_lsnr));
         self.prev_lsnr = lsnr;
         self.speech = speech;
         // Начало голоса: уровень над шумом и держится в следующем кадре (не тише чем на
@@ -1178,7 +1211,7 @@ impl SpeechGate {
         // Без этого правила затвор съедал первые 10 мс каждой фразы после паузы — начальные
         // согласные (стенд 2026-11-26: первый кадр фразы −30 дБ). Щелчок за кадр затухает.
         let voice_onset = !speech && lsnr >= self.open_lsnr && next.db >= cur.db && over_input;
-        let onset = onset || voice_onset || self.keep;
+        let onset = self.mine && (onset || voice_onset || self.keep);
         let open = if speech {
             self.hangover = self.hangover_frames;
             self.provisional = 0;
@@ -1503,6 +1536,7 @@ pub unsafe extern "C" fn zali_apm_set_tuning(
     gate_depth_db: u32,
     agc_target_dbfs: i32,
     compression: u32,
+    voice_focus: bool,
 ) {
     if apm.is_null() {
         return;
@@ -1515,6 +1549,7 @@ pub unsafe extern "C" fn zali_apm_set_tuning(
         gate_depth_db: gate_depth_db.min(60) as u8,
         agc_target_dbfs: agc_target_dbfs.clamp(-36, -12) as i8,
         compression: compression.min(100) as u8,
+        voice_focus,
     };
     if let Ok(mut inner) = (*apm).inner.lock() {
         inner.set_tuning(tuning);

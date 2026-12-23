@@ -1087,7 +1087,7 @@ fn default_tuning_is_a_no_op() {
     let (mic, _, _) = clicks_between_phrases();
     assert_eq!(run(AGC, &vec![0.0; mic.len()], &mic), run_tuned(AGC, VoiceTuning::DEFAULT, &mic));
     // И значения вне диапазона обрезаются, а не ломают обработку.
-    let wild = VoiceTuning { ns_strength: 255, gate_enabled: true, gate_sensitivity: 255, gate_hold_ms: 60_000, gate_depth_db: 255, agc_target_dbfs: 100, compression: 255 };
+    let wild = VoiceTuning { ns_strength: 255, gate_enabled: true, gate_sensitivity: 255, gate_hold_ms: 60_000, gate_depth_db: 255, agc_target_dbfs: 100, compression: 255, voice_focus: true };
     let out = run_tuned(AGC, wild, &mic);
     assert!(out.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
 }
@@ -1181,13 +1181,13 @@ fn agc_target_moves_the_speech_level() {
 fn ffi_set_tuning_matches_the_rust_api() {
     use zali_messenger_core::audio_processing::*;
     let (mic, _, _) = clicks_between_phrases();
-    let tuning = VoiceTuning { ns_strength: 60, gate_enabled: false, gate_sensitivity: 70, gate_hold_ms: 500, gate_depth_db: 20, agc_target_dbfs: -20, compression: 40 };
+    let tuning = VoiceTuning { ns_strength: 60, gate_enabled: false, gate_sensitivity: 70, gate_hold_ms: 500, gate_depth_db: 20, agc_target_dbfs: -20, compression: 40, voice_focus: false };
     let expected = run_tuned(AGC, tuning, &mic);
     let apm = zali_apm_new(false, true, true);
     let mut got = Vec::new();
     let mut buf = vec![0.0f32; 4096];
     unsafe {
-        zali_apm_set_tuning(apm, 60, false, 70, 500, 20, -20, 40);
+        zali_apm_set_tuning(apm, 60, false, 70, 500, 20, -20, 40, false);
         for chunk in mic.chunks(FRAME) {
             let k = zali_apm_process_capture(apm, chunk.as_ptr(), chunk.len(), buf.as_mut_ptr(), buf.len());
             got.extend_from_slice(&buf[..k]);
@@ -1726,4 +1726,137 @@ fn speech_over_loud_music_is_kept_and_the_music_is_not_sent_back() {
     println!("под музыку: эхо слышно {heard:.1} % кадров, вдвоём пропало речи {lost:.1} %");
     assert!(heard < 1.0, "собеседник слышит себя в {heard:.1} % кадров");
     assert!(lost < 20.0, "когда говорят оба, пропадает {lost:.1} % речи");
+}
+
+// ── чужой голос на фоне и короткие звуки (VoiceFocus) ───────────────────────
+
+const FOCUS_OFF: VoiceTuning = VoiceTuning { voice_focus: false, ..VoiceTuning::DEFAULT };
+
+/// Запись по кругу, `secs` секунд.
+fn looped(x: &[f32], secs: usize) -> Vec<f32> {
+    x.iter().copied().cycle().take(secs * SR).collect()
+}
+
+/// Человек у микрофона (−28 дБFS) говорит по 6 с через 4 с; за спиной без остановки говорит
+/// диктор в телевизоре, на `under` дБ тише.
+fn talk_under_tv(secs: usize, under: f64) -> (Vec<f32>, Vec<f32>, impl Fn(f32) -> bool) {
+    let talks = |t: f32| t % 10.0 < 6.0;
+    let voice: Vec<f32> = looped(&live_like_speech(), secs).iter().enumerate().map(|(i, v)| if talks(i as f32 / SR as f32) { *v } else { 0.0 }).collect();
+    let mut tv = convolve(&looped(&fixtures().far, secs), &room_ir(9.0, 0.4, 0.45, 5));
+    let level = |x: &[f32]| { let on: Vec<f64> = x.chunks(FRAME).map(energy).filter(|&e| e / FRAME as f64 > 1e-7).collect(); on.iter().sum::<f64>() / on.len().max(1) as f64 };
+    let g = (level(&voice) / level(&tv) * 10f64.powf(-under / 10.0)).sqrt() as f32;
+    tv.iter_mut().for_each(|v| *v *= g);
+    (voice, tv, talks)
+}
+
+fn mixed(parts: &[&[f32]]) -> Vec<f32> {
+    let floor = room_noise(parts[0].len(), 0.0006);
+    (0..parts[0].len()).map(|i| floor[i] + parts.iter().map(|p| p[i]).sum::<f32>()).collect()
+}
+
+/// Средний уровень выхода (дБFS) по тем секундам, где верно `on`.
+fn level_where(out: &[f32], on: impl Fn(f32) -> bool) -> f64 {
+    let mut sum = (0.0, 0usize);
+    for (k, c) in out.chunks_exact(FRAME).skip(NS_DELAY_FRAMES).enumerate() {
+        if on(k as f32 / 100.0) {
+            sum = (sum.0 + energy(c), sum.1 + FRAME);
+        }
+    }
+    10.0 * (sum.0 / sum.1.max(1) as f64).max(1e-12).log10()
+}
+
+#[test]
+fn a_tv_voice_behind_the_speaker_is_not_sent() {
+    // «У человека на фоне телевизор — нужно, чтобы его голос игнорировался» (2026-12-23). Для
+    // шумодава диктор — речь, а автоусиление подтягивало его в паузах: −14 дБ превращались в −5.
+    let (voice, tv, talks) = talk_under_tv(60, 14.0);
+    let mic = mixed(&[&voice, &tv]);
+    let (on, off) = (run_tuned(AGC, VoiceTuning::DEFAULT, &mic), run_tuned(AGC, FOCUS_OFF, &mic));
+    // Доказательства копятся за первые три фразы; дальше телевизора быть не должно.
+    let pause = |t: f32| t > 30.0 && !talks(t) && t % 10.0 > 6.6 && t % 10.0 < 9.8;
+    let speech = |t: f32| t > 30.0 && talks(t);
+    let (tv_on, tv_off) = (level_where(&on, pause) - level_where(&on, speech), level_where(&off, pause) - level_where(&off, speech));
+    let own = level_where(&on, speech) - level_where(&off, speech);
+    eprintln!("телевизор в паузах относительно голоса: было {tv_off:.1} дБ, стало {tv_on:.1} дБ; свой голос {own:+.1} дБ");
+    assert!(tv_off > -12.0, "сцена не та: телевизор и так не слышен ({tv_off:.1} дБ)");
+    assert!(tv_on < -30.0, "телевизор слышен: {tv_on:.1} дБ от голоса");
+    assert!(own > -1.5, "свой голос стал тише: {own:+.1} дБ");
+}
+
+#[test]
+fn quiet_speech_of_the_same_person_is_not_taken_for_background() {
+    // Один человек: сначала говорит громко, потом вполголоса, потом чередует. Второго голоса нет,
+    // и глушить тихую речь нельзя, хотя по громкости горбов тоже два.
+    let secs = 60;
+    let quieter = |t: f32| if t < 15.0 { 1.0 } else if t < 35.0 { 0.25 } else if t % 6.0 < 3.0 { 1.0 } else { 0.25 };
+    let voice: Vec<f32> = looped(&live_like_speech(), secs).iter().enumerate().map(|(i, v)| v * quieter(i as f32 / SR as f32)).collect();
+    let mic = mixed(&[&voice]);
+    let (on, off) = (run_tuned(AGC, VoiceTuning::DEFAULT, &mic), run_tuned(AGC, FOCUS_OFF, &mic));
+    let own = level_where(&on, |t| quieter(t) < 1.0 && t > 15.0) - level_where(&off, |t| quieter(t) < 1.0 && t > 15.0);
+    let (lost_on, lost_off) = (swallowed(&voice, &on, 2.0), swallowed(&voice, &off, 2.0));
+    eprintln!("тихая речь {own:+.1} дБ, проглочено {lost_off:.1} → {lost_on:.1} %");
+    assert!(own > -1.0, "тихая речь приглушена: {own:+.1} дБ");
+    assert!(lost_on < lost_off + 2.0, "проглочено {lost_off:.1} → {lost_on:.1} %");
+}
+
+#[test]
+fn a_person_who_moved_away_is_heard_again() {
+    // Человек отодвинулся: его голос стал как телевизор по громкости. Навсегда замолчать он не может.
+    let (voice, mut tv, _) = talk_under_tv(70, 14.0);
+    let moved = 40.0;
+    let voice: Vec<f32> = voice.iter().enumerate().map(|(i, v)| if i as f32 / SR as f32 > moved { v * 0.2 } else { *v }).collect();
+    tv.iter_mut().enumerate().for_each(|(i, v)| if i as f32 / SR as f32 > moved { *v = 0.0 });
+    let mic = mixed(&[&voice, &tv]);
+    let (on, off) = (run_tuned(AGC, VoiceTuning::DEFAULT, &mic), run_tuned(AGC, FOCUS_OFF, &mic));
+    let later = |t: f32| t > 55.0 && t % 10.0 < 6.0;
+    let own = level_where(&on, later) - level_where(&off, later);
+    eprintln!("через 15 с после того, как отодвинулся: {own:+.1} дБ");
+    assert!(own > -3.0, "голос остался приглушённым: {own:+.1} дБ");
+}
+
+#[test]
+fn short_quiet_grunts_are_muted_but_short_replies_are_not() {
+    // «Чтобы не было мелких кряхтений»: 100 мс голосового звука на 15 дБ тише речи посреди тишины.
+    // Короткий ответ обычной громкости («да», 250 мс) при этом остаётся.
+    let secs = 48;
+    let base = live_like_speech();
+    // Самый громкий гласный записи.
+    let at = (0..base.len() / FRAME - 25).max_by(|&a, &b| energy(&base[a * FRAME..(a + 10) * FRAME]).total_cmp(&energy(&base[b * FRAME..(b + 10) * FRAME]))).unwrap_or(0) * FRAME;
+    let sound = |ms: usize, g: f32| -> Vec<f32> {
+        let n = ms * SR / 1000;
+        base[at..at + n].iter().enumerate().map(|(i, v)| v * g * (i.min(n - i) as f32 / (0.01 * SR as f32)).min(1.0)).collect()
+    };
+    let mut mic = room_noise(secs * SR, 0.0006);
+    let mut put = |t: f32, x: &[f32]| { let s = (t * SR as f32) as usize; x.iter().enumerate().for_each(|(i, v)| mic[s + i] += v) };
+    put(0.0, &base[..12 * SR]);
+    let (grunt, reply) = (sound(100, 0.18), sound(250, 0.7));
+    let grunts: Vec<f32> = (0..8).map(|k| 14.0 + 4.0 * k as f32).collect();
+    grunts.iter().for_each(|&t| { put(t, &grunt); put(t + 2.0, &reply) });
+    let (on, off) = (run_tuned(AGC, VoiceTuning::DEFAULT, &mic), run_tuned(AGC, FOCUS_OFF, &mic));
+    let near = |shift: f32, len: f32| { let g = grunts.clone(); move |t: f32| g.iter().any(|&s| t >= s + shift && t < s + shift + len) };
+    let grunt_cut = level_where(&on, near(0.0, 0.1)) - level_where(&off, near(0.0, 0.1));
+    let reply_cut = level_where(&on, near(2.0, 0.25)) - level_where(&off, near(2.0, 0.25));
+    eprintln!("кряхтение {:.1} дБFS → {grunt_cut:+.1} дБ, короткий ответ {reply_cut:+.1} дБ", level_where(&off, near(0.0, 0.1)));
+    assert!(grunt_cut < -12.0, "кряхтение слышно: {grunt_cut:+.1} дБ");
+    assert!(reply_cut > -1.0, "короткий ответ приглушён: {reply_cut:+.1} дБ");
+}
+
+#[test]
+fn switching_voice_focus_off_brings_the_room_back_without_a_jump() {
+    let (voice, tv, _) = talk_under_tv(46, 14.0);
+    let mic = mixed(&[&voice, &tv]);
+    let mut p = VoiceProcessor::new(AGC);
+    let (mut out, mut muted) = (Vec::new(), 0);
+    for (k, c) in mic.chunks_exact(FRAME).enumerate() {
+        if k == 3800 {
+            muted = p.stats().background_frames;
+            p.set_tuning(FOCUS_OFF);
+        }
+        p.process_capture(c, &mut out);
+    }
+    assert!(muted > 200, "сцена не та: телевизор не глушился ({muted} кадров)");
+    assert_eq!(p.stats().background_frames, muted, "выключенный узел продолжает глушить");
+    assert!(p.stats().background_cut_dbfs.is_none());
+    let step = out[3790 * FRAME..3830 * FRAME].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(step < 0.1, "щелчок при выключении: {step:.3}");
 }

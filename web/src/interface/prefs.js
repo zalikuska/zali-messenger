@@ -1071,6 +1071,7 @@ ZaliMixin(ZaliInterface, class {
             ns: typeof src.ns === 'boolean' ? src.ns : null,
             agc: typeof src.agc === 'boolean' ? src.agc : null,
             gateEnabled: src.gateEnabled !== false,
+            voiceFocus: src.voiceFocus !== false,
             // 2 — уровень голоса по умолчанию −18 (было −24). Старое сохранённое −24 — это
             // почти всегда не выбор человека, а прежнее значение по умолчанию: поднимаем.
             levelRev: 2,
@@ -1103,6 +1104,7 @@ ZaliMixin(ZaliInterface, class {
             gateDepthDb: fx.gateDepthDb,
             agcTargetDbfs: fx.agcTargetDb,
             voiceCompression: fx.voiceCompression,
+            voiceFocus: fx.voiceFocus,
         };
     }
 
@@ -1190,6 +1192,7 @@ ZaliMixin(ZaliInterface, class {
         set('inputVoiceFxAgc', flags.agc);
         // Затвор — часть шумодава: без него его не существует.
         set('inputVoiceFxGate', fx.gateEnabled && flags.ns, !native || !flags.ns);
+        set('inputVoiceFxFocus', fx.voiceFocus && flags.ns, !native || !flags.ns);
         const box = document.getElementById('voiceFxSliders');
         if (box) {
             box.hidden = !native;
@@ -1223,8 +1226,8 @@ ZaliMixin(ZaliInterface, class {
         const help = document.getElementById('voiceFxHelp');
         if (help) {
             help.textContent = native
-                ? 'Применяется сразу, в том числе во время звонка. Отсечение и «Уровень голоса» работают вместе с шумоподавлением. Значения по умолчанию подобраны по тестам — менять их стоит, только если что-то звучит не так.'
-                : 'Здесь доступны только эхо-, шумо- и усиление: подавление выполняет браузер или система. Отсечение, сила шумодава и уровень голоса работают в приложении для Mac и Windows.';
+                ? 'Применяется сразу, в том числе во время звонка. «Только мой голос», отсечение и «Уровень голоса» работают вместе с шумоподавлением. Значения по умолчанию подобраны по тестам — менять их стоит, только если что-то звучит не так.'
+                : 'Здесь доступны только эхо-, шумо- и усиление: подавление выполняет браузер или система. «Только мой голос», отсечение, сила шумодава и уровень голоса работают в приложении для Mac и Windows.';
         }
     }
 
